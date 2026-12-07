@@ -21,13 +21,23 @@ fn main() -> anyhow::Result<()> {
 /// Hide it, but keep it when started from a terminal (where the console is shared).
 #[cfg(windows)]
 fn hide_console_if_double_clicked() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleProcessList, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
     let mut ids = [0u32; 2];
     // SAFETY: we pass a valid buffer and its length.
     let n = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
     if n == 1 {
-        // SAFETY: detaching from our own console has no other preconditions.
-        unsafe { FreeConsole() };
+        // SAFETY: detaching from our own console and clearing our std handles have no other
+        // preconditions. The old handles point at the console we just left; a terminal started
+        // later would inherit them and fail to start ("The handle is invalid" / os error 50).
+        unsafe {
+            FreeConsole();
+            for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                SetStdHandle(id, std::ptr::null_mut());
+            }
+        }
     }
 }
 
