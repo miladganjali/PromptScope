@@ -1,0 +1,296 @@
+//! The PromptScope look: navy surfaces with cyan/teal accents, matching the docs site and icon.
+
+use eframe::egui::{
+    self, Button, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect,
+    RichText, Stroke, Style, TextStyle, Theme, Ui, Visuals, vec2,
+};
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: Color32,
+    pub surface: Color32,
+    pub raised: Color32,
+    pub code_bg: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub strong: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub teal: Color32,
+    pub on_accent: Color32,
+    pub success: Color32,
+    pub warn: Color32,
+    pub error: Color32,
+    pub slate: Color32,
+}
+
+const fn hex(v: u32) -> Color32 {
+    Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
+
+pub const DARK: Palette = Palette {
+    bg: hex(0x0b1117),
+    surface: hex(0x111a22),
+    raised: hex(0x16222c),
+    code_bg: hex(0x081016),
+    border: hex(0x1f2d38),
+    text: hex(0xd5dee6),
+    strong: hex(0xf3f7fa),
+    muted: hex(0x8b9bab),
+    accent: hex(0x22d3ee),
+    teal: hex(0x2dd4bf),
+    on_accent: hex(0x04141a),
+    success: hex(0x34d399),
+    warn: hex(0xfbbf24),
+    error: hex(0xf87171),
+    slate: hex(0x94a3b8),
+};
+
+pub const LIGHT: Palette = Palette {
+    bg: hex(0xeef3f7),
+    surface: hex(0xffffff),
+    raised: hex(0xf3f7fa),
+    code_bg: hex(0xf5f8fb),
+    border: hex(0xd5dfe7),
+    text: hex(0x1e2a35),
+    strong: hex(0x0b141c),
+    muted: hex(0x56657a),
+    accent: hex(0x0e7490),
+    teal: hex(0x0f766e),
+    on_accent: hex(0xffffff),
+    success: hex(0x047857),
+    warn: hex(0x8a6100),
+    error: hex(0xb91c1c),
+    slate: hex(0x475569),
+};
+
+/// The palette for the theme `ui` is drawn with.
+pub fn pal(ui: &Ui) -> Palette {
+    if ui.visuals().dark_mode { DARK } else { LIGHT }
+}
+
+/// `a` blended towards `b` by `t` (0 = a, 1 = b).
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+fn style(dark: bool) -> Style {
+    let p = if dark { DARK } else { LIGHT };
+    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let r8 = CornerRadius::same(8);
+
+    v.panel_fill = p.bg;
+    v.window_fill = p.surface;
+    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = r8;
+    v.extreme_bg_color = p.code_bg;
+    v.faint_bg_color = mix(p.surface, p.accent, 0.035);
+    v.code.bg_color = p.code_bg;
+    v.hyperlink_color = p.accent;
+    v.warn_fg_color = p.warn;
+    v.error_fg_color = p.error;
+    v.weak_text_color = Some(p.muted);
+    v.selection.bg_fill = mix(p.surface, p.accent, if dark { 0.28 } else { 0.18 });
+    v.selection.stroke = Stroke::new(1.0, p.strong);
+    v.interact_cursor = Some(CursorIcon::PointingHand);
+    v.slider_trailing_fill = true;
+
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.surface;
+    w.noninteractive.weak_bg_fill = p.surface;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    w.noninteractive.corner_radius = r8;
+
+    w.inactive.bg_fill = p.raised;
+    w.inactive.weak_bg_fill = p.raised;
+    w.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    w.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    w.inactive.corner_radius = r8;
+
+    let hover = mix(p.raised, p.accent, 0.12);
+    w.hovered.bg_fill = hover;
+    w.hovered.weak_bg_fill = hover;
+    w.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    w.hovered.fg_stroke = Stroke::new(1.5, p.strong);
+    w.hovered.corner_radius = r8;
+    w.hovered.expansion = 0.0;
+
+    let press = mix(p.raised, p.accent, 0.24);
+    w.active.bg_fill = press;
+    w.active.weak_bg_fill = press;
+    w.active.bg_stroke = Stroke::new(1.0, p.accent);
+    w.active.fg_stroke = Stroke::new(2.0, p.strong);
+    w.active.corner_radius = r8;
+
+    w.open.bg_fill = p.surface;
+    w.open.weak_bg_fill = hover;
+    w.open.bg_stroke = Stroke::new(1.0, p.accent);
+    w.open.fg_stroke = Stroke::new(1.0, p.strong);
+    w.open.corner_radius = r8;
+
+    let mut s = Style {
+        visuals: v,
+        ..Style::default()
+    };
+    s.spacing.item_spacing = vec2(8.0, 7.0);
+    s.spacing.button_padding = vec2(10.0, 4.0);
+    s.spacing.interact_size.y = 24.0;
+    s.spacing.menu_margin = Margin::same(8);
+    s.text_styles = [
+        (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+        (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+    ]
+    .into();
+    s
+}
+
+/// Install both themes and switch to the chosen one.
+pub fn apply(ctx: &egui::Context, dark: bool) {
+    ctx.set_style_of(Theme::Dark, style(true));
+    ctx.set_style_of(Theme::Light, style(false));
+    ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
+}
+
+/// A rounded panel with a thin border that groups related controls.
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = pal(ui);
+    card_frame(&p)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+pub fn card_frame(p: &Palette) -> Frame {
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(10)
+        .inner_margin(14)
+}
+
+/// Small uppercase accent label above a group, like the docs sidebar headings.
+pub fn section_title(ui: &mut Ui, text: &str) {
+    let p = pal(ui);
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .size(12.0)
+            .strong()
+            .color(p.accent),
+    );
+}
+
+/// The main call to action: solid accent fill.
+pub fn primary_button(p: &Palette, text: &str) -> Button<'static> {
+    Button::new(RichText::new(text.to_owned()).strong().color(p.on_accent))
+        .fill(p.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(8)
+}
+
+/// A destructive or stopping action: red outline.
+pub fn danger_button(p: &Palette, text: &str) -> Button<'static> {
+    Button::new(RichText::new(text.to_owned()).strong().color(p.error))
+        .fill(mix(p.surface, p.error, 0.10))
+        .stroke(Stroke::new(1.0, p.error))
+        .corner_radius(8)
+}
+
+/// A small rounded pill with a tinted fill.
+pub fn badge(ui: &mut Ui, text: impl Into<String>, color: Color32) -> egui::Response {
+    let p = pal(ui);
+    Frame::new()
+        .fill(mix(p.surface, color, 0.16))
+        .stroke(Stroke::new(1.0, mix(p.surface, color, 0.35)))
+        .corner_radius(9)
+        .inner_margin(Margin::symmetric(7, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text.into()).small().strong().color(color))
+        })
+        .response
+}
+
+/// A tinted message row with a coloured bar on the left.
+pub fn note(ui: &mut Ui, text: &str, color: Color32, text_color: Color32) {
+    let p = pal(ui);
+    let r = Frame::new()
+        .fill(mix(p.surface, color, 0.10))
+        .corner_radius(6)
+        .inner_margin(Margin {
+            left: 12,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(text).color(text_color)).wrap());
+        })
+        .response;
+    let bar = Rect::from_min_size(r.rect.min, vec2(3.0, r.rect.height()));
+    ui.painter().rect_filled(
+        bar,
+        CornerRadius {
+            nw: 6,
+            sw: 6,
+            ne: 0,
+            se: 0,
+        },
+        color,
+    );
+}
+
+/// Badge colour for an HTTP status.
+pub fn status_color(p: &Palette, status: u16) -> Color32 {
+    match status {
+        200..=299 => p.success,
+        400..=499 => p.warn,
+        _ => p.error,
+    }
+}
+
+/// Colour for a message role in the viewer.
+pub fn role_color(p: &Palette, role: &str) -> Color32 {
+    match role {
+        "user" => p.accent,
+        "assistant" | "model" => p.teal,
+        _ => p.slate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lum(c: Color32) -> f64 {
+        let ch = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn text_colours_meet_wcag_aa() {
+        for p in [DARK, LIGHT] {
+            for bg in [p.bg, p.surface, p.raised] {
+                for fg in [p.text, p.muted, p.accent, p.teal, p.success, p.warn, p.error] {
+                    assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}: {:.2}", contrast(fg, bg));
+                }
+            }
+            assert!(contrast(p.on_accent, p.accent) >= 4.5);
+        }
+    }
+}

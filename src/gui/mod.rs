@@ -1,5 +1,6 @@
 //! The window: setup + start/stop on the left, live request list on top, viewer below.
 
+mod theme;
 mod viewer;
 
 use std::path::PathBuf;
@@ -8,7 +9,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use anyhow::anyhow;
 use chrono::{DateTime, Local, Utc};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Frame, Margin, RichText, Stroke};
+
+use theme::{badge, card, pal, primary_button, section_title};
 
 use crate::agents::{AGENTS, find_agent, setup_commands};
 use crate::capture::{Meta, list_captures, load_normalised};
@@ -29,10 +32,7 @@ pub fn run() -> anyhow::Result<()> {
             .with_inner_size([1280.0, 840.0])
             .with_min_inner_size([900.0, 520.0])
             .with_app_id("promptscope")
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png"))
-                    .unwrap_or_default(),
-            ),
+            .with_icon(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default()),
         ..Default::default()
     };
     // The windowing library panics when a system library (e.g. libxkbcommon) is missing.
@@ -59,6 +59,8 @@ pub fn run() -> anyhow::Result<()> {
         }
     }
 }
+
+const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
 
 #[cfg(all(unix, not(target_os = "macos")))]
 const LINUX_HINT: &str = "\n\nThe window needs these system libraries:\n  \
@@ -120,6 +122,7 @@ struct App {
     viewer: Option<Viewer>,
     hide_housekeeping: bool,
     message: Option<(bool, String)>,
+    icon: Option<egui::TextureHandle>,
 }
 
 impl App {
@@ -153,13 +156,78 @@ impl App {
             viewer: None,
             hide_housekeeping: true,
             message: None,
+            icon: eframe::icon_data::from_png_bytes(ICON_PNG).ok().map(|i| {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [i.width as usize, i.height as usize],
+                    &i.rgba,
+                );
+                cc.egui_ctx
+                    .load_texture("app-icon", img, egui::TextureOptions::LINEAR)
+            }),
         };
+        theme::apply(&cc.egui_ctx, app.settings.dark);
         app.reload_rows();
         app
     }
 
     fn log_dir(&self) -> PathBuf {
         self.settings.log_dir()
+    }
+
+    fn capture_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| matches!(r, Row::Capture(_)))
+            .count()
+    }
+
+    // ------------------------------------------------------------ top bar
+
+    fn header_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.icon {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    tex.id(),
+                    [26.0, 26.0],
+                )));
+            }
+            ui.label(
+                RichText::new("PromptScope")
+                    .size(18.0)
+                    .strong()
+                    .color(p.strong),
+            );
+            ui.label(RichText::new("see what your agent sends to the model").color(p.muted));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dark = self.settings.dark;
+                let (icon, tip) = if dark {
+                    ("☀", "Switch to the light theme")
+                } else {
+                    ("🌙", "Switch to the dark theme")
+                };
+                if ui
+                    .add(egui::Button::new(RichText::new(icon).size(15.0)).min_size(egui::vec2(30.0, 26.0)))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.settings.dark = !dark;
+                    theme::apply(ui.ctx(), self.settings.dark);
+                    self.save();
+                }
+                ui.add_space(6.0);
+                match &self.running {
+                    Some(r) => {
+                        badge(ui, format!("● Listening  ·  {}", r.handle.addr), p.success)
+                            .on_hover_text(format!("Sending traffic to {}", r.route));
+                    }
+                    None => {
+                        badge(ui, "○ Stopped", p.muted);
+                    }
+                }
+            });
+        });
     }
 
     fn reload_rows(&mut self) {
@@ -270,65 +338,59 @@ impl App {
     // ------------------------------------------------------------ setup panel
 
     fn setup_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Setup");
-        ui.add_space(4.0);
+        let p = pal(ui);
         let running = self.running.is_some();
-        ui.add_enabled_ui(!running, |ui| self.settings_ui(ui));
+        card(ui, |ui| {
+            section_title(ui, "Setup");
+            ui.add_space(2.0);
+            ui.add_enabled_ui(!running, |ui| self.settings_ui(ui));
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            let size = egui::vec2(ui.available_width(), 34.0);
             if running {
                 if ui
-                    .add(
-                        egui::Button::new(RichText::new("■  Stop").strong())
-                            .min_size([120.0, 30.0].into()),
-                    )
+                    .add(theme::danger_button(&p, "■  Stop logging").min_size(size))
                     .clicked()
                 {
                     self.stop();
                 }
             } else if ui
-                .add(
-                    egui::Button::new(RichText::new("▶  Start").strong())
-                        .min_size([120.0, 30.0].into()),
-                )
+                .add(primary_button(&p, "▶  Start logging").min_size(size))
                 .clicked()
             {
                 self.start();
             }
-            if let Some(r) = &self.running {
-                ui.label(RichText::new("● running").color(Color32::from_rgb(60, 170, 90)));
-                ui.label(RichText::new(&r.route).small())
-                    .on_hover_text("Where the logger sends traffic");
+            if let Some((is_err, msg)) = &self.message {
+                ui.add_space(2.0);
+                if *is_err {
+                    theme::note(ui, msg, p.error, p.error);
+                } else {
+                    theme::note(ui, msg, p.accent, p.text);
+                }
             }
         });
-        if let Some((is_err, msg)) = &self.message {
-            let color = if *is_err {
-                ui.visuals().error_fg_color
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            ui.label(RichText::new(msg).color(color));
-        }
 
-        ui.separator();
-        ui.heading("Start your agent");
-        self.sync_proxy_setting();
-        match plan(&self.settings, &self.env) {
-            Ok(p) => self.agent_ui(ui, &p),
-            Err(e) => {
-                ui.label(RichText::new(format!("{e:#}")).color(ui.visuals().warn_fg_color));
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            section_title(ui, "Start your agent");
+            ui.add_space(2.0);
+            self.sync_proxy_setting();
+            match plan(&self.settings, &self.env) {
+                Ok(plan) => self.agent_ui(ui, &plan),
+                Err(e) => theme::note(ui, &format!("{e:#}"), p.warn, p.text),
             }
-        }
+        });
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let field = |s: &str| RichText::new(s.to_owned()).color(p.muted);
         let agent = self.settings.agent_id.as_deref().and_then(find_agent);
         egui::Grid::new("setup_grid")
             .num_columns(2)
-            .spacing([10.0, 8.0])
+            .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Agent");
+                ui.label(field("Agent"));
                 egui::ComboBox::from_id_salt("agent")
                     .width(240.0)
                     .selected_text(agent.map(|a| a.label).unwrap_or("Choose…"))
@@ -359,7 +421,7 @@ impl App {
                         .provider_id
                         .as_deref()
                         .and_then(|id| agent.providers.iter().find(|p| p.id == id));
-                    ui.label("Sign-in");
+                    ui.label(field("Sign-in"));
                     egui::ComboBox::from_id_salt("provider")
                         .width(240.0)
                         .selected_text(provider.map(|p| p.label).unwrap_or("Choose…"))
@@ -382,7 +444,7 @@ impl App {
                     ui.end_row();
                     if let Some(p) = provider {
                         for input in p.inputs {
-                            ui.label(input.key).on_hover_text(input.message);
+                            ui.label(field(input.key)).on_hover_text(input.message);
                             let v = self
                                 .settings
                                 .values
@@ -399,12 +461,12 @@ impl App {
                     }
                 }
 
-                ui.label("Port");
+                ui.label(field("Port"));
                 ui.add(egui::DragValue::new(&mut self.settings.port).range(1..=65535));
                 ui.end_row();
             });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(RichText::new("Project folder").strong())
             .on_hover_text("Where \"Launch agent\" opens a terminal");
         let mut project = self.settings.project_dir.clone();
@@ -422,12 +484,27 @@ impl App {
             self.reload_rows();
         }
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(RichText::new("Company proxy").strong());
+        // A segmented control: one row of buttons, the chosen one filled.
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.mode, ProxyMode::Auto, "Auto");
-            ui.radio_value(&mut self.mode, ProxyMode::Manual, "Manual");
-            ui.radio_value(&mut self.mode, ProxyMode::Off, "Off");
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (mode, label) in [
+                (ProxyMode::Auto, "Auto"),
+                (ProxyMode::Manual, "Manual"),
+                (ProxyMode::Off, "Off"),
+            ] {
+                let on = self.mode == mode;
+                let text = RichText::new(label).strong();
+                let b = if on {
+                    primary_button(&p, label)
+                } else {
+                    egui::Button::new(text)
+                };
+                if ui.add(b.min_size(egui::vec2(72.0, 26.0))).clicked() {
+                    self.mode = mode;
+                }
+            }
         });
         match self.mode {
             ProxyMode::Auto => {
@@ -496,7 +573,7 @@ impl App {
     fn agent_ui(&mut self, ui: &mut egui::Ui, p: &Plan) {
         let (ps, sh) = setup_commands(&p.setup);
         for f in &p.setup.files {
-            ui.label(format!("First add this to {}:", f.path));
+            ui.label(RichText::new(format!("First add this to {}:", f.path)).strong());
             code_box(ui, &f.content, "file");
             if let Some(n) = &f.note {
                 ui.label(RichText::new(n).small().weak());
@@ -515,19 +592,22 @@ impl App {
             }
             ui.add_space(4.0);
         }
-        ui.label("PowerShell:");
+        let caption = |ui: &mut egui::Ui, s: &str| {
+            ui.label(RichText::new(s).small().strong().weak());
+        };
+        caption(ui, "POWERSHELL");
         code_box(ui, &ps, "ps");
-        ui.label("bash / zsh:");
+        caption(ui, "BASH / ZSH");
         code_box(ui, &sh, "sh");
         for n in &p.setup.notes {
             ui.label(RichText::new(format!("Note: {n}")).small().weak());
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let can_launch = self.running.is_some() && self.settings.project_dir.is_some();
         let resp = ui.add_enabled(
             can_launch,
-            egui::Button::new(RichText::new("Launch agent in project folder").strong())
-                .min_size([0.0, 28.0].into()),
+            primary_button(&pal(ui), "🚀  Launch agent in project folder")
+                .min_size(egui::vec2(ui.available_width(), 34.0)),
         );
         let resp = if self.running.is_none() {
             resp.on_disabled_hover_text("Start the logger first")
@@ -555,14 +635,12 @@ impl App {
             .as_ref()
             .map(|r| r.log_dir.clone())
             .unwrap_or_else(|| self.log_dir());
+        let p = pal(ui);
         ui.horizontal(|ui| {
-            let n = self
-                .rows
-                .iter()
-                .filter(|r| matches!(r, Row::Capture(_)))
-                .count();
-            ui.heading("Requests");
-            ui.label(RichText::new(format!("{n} captured")).weak());
+            let n = self.capture_count();
+            section_title(ui, "Requests");
+            badge(ui, format!("{n} captured"), p.accent);
+            ui.add_space(6.0);
             ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping");
             if ui
                 .button("Reload folder")
@@ -578,52 +656,58 @@ impl App {
                 }
             }
         });
-        ui.separator();
+        ui.add_space(4.0);
 
         let mut clicked: Option<usize> = None;
+        let icon = self.icon.clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            egui::Grid::new("requests").striped(true).num_columns(6).spacing([14.0, 4.0]).min_col_width(40.0).show(ui, |ui| {
-                for h in ["Time", "Model", "Status", "Duration", "Tokens in / out", "Path"] {
-                    ui.label(RichText::new(h).strong());
+            if self.rows.is_empty() {
+                empty_state(ui, icon.as_ref(), "No calls yet", "Start the logger, then start your agent with the command on the left.");
+                return;
+            }
+            egui::Grid::new("requests").striped(true).num_columns(6).spacing([16.0, 6.0]).min_col_width(40.0).show(ui, |ui| {
+                for h in ["TIME", "MODEL", "STATUS", "DURATION", "TOKENS IN → OUT", "PATH"] {
+                    ui.label(RichText::new(h).small().strong().color(p.muted));
                 }
                 ui.end_row();
                 for (i, row) in self.rows.iter().enumerate() {
                     match row {
                         Row::Capture(m) => {
-                            if ui.selectable_label(self.selected == Some(i), local_time(m.started_at)).clicked() {
+                            let time = RichText::new(local_time(m.started_at)).monospace();
+                            if ui.selectable_label(self.selected == Some(i), time).clicked() {
                                 clicked = Some(i);
                             }
-                            ui.label(m.model.as_deref().unwrap_or("?"));
-                            let status = RichText::new(m.status.to_string());
-                            ui.label(if m.status >= 400 { status.color(ui.visuals().error_fg_color) } else { status });
-                            ui.label(format!("{} ms", m.duration_ms));
-                            ui.label(match (m.input_tokens, m.output_tokens) {
-                                (Some(a), Some(b)) => format!("{a} / {b}"),
+                            ui.label(RichText::new(m.model.as_deref().unwrap_or("?")).color(p.accent));
+                            badge(ui, m.status.to_string(), theme::status_color(&p, m.status));
+                            ui.label(RichText::new(format!("{} ms", m.duration_ms)).monospace());
+                            ui.label(RichText::new(match (m.input_tokens, m.output_tokens) {
+                                (Some(a), Some(b)) => format!("{a} → {b}"),
                                 _ => "–".into(),
-                            });
-                            ui.label(RichText::new(m.url.split('?').next().unwrap_or("")).monospace().small());
+                            }).monospace().color(p.muted));
+                            ui.label(RichText::new(m.url.split('?').next().unwrap_or("")).monospace().small().color(p.muted));
                             ui.end_row();
                         }
                         Row::Note { at, text, kind } => {
                             if *kind == NoteKind::Housekeeping && self.hide_housekeeping {
                                 continue;
                             }
-                            let color = match kind {
-                                NoteKind::Housekeeping => ui.visuals().weak_text_color(),
-                                NoteKind::Warning => ui.visuals().warn_fg_color,
-                                NoteKind::Error => ui.visuals().error_fg_color,
+                            let (color, tag) = match kind {
+                                NoteKind::Housekeeping => (p.muted, None),
+                                NoteKind::Warning => (p.warn, Some("warning")),
+                                NoteKind::Error => (p.error, Some("error")),
                             };
-                            ui.label(RichText::new(local_time(*at)).color(color));
-                            ui.label(RichText::new(text).color(color).small());
+                            ui.label(RichText::new(local_time(*at)).monospace().color(color));
+                            ui.horizontal(|ui| {
+                                if let Some(tag) = tag {
+                                    badge(ui, tag, color);
+                                }
+                                ui.label(RichText::new(text).color(color).small());
+                            });
                             ui.end_row();
                         }
                     }
                 }
             });
-            if self.rows.is_empty() {
-                ui.add_space(10.0);
-                ui.label(RichText::new("No calls yet. Start the logger, then start your agent with the command on the left.").weak());
-            }
         });
 
         if let Some(i) = clicked {
@@ -643,27 +727,52 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        let p = pal(ui);
+        egui::Panel::top("header")
+            .frame(
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| self.header_ui(ui));
         egui::Panel::left("setup")
             .resizable(true)
             .default_size(400.0)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 4, top: 12, bottom: 12 }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.setup_ui(ui));
             });
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::Panel::top("requests").resizable(true).default_size(280.0).show(ui, |ui| self.requests_ui(ui));
-            egui::CentralPanel::default().show(ui, |ui| match &self.viewer {
-                Some(v) => {
-                    if let Some(msg) = viewer::show(ui, v) {
-                        self.message = Some((true, msg));
-                    }
-                }
-                None => {
-                    ui.centered_and_justified(|ui| ui.label(RichText::new("Select a request to see what the agent sent and what the model replied.").weak()));
-                }
+        let icon = self.icon.clone();
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(12))
+            .show(ui, |ui| {
+                egui::Panel::top("requests")
+                    .resizable(true)
+                    .default_size(280.0)
+                    .show_separator_line(false)
+                    .frame(theme::card_frame(&p).outer_margin(Margin { bottom: 10, ..Margin::ZERO }))
+                    .show(ui, |ui| self.requests_ui(ui));
+                egui::CentralPanel::default()
+                    .frame(theme::card_frame(&p))
+                    .show(ui, |ui| match &self.viewer {
+                        Some(v) => {
+                            if let Some(msg) = viewer::show(ui, v) {
+                                self.message = Some((true, msg));
+                            }
+                        }
+                        None => empty_state(
+                            ui,
+                            icon.as_ref(),
+                            "Nothing selected",
+                            "Select a request to see what the agent sent and what the model replied.",
+                        ),
+                    });
             });
-        });
     }
 }
 
@@ -700,20 +809,48 @@ fn folder_row(ui: &mut egui::Ui, path: &mut Option<PathBuf>, placeholder: &str, 
     changed
 }
 
-/// Read-only, selectable monospace text with a Copy button.
-pub(crate) fn code_box(ui: &mut egui::Ui, text: &str, id: &str) {
-    ui.push_id(id, |ui| {
-        ui.horizontal_top(|ui| {
-            if ui.small_button("Copy").clicked() {
-                ui.ctx().copy_text(text.to_string());
-            }
-            let mut t = text;
+/// A centred placeholder with the app icon, a title and a hint.
+fn empty_state(ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, title: &str, hint: &str) {
+    let p = pal(ui);
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.3).clamp(12.0, 120.0));
+        if let Some(tex) = icon {
             ui.add(
-                egui::TextEdit::multiline(&mut t)
-                    .code_editor()
-                    .desired_rows(1)
-                    .desired_width(f32::INFINITY),
+                egui::Image::new(egui::load::SizedTexture::new(tex.id(), [44.0, 44.0]))
+                    .tint(egui::Color32::from_white_alpha(150)),
             );
-        });
+            ui.add_space(4.0);
+        }
+        ui.label(RichText::new(title).size(16.0).strong().color(p.strong));
+        ui.label(RichText::new(hint).color(p.muted));
+    });
+}
+
+/// Read-only, selectable monospace text in a framed box, with a Copy button.
+pub(crate) fn code_box(ui: &mut egui::Ui, text: &str, id: &str) {
+    let p = pal(ui);
+    ui.push_id(id, |ui| {
+        Frame::new()
+            .fill(p.code_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                // Right to left: the Copy button takes its width first, the text gets the rest,
+                // so the row never asks for more than the panel has.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if ui.small_button("Copy").on_hover_text("Copy to clipboard").clicked() {
+                        ui.ctx().copy_text(text.to_string());
+                    }
+                    let mut t = text;
+                    ui.add(
+                        egui::TextEdit::multiline(&mut t)
+                            .code_editor()
+                            .frame(Frame::NONE)
+                            .desired_rows(1)
+                            .desired_width(ui.available_width()),
+                    );
+                });
+            });
     });
 }

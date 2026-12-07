@@ -21,6 +21,8 @@ pub struct Settings {
     pub log_dir: Option<PathBuf>,
     pub project_dir: Option<PathBuf>,
     pub company_proxy: CompanyProxy,
+    /// Dark window theme (the default) or light.
+    pub dark: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +35,7 @@ impl Default for Settings {
             log_dir: None,
             project_dir: None,
             company_proxy: CompanyProxy::Auto,
+            dark: true,
         }
     }
 }
