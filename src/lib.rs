@@ -1,0 +1,16 @@
+//! PromptScope: see exactly what your AI coding agent sends to the model.
+//!
+//! A local proxy that sits between an agent (Claude Code, Codex, Gemini CLI, …) and its
+//! provider, forwards everything unchanged (optionally through a company HTTP proxy) and
+//! writes a readable Markdown capture of every model call.
+
+pub mod agents;
+pub mod capture;
+pub mod cli;
+pub mod gui;
+pub mod launch;
+pub mod net;
+pub mod proxy;
+pub mod render;
+pub mod session;
+pub mod settings;

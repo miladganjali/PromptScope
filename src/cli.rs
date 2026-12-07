@@ -1,0 +1,326 @@
+//! Command-line interface: `promptscope run`, `promptscope agents`, `promptscope render`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use clap::{Args, Parser, Subcommand};
+use dialoguer::{Confirm, Input, Select};
+
+use crate::agents::{AGENTS, find_agent, setup_commands};
+use crate::capture::{load_capture, meta_for_file};
+use crate::launch::launch_agent;
+use crate::net::{CompanyProxy, load_dotenv, process_env};
+use crate::proxy::{BURST_THRESHOLD, ProxyEvent};
+use crate::render::render_markdown;
+use crate::session::plan;
+use crate::settings::Settings;
+
+#[derive(Parser)]
+#[command(
+    name = "promptscope",
+    version,
+    about = "See exactly what your AI coding agent sends to the model.\n\nRun with no arguments to open the window."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// Open the window (same as running with no arguments).
+    Gui,
+    /// Run the logger in this terminal.
+    Run(RunArgs),
+    /// List the supported agents and their sign-in options.
+    Agents,
+    /// Print the Markdown for a capture again (give any of its files).
+    Render { file: PathBuf },
+}
+
+#[derive(Args, Default)]
+pub struct RunArgs {
+    /// Agent id, e.g. claude-code (see `promptscope agents`).
+    #[arg(long)]
+    pub agent: Option<String>,
+    /// Sign-in / provider id, e.g. anthropic.
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// Vertex region (Claude Code on Vertex).
+    #[arg(long)]
+    pub region: Option<String>,
+    /// Upstream base URL (custom agent).
+    #[arg(long)]
+    pub custom_url: Option<String>,
+    /// Port to listen on (127.0.0.1).
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Folder for the captures.
+    #[arg(long)]
+    pub log_dir: Option<PathBuf>,
+    /// Project folder to start the agent in (with --launch).
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Company proxy: auto (HTTPS_PROXY etc.), off, or a URL like http://user:pass@proxy:8080.
+    #[arg(long)]
+    pub company_proxy: Option<String>,
+    /// Also open a terminal in the project folder with the agent ready to go.
+    #[arg(long)]
+    pub launch: bool,
+    /// Ask the setup questions again.
+    #[arg(long)]
+    pub force: bool,
+}
+
+pub fn list_agents() {
+    for a in AGENTS.iter() {
+        match a.unsupported {
+            Some(reason) => println!("{:<14} {}  (not supported: it {reason})", a.id, a.label),
+            None => {
+                println!("{:<14} {}", a.id, a.label);
+                for p in &a.providers {
+                    let inputs: Vec<String> = p
+                        .inputs
+                        .iter()
+                        .map(|i| {
+                            format!(
+                                "--{}",
+                                if i.key == "customUrl" {
+                                    "custom-url"
+                                } else {
+                                    i.key
+                                }
+                            )
+                        })
+                        .collect();
+                    let inputs = if inputs.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  needs {}", inputs.join(" "))
+                    };
+                    println!("    --provider {:<14} {}{inputs}", p.id, p.label);
+                }
+            }
+        }
+    }
+}
+
+pub fn render_file(file: PathBuf) -> Result<()> {
+    let (dir, meta) = meta_for_file(&file)?;
+    let capture = load_capture(&dir, &meta)?;
+    print!("{}", render_markdown(&capture, meta.format));
+    Ok(())
+}
+
+fn wizard(settings: &mut Settings) -> Result<()> {
+    let labels: Vec<String> = AGENTS
+        .iter()
+        .map(|a| {
+            if a.unsupported.is_some() {
+                format!("{} (not supported)", a.label)
+            } else {
+                a.label.to_string()
+            }
+        })
+        .collect();
+    let current = settings
+        .agent_id
+        .as_deref()
+        .and_then(|id| AGENTS.iter().position(|a| a.id == id))
+        .unwrap_or(0);
+    let i = Select::new()
+        .with_prompt("Which AI coding agent do you use?")
+        .items(&labels)
+        .default(current)
+        .interact()?;
+    let agent = &AGENTS[i];
+    if let Some(reason) = agent.unsupported {
+        bail!("{} can't be logged: it {reason}", agent.label);
+    }
+    let provider = if agent.providers.len() > 1 {
+        let labels: Vec<String> = agent
+            .providers
+            .iter()
+            .map(|p| {
+                if p.hint.is_empty() {
+                    p.label.to_string()
+                } else {
+                    format!("{}  ({})", p.label, p.hint)
+                }
+            })
+            .collect();
+        let i = Select::new()
+            .with_prompt(format!("How do you sign in to {}?", agent.label))
+            .items(&labels)
+            .default(0)
+            .interact()?;
+        &agent.providers[i]
+    } else {
+        &agent.providers[0]
+    };
+    for input in provider.inputs {
+        let initial = settings
+            .values
+            .get(input.key)
+            .cloned()
+            .unwrap_or_else(|| input.initial.to_string());
+        let mut prompt = Input::<String>::new().with_prompt(input.message);
+        if !initial.is_empty() {
+            prompt = prompt.default(initial);
+        }
+        let v: String = prompt.interact_text()?;
+        settings
+            .values
+            .insert(input.key.into(), v.trim().to_string());
+    }
+    settings.agent_id = Some(agent.id.into());
+    settings.provider_id = Some(provider.id.into());
+    Ok(())
+}
+
+fn apply_args(settings: &mut Settings, a: &RunArgs) {
+    if let Some(v) = &a.agent {
+        settings.agent_id = Some(v.clone());
+        if a.provider.is_none() {
+            // Default to the agent's first provider when only --agent is given.
+            settings.provider_id = find_agent(v)
+                .and_then(|ag| ag.providers.first())
+                .map(|p| p.id.to_string());
+        }
+    }
+    if let Some(v) = &a.provider {
+        settings.provider_id = Some(v.clone());
+    }
+    if let Some(v) = &a.region {
+        settings.values.insert("region".into(), v.clone());
+    }
+    if let Some(v) = &a.custom_url {
+        settings.values.insert("customUrl".into(), v.clone());
+    }
+    if let Some(v) = a.port {
+        settings.port = v;
+    }
+    if let Some(v) = &a.log_dir {
+        settings.log_dir = Some(std::path::absolute(v).unwrap_or_else(|_| v.clone()));
+    }
+    if let Some(v) = &a.project {
+        settings.project_dir = Some(std::path::absolute(v).unwrap_or_else(|_| v.clone()));
+    }
+    if let Some(v) = &a.company_proxy {
+        settings.company_proxy = CompanyProxy::parse(v);
+    }
+}
+
+fn print_event(ev: ProxyEvent, log_dir: &std::path::Path) {
+    match ev {
+        ProxyEvent::Captured(m) => {
+            let tokens = match (m.input_tokens, m.output_tokens) {
+                (Some(i), Some(o)) => format!("  {i} in / {o} out"),
+                _ => String::new(),
+            };
+            println!(
+                "● {} {} → {} ({} ms){tokens}  {}",
+                m.method,
+                m.url.split('?').next().unwrap_or(""),
+                m.status,
+                m.duration_ms,
+                m.md_path(log_dir).display()
+            );
+        }
+        ProxyEvent::Housekeeping {
+            method,
+            path,
+            status,
+            ..
+        } => println!("  {method} {path} → {status} (housekeeping, not logged)"),
+        ProxyEvent::UpstreamError {
+            method,
+            path,
+            message,
+            ..
+        } => println!("✗ {method} {path} → upstream error: {message}"),
+        ProxyEvent::BurstSuppressed { key, .. } => println!(
+            "! {key} repeated more than {BURST_THRESHOLD} times in 2s; not writing captures until it calms down."
+        ),
+        ProxyEvent::WriteError { message, .. } => println!("✗ could not write capture: {message}"),
+    }
+}
+
+pub fn run(args: RunArgs) -> Result<()> {
+    let dotenv = load_dotenv();
+    let env = process_env();
+    let mut settings = Settings::load();
+    apply_args(&mut settings, &args);
+    let given = args.agent.is_some();
+    if (args.force && !given) || plan(&settings, &env).is_err() && !given {
+        wizard(&mut settings)?;
+        if Confirm::new()
+            .with_prompt("Remember these settings? (use --force to change them)")
+            .default(true)
+            .interact()?
+        {
+            settings.save()?;
+        }
+    } else if given {
+        settings.save()?;
+    }
+    let p = plan(&settings, &env)?;
+    let (ps, sh) = setup_commands(&p.setup);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let log_dir = p.log_dir.clone();
+    let handle = rt.block_on(crate::proxy::start(
+        p.proxy_config(),
+        Arc::new(move |ev| print_event(ev, &log_dir)),
+    ))?;
+
+    let mut lines = vec![
+        String::new(),
+        format!("PromptScope listening on http://{}", handle.addr),
+        format!("  agent:    {} ({})", p.agent.label, p.provider.label),
+        format!("  upstream: {}", p.upstream.base_url()),
+        format!("  via:      {}", p.route()),
+        format!("  logs:     {}", p.log_dir.display()),
+    ];
+    for f in &dotenv {
+        lines.push(format!("  .env:     {}", f.display()));
+    }
+    lines.push(String::new());
+    for f in &p.setup.files {
+        lines.push(format!("First add this to {}:\n\n{}\n", f.path, f.content));
+        if let Some(n) = &f.note {
+            lines.push(format!("  ({n})\n"));
+        }
+    }
+    lines.push(format!(
+        "Then start your agent in another terminal:\n\n  PowerShell:  {ps}\n  bash/zsh:    {sh}\n"
+    ));
+    for n in &p.setup.notes {
+        lines.push(format!("Note: {n}"));
+    }
+    lines.push(
+        "Agents read their base URL at startup, so restart the agent if it was already running."
+            .into(),
+    );
+    if args.launch {
+        let dir = settings
+            .project_dir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        match launch_agent(&dir, &p.setup.env, p.setup.command.as_deref()) {
+            Ok(term) => lines.push(format!("Opened {term} in {}.", dir.display())),
+            Err(e) => lines.push(format!("Could not open a terminal: {e:#}")),
+        }
+    }
+    lines.push("Press Ctrl+C to stop.\n".into());
+    println!("{}", lines.join("\n"));
+
+    rt.block_on(async {
+        let _ = tokio::signal::ctrl_c().await;
+        println!("\nStopped.");
+        handle.stop().await;
+    });
+    Ok(())
+}

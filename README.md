@@ -1,0 +1,138 @@
+# PromptScope
+
+See exactly what your AI coding agent sends to the model: the system prompt, every tool definition, the whole conversation, and the reply.
+
+PromptScope is a small local proxy with a window and a command line. You point your agent at it instead of the real API. It forwards every request unchanged, with your login or API key, through your company proxy if you have one, and streams the reply straight back. For each real model call it writes a readable Markdown file and shows the call live in the window.
+
+Works on Windows and Linux. It's a single program, `promptscope`, with no runtime to install.
+
+## Build
+
+You need [Rust](https://rustup.rs) (stable) and a C compiler.
+
+```powershell
+cargo build --release
+```
+
+The program is `target/release/promptscope` (`promptscope.exe` on Windows). Copy it anywhere.
+
+**Linux**: building needs only `gcc` (Debian/Ubuntu: `build-essential`). The window loads these system libraries when it starts. Most desktops already have them, but minimal installs and WSL may not:
+
+```bash
+# Debian / Ubuntu
+sudo apt install libxkbcommon0 libxkbcommon-x11-0 libegl1 libgl1 libwayland-client0 libx11-6 libxcursor1 libxrandr2 libxi6
+# Fedora
+sudo dnf install libxkbcommon libxkbcommon-x11 mesa-libEGL mesa-libGL libwayland-client libX11 libXcursor libXrandr libXi
+```
+
+The command line (`promptscope run`) needs none of them. On WSL, the window needs WSLg; **Launch agent** also needs a terminal emulator, e.g. `sudo apt install xterm`.
+
+## Use the window
+
+Run `promptscope` with no arguments, or double-click it.
+
+1. **Setup** (left): choose your agent and how you sign in. Pick a **project folder**, the folder your agent should work in, and a **log folder** for the captures. The default log folder is your app-data folder.
+2. **Company proxy**: *Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file. *Manual* takes a URL such as `http://user:password@proxy:8080`. *Off* always connects directly.
+3. Press **Start**.
+4. Press **Launch agent in project folder**. A terminal opens in your project folder with the agent already pointed at the logger. You can also copy the PowerShell or bash command shown and run it yourself.
+5. Use your agent. Each model call appears in **Requests**. Click one to see its system prompt, tools, messages, response, token usage and headers. Captures from earlier runs in the same log folder are listed too.
+
+## Use the command line
+
+```powershell
+promptscope run                                    # asks which agent the first time, then remembers
+promptscope run --agent claude-code --provider anthropic --log-dir D:\logs --project D:\code\myapp --launch
+promptscope run --company-proxy http://proxy.mycompany.com:8080
+promptscope run --company-proxy off
+promptscope run --force                            # ask the setup questions again
+promptscope agents                                 # list agents and provider ids
+promptscope render path\to\capture.md              # print a capture's Markdown again
+```
+
+`promptscope run` prints the command to start your agent, then one line per call:
+
+```
+● POST /v1/messages → 200 (3140 ms)  45708 in / 4 out  D:\logs\2026-12-06T21-11-14-587_claude-code.md
+```
+
+Press Ctrl+C to stop. The window and the command line share the same saved settings.
+
+| Option | What it does |
+|---|---|
+| `--agent`, `--provider` | Which agent, and how you sign in (`promptscope agents` lists them) |
+| `--region` | Vertex region, for Claude Code on Vertex |
+| `--custom-url` | Upstream base URL, for the custom agent |
+| `--port` | Port on 127.0.0.1 (default 8787) |
+| `--log-dir` | Folder for captures |
+| `--project` | Folder to open the agent in (with `--launch`) |
+| `--company-proxy` | `auto`, `off`, or a proxy URL |
+| `--launch` | Also open a terminal in the project folder with the agent ready |
+| `--force` | Ask the setup questions again |
+
+## Supported agents
+
+| Agent | Sign-in options | How it is pointed at the logger |
+|---|---|---|
+| Claude Code | Anthropic API / subscription, Google Vertex AI | `ANTHROPIC_BASE_URL` or `ANTHROPIC_VERTEX_BASE_URL` |
+| OpenAI Codex CLI | ChatGPT login, OpenAI API key | `codex -c openai_base_url=...` |
+| Gemini CLI | Login with Google, Gemini API key | `CODE_ASSIST_ENDPOINT` or `GOOGLE_GEMINI_BASE_URL` |
+| GitHub Copilot CLI | Individual, Business, Enterprise | `COPILOT_API_URL` |
+| OpenCode | Anthropic, OpenAI | `opencode.json` in the project folder (the window can write it) |
+| Mistral Vibe | Mistral API | `~/.vibe/config.toml` |
+| Anything else | Custom base URL | your agent's base-URL setting |
+
+Not supported: **Cursor CLI** and **Amp**. They build the system prompt on their own servers, so a local proxy never sees it.
+
+Four wire formats are captured: Anthropic Messages, OpenAI Chat Completions, OpenAI Responses and Gemini `generateContent`. Other traffic, such as token counting, model lists and telemetry, is forwarded but not logged. The window shows it as greyed "housekeeping" rows, hidden by default.
+
+## Company proxy
+
+```
+agent ──(127.0.0.1, direct)──▶ PromptScope ──(company proxy)──▶ AI provider
+```
+
+- Set `HTTPS_PROXY` (and `NO_PROXY` if needed) in your shell, or in a `.env` file in the folder you start `promptscope` from or next to the program. See `.env.example`. Variables already set in your shell take priority.
+- Upper- or lower-case names both work. HTTPS is tunnelled with `CONNECT`, so the provider still sees an encrypted connection end to end.
+- If the proxy needs a login, put it in the URL: `http://user:password@proxy:8080`. The password is never printed, written to logs or saved in settings.
+- When a company proxy is in use, the agent command also sets `NO_PROXY=localhost,127.0.0.1`. That way the agent talks to the logger directly instead of sending local traffic to the company proxy.
+- Certificates are checked against your operating system's certificate store. A proxy that inspects HTTPS with a company certificate works if that certificate is installed on the machine.
+- If the company proxy fails, the request fails with `502` and the reason. PromptScope never falls back to a direct connection.
+
+## What a capture contains
+
+Each call writes four files with the same name:
+
+- `<time>_<agent>.md`: readable version with **System prompt**, **Tools**, **Messages**, **Response** (rebuilt from the stream, with stop reason and token usage), **Other request parameters** and **Request headers** (secrets redacted).
+- `<time>_<agent>.request.txt`: the request body exactly as sent.
+- `<time>_<agent>.response.txt`: the raw response stream.
+- `<time>_<agent>.meta.json`: a small summary the window uses for its list.
+
+API keys and tokens are never written. `authorization`, `x-api-key`, `api-key`, `x-goog-api-key` and cookies are redacted, and headers never go into the `.txt` files. The conversation itself is written in full, so don't share captures that contain private code or data.
+
+## Troubleshooting
+
+- **No calls appear.** Start the agent after the logger is running, using the command shown or the Launch button. Agents read the base URL once, at startup. Check you picked the sign-in you actually use.
+- **Only housekeeping rows.** The agent reaches the logger, but its model calls use a format PromptScope doesn't recognise. The calls still work.
+- **`502` / "unsuccessful tunnel".** The company proxy refused the connection. Check its address and login, and that it allows the provider's host.
+- **"Port is busy".** Pick another port.
+- **Launch does nothing on Linux.** PromptScope looks for `x-terminal-emulator`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `kitty`, `alacritty`, `wezterm` or `xterm`. Install one, or copy the bash command instead.
+- **Same call repeating.** If one call returns the same status more than 20 times in 2 seconds, captures pause until it calms down. Requests are still forwarded.
+
+## Development
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+| Path | Role |
+|---|---|
+| `src/main.rs`, `src/cli.rs` | Command line |
+| `src/gui/` | The window (egui) and the capture viewer |
+| `src/agents.rs` | Agent catalogue: upstream host and how to point each agent at the logger |
+| `src/proxy.rs` | Forwarding, streaming, company proxy, burst guard |
+| `src/render/` | Wire-format parsers and the Markdown writer |
+| `src/capture.rs` | Writing and reading capture files |
+| `src/net.rs` | `.env`, `HTTPS_PROXY` / `NO_PROXY`, password redaction |
+| `src/launch.rs` | Opening a terminal in the project folder |
+| `src/session.rs`, `src/settings.rs` | Turning saved settings into a running setup |
