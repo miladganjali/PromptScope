@@ -67,6 +67,7 @@ jobs:
           else
             cp "target/${{ matrix.target }}/release/promptscope" "$name/"
             chmod +x "$name/promptscope"
+            cp assets/icon.png "$name/promptscope.png"
             tar -czf "$name.tar.gz" "$name"
             sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           fi

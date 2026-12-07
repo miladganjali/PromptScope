@@ -27,7 +27,12 @@ pub fn run() -> anyhow::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("PromptScope")
             .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([900.0, 520.0]),
+            .with_min_inner_size([900.0, 520.0])
+            .with_app_id("promptscope")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png"))
+                    .unwrap_or_default(),
+            ),
         ..Default::default()
     };
     // The windowing library panics when a system library (e.g. libxkbcommon) is missing.
