@@ -6,6 +6,8 @@ PromptScope is a small local proxy with a window and a command line. You point y
 
 Works on Windows and Linux. It's a single program, `promptscope`, with no runtime to install.
 
+**Documentation:** https://miladganjali.github.io/PromptScope/
+
 ## Download
 
 Ready-made builds for Windows (`.zip`) and Linux (`.tar.gz`) are on the [Releases](https://github.com/miladganjali/PromptScope/releases) page. Unpack and run `promptscope`. Each file has a `.sha256` checksum next to it.

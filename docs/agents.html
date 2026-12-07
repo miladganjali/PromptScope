@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agents · PromptScope</title>
+  <meta name="description" content="Which AI coding agents PromptScope supports and how each one is pointed at it.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <script>try{var t=localStorage.getItem("ps-theme")||(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");document.documentElement.dataset.theme=t}catch(e){}</script>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">PromptScope</a>
+      <nav class="nav" aria-label="Main">
+        <a href="guide.html">Guide</a>
+        <a href="agents.html" aria-current="page">Agents</a>
+        <a href="proxy.html">Proxy &amp; captures</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="icon-btn" href="https://github.com/miladganjali/PromptScope" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">
+          <svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <button class="icon-btn menu-btn" type="button" data-menu aria-label="Open menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs">
+    <aside class="sidebar" aria-label="On this page">
+      <h4>Agents</h4>
+      <ul>
+        <li><a href="#overview">Overview</a></li>
+        <li><a href="#claude-code">Claude Code</a></li>
+        <li><a href="#codex">OpenAI Codex CLI</a></li>
+        <li><a href="#gemini">Gemini CLI</a></li>
+        <li><a href="#copilot">GitHub Copilot CLI</a></li>
+        <li><a href="#opencode">OpenCode</a></li>
+        <li><a href="#vibe">Mistral Vibe</a></li>
+        <li><a href="#custom">Other agents</a></li>
+        <li><a href="#formats">Wire formats</a></li>
+        <li><a href="#unsupported">Not supported</a></li>
+      </ul>
+      <h4>More</h4>
+      <ul>
+        <li><a href="guide.html">Guide</a></li>
+        <li><a href="proxy.html">Proxy &amp; captures</a></li>
+      </ul>
+    </aside>
+
+    <main class="content" id="main">
+      <h1>Agents</h1>
+      <p class="subtitle">PromptScope works with any agent that lets you change the address it sends model requests to. The window and <code>promptscope run</code> show the exact command for the agent you pick.</p>
+
+      <h2 id="overview">Overview<a class="anchor" href="#overview" aria-label="Link to Overview">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Agent</th><th>Sign-in options</th><th>How it is pointed at PromptScope</th></tr></thead>
+          <tbody>
+            <tr><td>Claude Code</td><td>Anthropic API / subscription, Google Vertex AI</td><td><code>ANTHROPIC_BASE_URL</code> or <code>ANTHROPIC_VERTEX_BASE_URL</code></td></tr>
+            <tr><td>OpenAI Codex CLI</td><td>ChatGPT login, OpenAI API key</td><td><code>codex -c openai_base_url=...</code></td></tr>
+            <tr><td>Gemini CLI</td><td>Login with Google, Gemini API key</td><td><code>CODE_ASSIST_ENDPOINT</code> or <code>GOOGLE_GEMINI_BASE_URL</code></td></tr>
+            <tr><td>GitHub Copilot CLI</td><td>Individual, Business, Enterprise</td><td><code>COPILOT_API_URL</code></td></tr>
+            <tr><td>OpenCode</td><td>Anthropic, OpenAI</td><td><code>opencode.json</code> in the project folder (the window can write it)</td></tr>
+            <tr><td>Mistral Vibe</td><td>Mistral API</td><td><code>~/.vibe/config.toml</code></td></tr>
+            <tr><td>Anything else</td><td>Custom base URL</td><td>your agent's base-URL setting</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The examples below use the default port, <code>8787</code>. Run <code>promptscope agents</code> to list every agent and provider id.</p>
+      <div class="callout">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+        <p>Agents read their base URL at startup. Start PromptScope first, then start (or restart) the agent.</p>
+      </div>
+
+      <h2 id="claude-code">Claude Code<a class="anchor" href="#claude-code" aria-label="Link to Claude Code">#</a></h2>
+      <div class="agent">
+        <h3>Anthropic API / Claude subscription login <span class="id">--agent claude-code --provider anthropic</span></h3>
+        <div class="code"><div class="code-head"><span class="code-lang">powershell</span><button class="copy-btn" type="button">Copy</button></div><pre>$env:ANTHROPIC_BASE_URL="http://127.0.0.1:8787"; $env:ENABLE_TOOL_SEARCH="true"; claude</pre></div>
+        <div class="code"><div class="code-head"><span class="code-lang">bash</span><button class="copy-btn" type="button">Copy</button></div><pre>ANTHROPIC_BASE_URL=http://127.0.0.1:8787 ENABLE_TOOL_SEARCH=true claude</pre></div>
+        <p><code>ENABLE_TOOL_SEARCH=true</code> keeps tool search on: Claude Code turns it off by default when the base URL is not Anthropic's.</p>
+      </div>
+      <div class="agent">
+        <h3>Google Vertex AI <span class="id">--provider vertex --region us-east5</span></h3>
+        <p>Only if you already run Claude Code with <code>CLAUDE_CODE_USE_VERTEX=1</code>. PromptScope sets <code>ANTHROPIC_VERTEX_BASE_URL</code> to <code>http://127.0.0.1:8787/v1</code>. <code>CLAUDE_CODE_USE_VERTEX=1</code>, <code>CLOUD_ML_REGION</code> and <code>ANTHROPIC_VERTEX_PROJECT_ID</code> must already be set. Use <code>--region global</code> for the global endpoint.</p>
+      </div>
+
+      <h2 id="codex">OpenAI Codex CLI<a class="anchor" href="#codex" aria-label="Link to OpenAI Codex CLI">#</a></h2>
+      <div class="agent">
+        <h3>ChatGPT login <span class="id">--agent codex --provider chatgpt</span></h3>
+        <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>codex -c openai_base_url=http://127.0.0.1:8787/backend-api/codex</pre></div>
+      </div>
+      <div class="agent">
+        <h3>OpenAI API key <span class="id">--provider openai-api</span></h3>
+        <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>codex -c openai_base_url=http://127.0.0.1:8787/v1</pre></div>
+      </div>
+
+      <h2 id="gemini">Gemini CLI<a class="anchor" href="#gemini" aria-label="Link to Gemini CLI">#</a></h2>
+      <div class="agent">
+        <h3>Login with Google <span class="id">--agent gemini-cli --provider google-login</span></h3>
+        <div class="code"><div class="code-head"><span class="code-lang">bash</span><button class="copy-btn" type="button">Copy</button></div><pre>CODE_ASSIST_ENDPOINT=http://127.0.0.1:8787 gemini</pre></div>
+      </div>
+      <div class="agent">
+        <h3>Gemini API key <span class="id">--provider api-key</span></h3>
+        <div class="code"><div class="code-head"><span class="code-lang">bash</span><button class="copy-btn" type="button">Copy</button></div><pre>GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8787 gemini</pre></div>
+      </div>
+
+      <h2 id="copilot">GitHub Copilot CLI<a class="anchor" href="#copilot" aria-label="Link to GitHub Copilot CLI">#</a></h2>
+      <div class="agent">
+        <h3>Individual / Pro, Business, Enterprise <span class="id">--agent copilot --provider individual|business|enterprise</span></h3>
+        <div class="code"><div class="code-head"><span class="code-lang">bash</span><button class="copy-btn" type="button">Copy</button></div><pre>COPILOT_API_URL=http://127.0.0.1:8787 copilot</pre></div>
+        <p>Pick the provider that matches your plan: it decides which Copilot API host PromptScope forwards to.</p>
+      </div>
+
+      <h2 id="opencode">OpenCode<a class="anchor" href="#opencode" aria-label="Link to OpenCode">#</a></h2>
+      <div class="agent">
+        <h3>Anthropic or OpenAI <span class="id">--agent opencode --provider anthropic|openai</span></h3>
+        <p>Add this to <code>opencode.json</code> in your project folder (the window has a button that writes it), then run <code>opencode</code>. Delete it again when you stop logging.</p>
+        <div class="code"><div class="code-head"><span class="code-lang">opencode.json</span><button class="copy-btn" type="button">Copy</button></div><pre>{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "anthropic": {
+      "options": {
+        "baseURL": "http://127.0.0.1:8787/v1"
+      }
+    }
+  }
+}</pre></div>
+      </div>
+
+      <h2 id="vibe">Mistral Vibe<a class="anchor" href="#vibe" aria-label="Link to Mistral Vibe">#</a></h2>
+      <div class="agent">
+        <h3>Mistral API <span class="id">--agent mistral-vibe --provider mistral</span></h3>
+        <p>Replace the existing <code>mistral</code> provider block in <code>~/.vibe/config.toml</code>, then run <code>vibe</code>. Put the old <code>api_base</code> back when you are done.</p>
+        <div class="code"><div class="code-head"><span class="code-lang">config.toml</span><button class="copy-btn" type="button">Copy</button></div><pre>[[providers]]
+name = "mistral"
+api_base = "http://127.0.0.1:8787/v1"
+api_key_env_var = "MISTRAL_API_KEY"</pre></div>
+      </div>
+
+      <h2 id="custom">Other agents<a class="anchor" href="#custom" aria-label="Link to Other agents">#</a></h2>
+      <div class="agent">
+        <h3>Custom base URL <span class="id">--agent custom --custom-url https://api.example.com/v1</span></h3>
+        <p>Give the base URL your agent normally talks to. PromptScope forwards to it, and you point your agent's base-URL setting at <code>http://127.0.0.1:8787</code> plus the same path (for example <code>http://127.0.0.1:8787/v1</code>).</p>
+      </div>
+
+      <h2 id="formats">Wire formats<a class="anchor" href="#formats" aria-label="Link to Wire formats">#</a></h2>
+      <p>Four request formats are captured:</p>
+      <ul>
+        <li>Anthropic Messages</li>
+        <li>OpenAI Chat Completions</li>
+        <li>OpenAI Responses</li>
+        <li>Gemini <code>generateContent</code></li>
+      </ul>
+      <p>Other traffic, such as token counting, model lists and telemetry, is forwarded but not logged. The window shows it as greyed "housekeeping" rows, hidden by default.</p>
+
+      <h2 id="unsupported">Not supported<a class="anchor" href="#unsupported" aria-label="Link to Not supported">#</a></h2>
+      <p><strong>Cursor</strong> and <strong>Amp</strong> build the system prompt on their own servers, so a local proxy never sees it.</p>
+      <p>Desktop chat apps such as the <strong>Claude app</strong> don't offer a base-URL setting: they talk to their own web backend rather than the model API, so there is no way to point them at PromptScope.</p>
+
+      <nav class="pager" aria-label="Pages">
+        <a href="guide.html"><small>Previous</small><strong>← Guide</strong></a>
+        <a class="next" href="proxy.html"><small>Next</small><strong>Proxy &amp; captures →</strong></a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>PromptScope</span>
+      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a></span>
+    </div>
+  </footer>
+
+  <script src="assets/main.js"></script>
+</body>
+</html>

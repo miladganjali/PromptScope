@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Proxy &amp; captures · PromptScope</title>
+  <meta name="description" content="Using PromptScope behind a company proxy, what each capture contains, and troubleshooting.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <script>try{var t=localStorage.getItem("ps-theme")||(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");document.documentElement.dataset.theme=t}catch(e){}</script>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">PromptScope</a>
+      <nav class="nav" aria-label="Main">
+        <a href="guide.html">Guide</a>
+        <a href="agents.html">Agents</a>
+        <a href="proxy.html" aria-current="page">Proxy &amp; captures</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="icon-btn" href="https://github.com/miladganjali/PromptScope" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">
+          <svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <button class="icon-btn menu-btn" type="button" data-menu aria-label="Open menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs">
+    <aside class="sidebar" aria-label="On this page">
+      <h4>Proxy &amp; captures</h4>
+      <ul>
+        <li><a href="#company-proxy">Company proxy</a></li>
+        <li><a href="#captures">What a capture contains</a></li>
+        <li><a href="#privacy">Secrets &amp; privacy</a></li>
+        <li><a href="#troubleshooting">Troubleshooting</a></li>
+      </ul>
+      <h4>More</h4>
+      <ul>
+        <li><a href="guide.html">Guide</a></li>
+        <li><a href="agents.html">Agents</a></li>
+      </ul>
+    </aside>
+
+    <main class="content" id="main">
+      <h1>Proxy &amp; captures</h1>
+      <p class="subtitle">Run PromptScope behind a company proxy, read the files it writes, and fix common problems.</p>
+
+      <h2 id="company-proxy">Company proxy<a class="anchor" href="#company-proxy" aria-label="Link to Company proxy">#</a></h2>
+      <div class="code"><div class="code-head"><span class="code-lang">route</span><button class="copy-btn" type="button">Copy</button></div><pre>agent ──(127.0.0.1, direct)──▶ PromptScope ──(company proxy)──▶ AI provider</pre></div>
+      <ul>
+        <li>Set <code>HTTPS_PROXY</code> (and <code>NO_PROXY</code> if needed) in your shell, or in a <code>.env</code> file in the folder you start <code>promptscope</code> from or next to the program. See <code>.env.example</code>. Variables already set in your shell take priority.</li>
+        <li>Upper- or lower-case names both work. HTTPS is tunnelled with <code>CONNECT</code>, so the provider still sees an encrypted connection end to end.</li>
+        <li>If the proxy needs a login, put it in the URL: <code>http://user:password@proxy:8080</code>. The password is never printed, written to logs or saved in settings.</li>
+        <li>When a company proxy is in use, the agent command also sets <code>NO_PROXY=localhost,127.0.0.1</code>. That way the agent talks to PromptScope directly instead of sending local traffic to the company proxy.</li>
+        <li>Certificates are checked against your operating system's certificate store. A proxy that inspects HTTPS with a company certificate works if that certificate is installed on the machine.</li>
+      </ul>
+      <div class="code"><div class="code-head"><span class="code-lang">.env</span><button class="copy-btn" type="button">Copy</button></div><pre>HTTPS_PROXY=http://proxy.mycompany.com:8080
+NO_PROXY=localhost,127.0.0.1</pre></div>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p>If the company proxy fails, the request fails with <code>502</code> and the reason. PromptScope never falls back to a direct connection.</p>
+      </div>
+
+      <h2 id="captures">What a capture contains<a class="anchor" href="#captures" aria-label="Link to What a capture contains">#</a></h2>
+      <p>Each call writes four files with the same name:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>File</th><th>Contents</th></tr></thead>
+          <tbody>
+            <tr><td><code>&lt;time&gt;_&lt;agent&gt;.md</code></td><td>Readable version with <strong>System prompt</strong>, <strong>Tools</strong>, <strong>Messages</strong>, <strong>Response</strong> (rebuilt from the stream, with stop reason and token usage), <strong>Other request parameters</strong> and <strong>Request headers</strong> (secrets redacted)</td></tr>
+            <tr><td><code>&lt;time&gt;_&lt;agent&gt;.request.txt</code></td><td>The request body exactly as sent</td></tr>
+            <tr><td><code>&lt;time&gt;_&lt;agent&gt;.response.txt</code></td><td>The raw response stream</td></tr>
+            <tr><td><code>&lt;time&gt;_&lt;agent&gt;.meta.json</code></td><td>A small summary the window uses for its list</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>To print a capture's Markdown again, run <code>promptscope render path\to\capture.md</code>.</p>
+
+      <h2 id="privacy">Secrets &amp; privacy<a class="anchor" href="#privacy" aria-label="Link to Secrets and privacy">#</a></h2>
+      <p>API keys and tokens are never written. <code>authorization</code>, <code>x-api-key</code>, <code>api-key</code>, <code>x-goog-api-key</code> and cookies are redacted, and headers never go into the <code>.txt</code> files.</p>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p>The conversation itself is written in full, so don't share captures that contain private code or data.</p>
+      </div>
+
+      <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
+      <h3>No calls appear</h3>
+      <p>Start the agent after PromptScope is running, using the command shown or the Launch button. Agents read the base URL once, at startup. Check you picked the sign-in you actually use.</p>
+      <h3>Only housekeeping rows</h3>
+      <p>The agent reaches PromptScope, but its model calls use a format PromptScope doesn't recognise. The calls still work.</p>
+      <h3><code>502</code> / "unsuccessful tunnel"</h3>
+      <p>The company proxy refused the connection. Check its address and login, and that it allows the provider's host.</p>
+      <h3>"Port is busy"</h3>
+      <p>Pick another port.</p>
+      <h3>Launch does nothing on Linux</h3>
+      <p>PromptScope looks for <code>x-terminal-emulator</code>, <code>gnome-terminal</code>, <code>konsole</code>, <code>xfce4-terminal</code>, <code>kitty</code>, <code>alacritty</code>, <code>wezterm</code> or <code>xterm</code>. Install one, or copy the bash command instead.</p>
+      <h3>Same call repeating</h3>
+      <p>If one call returns the same status more than 20 times in 2 seconds, captures pause until it calms down. Requests are still forwarded.</p>
+
+      <nav class="pager" aria-label="Pages">
+        <a href="agents.html"><small>Previous</small><strong>← Agents</strong></a>
+        <a class="next" href="index.html"><small>Back to</small><strong>Home →</strong></a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>PromptScope</span>
+      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a></span>
+    </div>
+  </footer>
+
+  <script src="assets/main.js"></script>
+</body>
+</html>
