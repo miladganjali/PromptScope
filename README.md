@@ -6,6 +6,10 @@ PromptScope is a small local proxy with a window and a command line. You point y
 
 Works on Windows and Linux. It's a single program, `promptscope`, with no runtime to install.
 
+## Download
+
+Ready-made builds for Windows (`.zip`) and Linux (`.tar.gz`) are on the [Releases](https://github.com/miladganjali/PromptScope/releases) page. Unpack and run `promptscope`. Each file has a `.sha256` checksum next to it.
+
 ## Build
 
 You need [Rust](https://rustup.rs) (stable) and a C compiler.
@@ -124,6 +128,17 @@ API keys and tokens are never written. `authorization`, `x-api-key`, `api-key`, 
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+### Releasing
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`). Bump `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` updates, commit, then push a matching tag:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The workflow checks that the tag matches `Cargo.toml`, runs the tests, builds Windows and Linux binaries and publishes a release with them and auto-generated notes.
 
 | Path | Role |
 |---|---|
