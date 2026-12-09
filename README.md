@@ -101,7 +101,8 @@ Run agents, including GUI ones like VS Code with Copilot Chat or Cline, in a Doc
 sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept proxy (127.0.0.1:8899) ──▶ AI provider
 ```
 
-- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 5 GB of disk for the image. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
+- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 5 GB of disk for the image.
+- **Image:** the desktop and the open-source agents come ready-made from GitHub (`ghcr.io/miladganjali/promptscope-sandbox-base`). VS Code, Claude Code and Copilot may not be republished, so PromptScope installs them on your machine from their vendors, on top. If the download fails, it builds everything locally instead. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
 - **Desktop:** the sandbox is a Linux desktop you open in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace`.
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
@@ -117,7 +118,7 @@ sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept p
 In the window, use the **Sandbox** card. From the command line:
 
 ```bash
-promptscope sandbox build                     # once, a few minutes
+promptscope sandbox build                     # once: downloads the base, installs the rest (--local: build all here)
 promptscope sandbox start --project . --open  # logs calls in this terminal
 promptscope sandbox shell                     # a shell inside, from another terminal
 promptscope sandbox paste                     # send your clipboard or screenshot (--watch: every copy)
@@ -178,6 +179,8 @@ git push origin v0.1.0
 ```
 
 The workflow checks that the tag matches `Cargo.toml`, runs the tests, builds Windows and Linux binaries and publishes a release with them and auto-generated notes.
+
+The same tag starts `.github/workflows/sandbox-image.yml`, which publishes the sandbox base image to `ghcr.io/miladganjali/promptscope-sandbox-base`. It also runs when `sandbox/base.Dockerfile` changes on `main`. The package must be public once (Packages → `promptscope-sandbox-base` → Package settings → Change visibility), or users can't download it and PromptScope builds the base locally instead.
 
 | Path | Role |
 |---|---|

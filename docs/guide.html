@@ -58,6 +58,7 @@
       <ul>
         <li><a href="agents.html">Agents</a></li>
         <li><a href="proxy.html">Proxy &amp; captures</a></li>
+        <li><a href="sandbox.html">Sandbox</a></li>
       </ul>
     </aside>
 
@@ -133,6 +134,7 @@ promptscope render path\to\capture.md   <span class="c-cmt"># print a capture's 
       <div class="code"><div class="code-head"><span class="code-lang">powershell</span><button class="copy-btn" type="button">Copy</button></div><pre>git tag v0.1.0
 git push origin v0.1.0</pre></div>
       <p>The workflow checks that the tag matches <code>Cargo.toml</code>, runs the tests, builds Windows and Linux binaries and publishes a release with them and auto-generated notes.</p>
+      <p>The same tag starts <code>.github/workflows/sandbox-image.yml</code>, which publishes the sandbox base image to <code>ghcr.io/miladganjali/promptscope-sandbox-base</code>. It also runs when <code>sandbox/base.Dockerfile</code> changes on <code>main</code>. Make the package public once (<strong>Packages → promptscope-sandbox-base → Package settings → Change visibility</strong>), or users can't download it and PromptScope builds the base on their machine instead.</p>
 
       <nav class="pager" aria-label="Pages">
         <a href="index.html"><small>Previous</small><strong>← Home</strong></a>

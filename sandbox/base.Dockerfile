@@ -1,7 +1,15 @@
-# PromptScope sandbox: a Linux desktop (noVNC) with AI coding agents, whose only way out
-# is the PromptScope intercept proxy on the host. Built by `promptscope sandbox build`.
+# PromptScope sandbox, base image: a Linux desktop (noVNC) whose only way out is the
+# PromptScope intercept proxy on the host, with the open-source CLI agents.
+#
+# Published as ghcr.io/miladganjali/promptscope-sandbox-base:<first 12 hex digits of this
+# file's SHA-256> by .github/workflows/sandbox-image.yml. Everything in it is open source
+# and may be redistributed. Proprietary tools (VS Code, Claude Code, Copilot) are not in
+# it: agents.Dockerfile installs them on the user's machine, from their vendors.
 
 FROM debian:bookworm-slim
+
+LABEL org.opencontainers.image.source="https://github.com/miladganjali/PromptScope" \
+      org.opencontainers.image.description="PromptScope sandbox base: a Linux desktop whose only way out is PromptScope"
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 
@@ -20,33 +28,22 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# CLI agents.
-RUN npm install -g --no-fund --no-audit \
-        @anthropic-ai/claude-code @openai/codex @google/gemini-cli @github/copilot opencode-ai \
+# Clipboard bridge: PromptScope puts text and screenshots on the desktop's clipboard.
+RUN apt-get update && apt-get install -y --no-install-recommends xclip && rm -rf /var/lib/apt/lists/*
+
+# Open-source CLI agents.
+RUN npm install -g --no-fund --no-audit @openai/codex @google/gemini-cli opencode-ai \
     && npm cache clean --force
 RUN PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install mistral-vibe \
     || echo "mistral-vibe could not be installed; skipping"
-
-# VS Code with AI extensions in a shared extensions folder.
-RUN curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /usr/share/keyrings/microsoft.gpg \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/code stable main" \
-        > /etc/apt/sources.list.d/vscode.list \
-    && apt-get update && apt-get install -y --no-install-recommends code \
-    && rm -rf /var/lib/apt/lists/*
-RUN mkdir -p /opt/vscode-ext \
-    && for ext in anthropic.claude-code GitHub.copilot-chat saoudrizwan.claude-dev RooVeterinaryInc.roo-cline; do \
-         /usr/bin/code --no-sandbox --user-data-dir /tmp/vscode-root --extensions-dir /opt/vscode-ext \
-           --install-extension "$ext" --force || echo "could not install $ext"; \
-       done \
-    && rm -rf /tmp/vscode-root
 
 # The user that runs the desktop and the agents (no sudo), and the user that owns the
 # proxy token and is the only one allowed to reach the host.
 RUN useradd -m -s /bin/bash -u 1000 agent \
     && useradd -r -s /usr/sbin/nologin psrelay \
     && mkdir -p /workspace /etc/promptscope \
-    && chown agent:agent /workspace \
-    && chown -R agent:agent /opt/vscode-ext
+    && mkdir -p /opt/vscode-ext \
+    && chown agent:agent /workspace /opt/vscode-ext
 
 # VS Code wrapper: shared extensions, no Chromium sandbox (not available in a container)
 # and the proxy for the Chromium side.
@@ -238,11 +235,7 @@ Terminal=false
 EOF
 
 RUN chmod +x /usr/local/bin/code /usr/local/bin/promptscope-entrypoint \
-    && sed -i 's#/usr/share/code/code#/usr/local/bin/code#g' /usr/share/applications/com.microsoft.VSCode*.desktop \
     && ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html
-
-# Clipboard bridge: PromptScope puts text and screenshots on the desktop's clipboard.
-RUN apt-get update && apt-get install -y --no-install-recommends xclip && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
 EXPOSE 6080

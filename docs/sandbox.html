@@ -48,6 +48,7 @@
       <ul>
         <li><a href="#how">How it works</a></li>
         <li><a href="#start">Start it</a></li>
+        <li><a href="#image">Where the image comes from</a></li>
         <li><a href="#clipboard">Copy and paste</a></li>
         <li><a href="#inside">What's inside</a></li>
         <li><a href="#certificate">The certificate</a></li>
@@ -81,18 +82,26 @@
       <p>You need <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>, or Docker Engine on Linux, and about 5 GB of disk space for the image.</p>
       <ol>
         <li>In the window, choose a <strong>project folder</strong>.</li>
-        <li>In the <strong>Sandbox</strong> card, click <strong>Build sandbox image</strong>. The first build takes several minutes, and you only need to build again after an update.</li>
+        <li>In the <strong>Sandbox</strong> card, click <strong>Set up sandbox image</strong>. PromptScope downloads the desktop and the open-source agents from GitHub (about 1.5 GB), then installs VS Code, Claude Code and Copilot from their vendors. You only need to do this again after an update.</li>
         <li>Click <strong>Start sandbox</strong>. The desktop opens in your browser.</li>
         <li>Open <strong>Agent terminal</strong> on the desktop, or click <strong>Open terminal</strong> to get a shell on your machine. Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
       </ol>
       <p>From the command line:</p>
-      <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox build
+      <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox build      # --local: build the desktop here instead of downloading it
 promptscope sandbox start --project . --open
 promptscope sandbox shell      # in another terminal
 promptscope sandbox paste      # send your clipboard or screenshot (--watch: every copy)
 promptscope sandbox copy       # copy the sandbox's clipboard here
 promptscope sandbox stop
 promptscope sandbox proxy      # only the intercept proxy, for your own container or VM</pre></div>
+
+      <h2 id="image">Where the image comes from<a class="anchor" href="#image" aria-label="Link to Where the image comes from">#</a></h2>
+      <p>The sandbox image has two parts:</p>
+      <ul>
+        <li><strong>The base</strong>: the Linux desktop, Firefox, Node.js, Python, the firewall and relay, and the open-source agents (Codex, Gemini CLI, OpenCode). It is published on GitHub as <code>ghcr.io/miladganjali/promptscope-sandbox-base</code>, so you download it instead of building it. Each version of PromptScope uses the base whose tag matches its own recipe.</li>
+        <li><strong>The agents layer</strong>: VS Code with its extensions, Claude Code and GitHub Copilot CLI. Their licenses don't allow them to be republished, so PromptScope installs them on your machine, from their vendors, on top of the base. This takes a minute or two.</li>
+      </ul>
+      <p>If the download fails, PromptScope builds the base on your machine instead. <strong>Build it all here instead</strong> (or <code>sandbox build --local</code>) skips the download.</p>
 
       <h2 id="clipboard">Copy and paste<a class="anchor" href="#clipboard" aria-label="Link to Copy and paste">#</a></h2>
       <p>The desktop in the browser can't take pictures from your clipboard, and it mangles text outside Latin-1. Use the buttons in the <strong>Sandbox</strong> card instead:</p>
@@ -148,6 +157,8 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
       <h3>"Docker not running"</h3>
       <p>Start Docker Desktop and wait until it says the engine is running.</p>
+      <h3>The base image does not download</h3>
+      <p>Docker downloads it with its own proxy setting, not PromptScope's. Behind a company proxy, set it in Docker Desktop under <strong>Settings → Resources → Proxies</strong>. PromptScope builds the base on your machine when the download fails, so setup still finishes, only more slowly.</p>
       <h3>An app says it has no internet</h3>
       <p>The app ignores the proxy settings (<code>HTTPS_PROXY</code>, or <code>--proxy-server</code> for Chromium-based apps), so the firewall blocks it. This is by design: nothing leaves the sandbox without going through PromptScope.</p>
       <h3>Certificate errors in one app</h3>

@@ -230,7 +230,7 @@ impl App {
                             s.message = Some((
                                 false,
                                 match what {
-                                    "Building" => "Image built.".to_string(),
+                                    "Setting up" => "Sandbox image ready.".to_string(),
                                     "Starting" => format!(
                                         "Sandbox running. Its model calls appear in the list. Desktop: {}",
                                         sb::desktop_url(self.settings.sandbox_desktop_port)
@@ -358,18 +358,22 @@ impl App {
                 p.text,
             ),
             Some(Status::NoImage) => {
-                if ui
-                    .add_enabled(!busy, primary_button(&p, "⬇  Build sandbox image").min_size(size))
-                    .on_hover_text("Downloads and installs the desktop, Node, the CLI agents and VS Code: a few GB, several minutes the first time.")
-                    .clicked()
-                {
+                let download = ui
+                    .add_enabled(!busy, primary_button(&p, "⬇  Set up sandbox image").min_size(size))
+                    .on_hover_text("Downloads the desktop and the open-source agents from GitHub (about 1.5 GB), then installs VS Code, Claude Code and Copilot from their vendors.")
+                    .clicked();
+                let local = ui
+                    .add_enabled(!busy, egui::Button::new("Build it all here instead").small())
+                    .on_hover_text("Skip the download from GitHub and build the desktop on this computer. Slower, unless Docker already has most of it cached.")
+                    .clicked();
+                if download || local {
                     let extra = self.settings.extra_packages.clone();
                     self.sync_proxy_setting();
                     let proxy = sb::company_proxy(&self.settings, &self.env);
                     self.sandbox.log.clear();
                     self.sandbox.show_log = true;
-                    self.sandbox_job("Building", move |tx| {
-                        sb::build(&extra, proxy.as_deref(), |l| {
+                    self.sandbox_job("Setting up", move |tx| {
+                        sb::build(&extra, proxy.as_deref(), local, |l| {
                             let _ = tx.send(Msg::Line(l));
                         })
                     });
@@ -380,22 +384,30 @@ impl App {
                     ui.horizontal(|ui| {
                         let w = (ui.available_width() - 8.0) / 2.0;
                         if ui
-                            .add_enabled(!busy, primary_button(&p, "🖥  Open desktop").min_size(egui::vec2(w, 34.0)))
+                            .add_enabled(
+                                !busy,
+                                primary_button(&p, "🖥  Open desktop").min_size(egui::vec2(w, 34.0)),
+                            )
                             .clicked()
-                            && let Err(e) = open_url(&sb::desktop_url(self.settings.sandbox_desktop_port))
+                            && let Err(e) =
+                                open_url(&sb::desktop_url(self.settings.sandbox_desktop_port))
                         {
                             self.sandbox.message = Some((true, format!("{e:#}")));
                         }
                         if ui
-                            .add_enabled(!busy, egui::Button::new("⌨  Open terminal").min_size(egui::vec2(w, 34.0)))
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new("⌨  Open terminal").min_size(egui::vec2(w, 34.0)),
+                            )
                             .on_hover_text("A shell inside the sandbox, in /workspace")
                             .clicked()
                         {
                             let dir = std::env::temp_dir();
-                            self.sandbox.message = match launch_agent(&dir, &[], Some(&sb::shell_command())) {
-                                Ok(_) => None,
-                                Err(e) => Some((true, format!("{e:#}"))),
-                            };
+                            self.sandbox.message =
+                                match launch_agent(&dir, &[], Some(&sb::shell_command())) {
+                                    Ok(_) => None,
+                                    Err(e) => Some((true, format!("{e:#}"))),
+                                };
                         }
                     });
                     ui.add_space(4.0);
@@ -435,7 +447,10 @@ impl App {
                     }
                     ui.add_space(4.0);
                     if ui
-                        .add_enabled(!busy, theme::danger_button(&p, "■  Stop sandbox").min_size(size))
+                        .add_enabled(
+                            !busy,
+                            theme::danger_button(&p, "■  Stop sandbox").min_size(size),
+                        )
                         .clicked()
                     {
                         self.sandbox_stop();

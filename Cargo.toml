@@ -1,6 +1,6 @@
 [package]
 name = "promptscope"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Milad Ganjali"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -27,6 +27,7 @@ rand = "0.10.5"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "stream"] }
 rfd = "0.18.0"
+ring = "0.17.14"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }

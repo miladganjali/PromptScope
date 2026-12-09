@@ -48,8 +48,13 @@ pub enum Cmd {
 pub enum SandboxCmd {
     /// Show whether Docker, the image and the sandbox are ready.
     Status,
-    /// Build the sandbox image (a few minutes the first time).
-    Build,
+    /// Set up the sandbox image: download the base from GitHub, then install VS Code,
+    /// Claude Code and Copilot from their vendors.
+    Build {
+        /// Build the base here too instead of downloading it.
+        #[arg(long)]
+        local: bool,
+    },
     /// Start the sandbox and log its traffic in this terminal.
     Start {
         /// Project folder to mount as /workspace (default: the saved one, else this folder).
@@ -377,11 +382,12 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
                 println!("  {why}");
             }
             println!("  image: {}", sb::image_tag(&settings.extra_packages));
+            println!("  base:  {}", sb::base_image());
         }
-        SandboxCmd::Build => {
+        SandboxCmd::Build { local } => {
             load_dotenv();
             let proxy = sb::company_proxy(&settings, &process_env());
-            sb::build(&settings.extra_packages, proxy.as_deref(), |line| {
+            sb::build(&settings.extra_packages, proxy.as_deref(), local, |line| {
                 println!("{line}")
             })?;
             println!("\nBuilt {}.", sb::image_tag(&settings.extra_packages));

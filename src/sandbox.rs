@@ -13,7 +13,12 @@ pub const CONTAINER: &str = "promptscope-sandbox";
 pub const HOME_VOLUME: &str = "promptscope-home";
 pub const DEFAULT_PROXY_PORT: u16 = 8899;
 pub const DEFAULT_DESKTOP_PORT: u16 = 6080;
-const DOCKERFILE: &str = include_str!("../sandbox/Dockerfile");
+/// The published base image (desktop, firewall, relay, open-source agents).
+const BASE_DOCKERFILE: &str = include_str!("../sandbox/base.Dockerfile");
+/// The proprietary tools, built on the user's machine on top of the base.
+const AGENTS_DOCKERFILE: &str = include_str!("../sandbox/agents.Dockerfile");
+/// Where `.github/workflows/sandbox-image.yml` publishes the base image.
+pub const BASE_REPO: &str = "ghcr.io/miladganjali/promptscope-sandbox-base";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -67,7 +72,18 @@ fn run(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The Dockerfile plus a layer for the extra packages from the settings. Entries are apt
+/// The base image for this version: tagged with the first 12 hex digits of the SHA-256 of
+/// `base.Dockerfile`, as the publishing workflow computes it with `sha256sum`.
+pub fn base_image() -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, BASE_DOCKERFILE.as_bytes());
+    let hex: String = digest.as_ref()[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{BASE_REPO}:{hex}")
+}
+
+/// The agents layer plus a layer for the extra packages from the settings. Entries are apt
 /// package names, or `npm:<package>` for global npm packages.
 pub fn recipe(extra: &[String]) -> String {
     let (npm, apt): (Vec<&str>, Vec<&str>) = extra
@@ -79,7 +95,7 @@ pub fn recipe(extra: &[String]) -> String {
                     .all(|c| c.is_ascii_alphanumeric() || "@/:._+-".contains(c))
         })
         .partition(|s| s.starts_with("npm:"));
-    let mut r = DOCKERFILE.to_string();
+    let mut r = AGENTS_DOCKERFILE.to_string();
     if !apt.is_empty() {
         r.push_str(&format!(
             "\nRUN apt-get update && apt-get install -y --no-install-recommends {} && rm -rf /var/lib/apt/lists/*\n",
@@ -103,13 +119,17 @@ fn fnv(s: &str) -> u64 {
     })
 }
 
-/// `promptscope-sandbox:<version>-<recipe hash>`.
+/// `promptscope-sandbox:<version>-<hash of the base image and the recipe>`.
 pub fn image_tag(extra: &[String]) -> String {
     format!(
         "{IMAGE}:{}-{:08x}",
         env!("CARGO_PKG_VERSION"),
-        fnv(&recipe(extra)) as u32
+        fnv(&format!("{}\n{}", base_image(), recipe(extra))) as u32
     )
+}
+
+fn image_exists(image: &str) -> bool {
+    run(&["image", "inspect", "--format", "{{.Id}}", image]).is_ok()
 }
 
 pub fn status(extra: &[String]) -> Status {
@@ -130,7 +150,7 @@ pub fn status(extra: &[String]) -> Status {
     {
         return Status::Running;
     }
-    if run(&["image", "inspect", "--format", "{{.Id}}", &image_tag(extra)]).is_err() {
+    if !image_exists(&image_tag(extra)) {
         return Status::NoImage;
     }
     Status::Stopped
@@ -177,16 +197,65 @@ fn proxy_for_container(url: &str) -> String {
     u.to_string().trim_end_matches('/').to_string()
 }
 
-/// Build the image, calling `on_line` for each line of build output. Downloads go through
-/// `company_proxy` when there is one (Docker keeps these build arguments out of the image).
+/// Set up the image, calling `on_line` for each line of output:
+/// 1. the base image: already here, else downloaded from GitHub, else built here
+///    (`local` skips the download);
+/// 2. the agents layer and the extra packages, always built here.
+///
+/// Builds download through `company_proxy` when there is one (Docker keeps these build
+/// arguments out of the image). Downloads of the base image use Docker's own proxy setting.
 pub fn build(
     extra: &[String],
     company_proxy: Option<&str>,
+    local: bool,
     mut on_line: impl FnMut(String),
 ) -> Result<()> {
-    let tag = image_tag(extra);
+    let base = base_image();
+    if image_exists(&base) {
+        on_line(format!("Using the base image {base}."));
+    } else {
+        let mut built = false;
+        if !local {
+            on_line(format!("Downloading the base image {base} from GitHub…"));
+            let mut pull = docker();
+            pull.args(["pull", &base]);
+            match stream(pull, None, &mut on_line) {
+                Ok(()) => built = true,
+                Err(e) => on_line(format!(
+                    "Could not download it ({}); building it here instead.",
+                    e.to_string()
+                        .lines()
+                        .rfind(|l| !l.trim().is_empty())
+                        .unwrap_or_default()
+                        .trim()
+                )),
+            }
+        }
+        if !built {
+            on_line(format!("Building the base image {base} here…"));
+            docker_build(BASE_DOCKERFILE, &base, company_proxy, &[], &mut on_line)?;
+        }
+    }
+    on_line("Installing VS Code, Claude Code and Copilot from their vendors…".into());
+    docker_build(
+        &recipe(extra),
+        &image_tag(extra),
+        company_proxy,
+        &["--build-arg".into(), format!("BASE={base}")],
+        &mut on_line,
+    )
+}
+
+/// `docker build` of `dockerfile` (on stdin, no context folder) into `tag`.
+fn docker_build(
+    dockerfile: &str,
+    tag: &str,
+    company_proxy: Option<&str>,
+    args: &[String],
+    on_line: &mut impl FnMut(String),
+) -> Result<()> {
     let mut cmd = docker();
-    cmd.args(["build", "--progress=plain", "-t", &tag]);
+    cmd.args(["build", "--progress=plain", "-t", tag]);
     if !docker_desktop() {
         cmd.args(["--add-host", "host.docker.internal:host-gateway"]);
     }
@@ -197,22 +266,32 @@ pub fn build(
         }
         cmd.args(["--build-arg", "NO_PROXY=localhost,127.0.0.1"]);
     }
+    cmd.args(args).arg("-");
+    stream(cmd, Some(dockerfile.to_string()), on_line)
+}
+
+/// Run a docker command, feeding it `input`, and pass each output line to `on_line`.
+fn stream(mut cmd: Command, input: Option<String>, on_line: &mut impl FnMut(String)) -> Result<()> {
     let mut child = cmd
-        .arg("-")
-        .stdin(Stdio::piped())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("running docker build (is Docker installed?)")?;
-    let recipe = recipe(extra);
-    let mut stdin = child.stdin.take().context("docker build stdin")?;
-    std::thread::spawn(move || {
-        let _ = stdin.write_all(recipe.as_bytes());
-    });
+        .context("running docker (is Docker installed?)")?;
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take().context("docker stdin")?;
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let readers: Vec<Box<dyn Read + Send>> = vec![
-        Box::new(child.stdout.take().context("docker build stdout")?),
-        Box::new(child.stderr.take().context("docker build stderr")?),
+        Box::new(child.stdout.take().context("docker stdout")?),
+        Box::new(child.stderr.take().context("docker stderr")?),
     ];
     for r in readers {
         let tx = tx.clone();
@@ -232,7 +311,7 @@ pub fn build(
         on_line(line);
     }
     if !child.wait()?.success() {
-        bail!("docker build failed:\n{}", last.join("\n"));
+        bail!("docker failed:\n{}", last.join("\n"));
     }
     Ok(())
 }
@@ -253,8 +332,8 @@ pub fn start(o: &StartOptions) -> Result<()> {
         bail!("project folder does not exist: {}", o.project_dir.display());
     }
     let tag = image_tag(o.extra);
-    if run(&["image", "inspect", "--format", "{{.Id}}", &tag]).is_err() {
-        bail!("build the sandbox image first");
+    if !image_exists(&tag) {
+        bail!("set up the sandbox image first");
     }
     let _ = run(&["rm", "-f", CONTAINER]);
     let workspace = format!(
@@ -533,7 +612,7 @@ mod tests {
         assert!(r.contains("install -y --no-install-recommends htop &&"));
         assert!(r.contains("npm install -g --no-fund --no-audit cowsay"));
         assert!(!r.contains("rm -rf /\n"));
-        assert_eq!(recipe(&[]), DOCKERFILE);
+        assert_eq!(recipe(&[]), AGENTS_DOCKERFILE);
     }
 
     #[test]
@@ -546,6 +625,28 @@ mod tests {
             proxy_for_container("http://192.168.1.5:8080/"),
             "http://192.168.1.5:8080"
         );
+    }
+
+    #[test]
+    fn base_image_is_tagged_with_its_dockerfile_hash() {
+        let base = base_image();
+        let tag = base.strip_prefix(&format!("{BASE_REPO}:")).unwrap();
+        assert_eq!(tag.len(), 12);
+        assert!(
+            tag.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn proprietary_tools_are_not_in_the_published_base() {
+        for name in ["claude-code", "@github/copilot", "packages.microsoft.com"] {
+            assert!(!BASE_DOCKERFILE.contains(&format!("install -g --no-fund --no-audit {name}")));
+            assert!(AGENTS_DOCKERFILE.contains(name), "{name}");
+        }
+        assert!(!BASE_DOCKERFILE.contains("@anthropic-ai/claude-code"));
+        assert!(!BASE_DOCKERFILE.contains("packages.microsoft.com"));
+        assert!(AGENTS_DOCKERFILE.contains("FROM ${BASE}"));
     }
 
     #[test]
