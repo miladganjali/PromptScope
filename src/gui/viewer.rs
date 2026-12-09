@@ -32,7 +32,11 @@ fn part(ui: &mut egui::Ui, p: &Part) {
         Part::ToolCall { name, id, input } => {
             let id = id.as_ref().map(|i| format!("  ({i})")).unwrap_or_default();
             let p = pal(ui);
-            ui.label(RichText::new(format!("⚙ Tool call  {name}{id}")).strong().color(p.accent));
+            ui.label(
+                RichText::new(format!("⚙ Tool call  {name}{id}"))
+                    .strong()
+                    .color(p.accent),
+            );
             match input {
                 Value::String(s) => text(ui, s),
                 other => json(ui, other),

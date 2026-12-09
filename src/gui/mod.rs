@@ -1,5 +1,6 @@
 //! The window: setup + start/stop on the left, live request list on top, viewer below.
 
+mod sandbox_ui;
 mod theme;
 mod viewer;
 
@@ -123,6 +124,7 @@ struct App {
     hide_housekeeping: bool,
     message: Option<(bool, String)>,
     icon: Option<egui::TextureHandle>,
+    sandbox: sandbox_ui::SandboxState,
 }
 
 impl App {
@@ -156,6 +158,7 @@ impl App {
             viewer: None,
             hide_housekeeping: true,
             message: None,
+            sandbox: Default::default(),
             icon: eframe::icon_data::from_png_bytes(ICON_PNG).ok().map(|i| {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [i.width as usize, i.height as usize],
@@ -208,7 +211,10 @@ impl App {
                     ("🌙", "Switch to the dark theme")
                 };
                 if ui
-                    .add(egui::Button::new(RichText::new(icon).size(15.0)).min_size(egui::vec2(30.0, 26.0)))
+                    .add(
+                        egui::Button::new(RichText::new(icon).size(15.0))
+                            .min_size(egui::vec2(30.0, 26.0)),
+                    )
                     .on_hover_text(tip)
                     .clicked()
                 {
@@ -217,6 +223,10 @@ impl App {
                     self.save();
                 }
                 ui.add_space(6.0);
+                if self.sandbox.running() {
+                    badge(ui, "● Sandbox", p.teal)
+                        .on_hover_text("The Docker sandbox is running; its calls are captured too");
+                }
                 match &self.running {
                     Some(r) => {
                         badge(ui, format!("● Listening  ·  {}", r.handle.addr), p.success)
@@ -380,6 +390,9 @@ impl App {
                 Err(e) => theme::note(ui, &format!("{e:#}"), p.warn, p.text),
             }
         });
+
+        ui.add_space(10.0);
+        card(ui, |ui| self.sandbox_ui(ui));
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
@@ -660,55 +673,98 @@ impl App {
 
         let mut clicked: Option<usize> = None;
         let icon = self.icon.clone();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-            if self.rows.is_empty() {
-                empty_state(ui, icon.as_ref(), "No calls yet", "Start the logger, then start your agent with the command on the left.");
-                return;
-            }
-            egui::Grid::new("requests").striped(true).num_columns(6).spacing([16.0, 6.0]).min_col_width(40.0).show(ui, |ui| {
-                for h in ["TIME", "MODEL", "STATUS", "DURATION", "TOKENS IN → OUT", "PATH"] {
-                    ui.label(RichText::new(h).small().strong().color(p.muted));
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if self.rows.is_empty() {
+                    empty_state(
+                        ui,
+                        icon.as_ref(),
+                        "No calls yet",
+                        "Start the logger, then start your agent with the command on the left.",
+                    );
+                    return;
                 }
-                ui.end_row();
-                for (i, row) in self.rows.iter().enumerate() {
-                    match row {
-                        Row::Capture(m) => {
-                            let time = RichText::new(local_time(m.started_at)).monospace();
-                            if ui.selectable_label(self.selected == Some(i), time).clicked() {
-                                clicked = Some(i);
-                            }
-                            ui.label(RichText::new(m.model.as_deref().unwrap_or("?")).color(p.accent));
-                            badge(ui, m.status.to_string(), theme::status_color(&p, m.status));
-                            ui.label(RichText::new(format!("{} ms", m.duration_ms)).monospace());
-                            ui.label(RichText::new(match (m.input_tokens, m.output_tokens) {
-                                (Some(a), Some(b)) => format!("{a} → {b}"),
-                                _ => "–".into(),
-                            }).monospace().color(p.muted));
-                            ui.label(RichText::new(m.url.split('?').next().unwrap_or("")).monospace().small().color(p.muted));
-                            ui.end_row();
+                egui::Grid::new("requests")
+                    .striped(true)
+                    .num_columns(6)
+                    .spacing([16.0, 6.0])
+                    .min_col_width(40.0)
+                    .show(ui, |ui| {
+                        for h in [
+                            "TIME",
+                            "MODEL",
+                            "STATUS",
+                            "DURATION",
+                            "TOKENS IN → OUT",
+                            "PATH",
+                        ] {
+                            ui.label(RichText::new(h).small().strong().color(p.muted));
                         }
-                        Row::Note { at, text, kind } => {
-                            if *kind == NoteKind::Housekeeping && self.hide_housekeeping {
-                                continue;
-                            }
-                            let (color, tag) = match kind {
-                                NoteKind::Housekeeping => (p.muted, None),
-                                NoteKind::Warning => (p.warn, Some("warning")),
-                                NoteKind::Error => (p.error, Some("error")),
-                            };
-                            ui.label(RichText::new(local_time(*at)).monospace().color(color));
-                            ui.horizontal(|ui| {
-                                if let Some(tag) = tag {
-                                    badge(ui, tag, color);
+                        ui.end_row();
+                        for (i, row) in self.rows.iter().enumerate() {
+                            match row {
+                                Row::Capture(m) => {
+                                    let time = RichText::new(local_time(m.started_at)).monospace();
+                                    if ui
+                                        .selectable_label(self.selected == Some(i), time)
+                                        .clicked()
+                                    {
+                                        clicked = Some(i);
+                                    }
+                                    ui.label(
+                                        RichText::new(m.model.as_deref().unwrap_or("?"))
+                                            .color(p.accent),
+                                    );
+                                    badge(
+                                        ui,
+                                        m.status.to_string(),
+                                        theme::status_color(&p, m.status),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{} ms", m.duration_ms)).monospace(),
+                                    );
+                                    ui.label(
+                                        RichText::new(match (m.input_tokens, m.output_tokens) {
+                                            (Some(a), Some(b)) => format!("{a} → {b}"),
+                                            _ => "–".into(),
+                                        })
+                                        .monospace()
+                                        .color(p.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(m.url.split('?').next().unwrap_or(""))
+                                            .monospace()
+                                            .small()
+                                            .color(p.muted),
+                                    );
+                                    ui.end_row();
                                 }
-                                ui.label(RichText::new(text).color(color).small());
-                            });
-                            ui.end_row();
+                                Row::Note { at, text, kind } => {
+                                    if *kind == NoteKind::Housekeeping && self.hide_housekeeping {
+                                        continue;
+                                    }
+                                    let (color, tag) = match kind {
+                                        NoteKind::Housekeeping => (p.muted, None),
+                                        NoteKind::Warning => (p.warn, Some("warning")),
+                                        NoteKind::Error => (p.error, Some("error")),
+                                    };
+                                    ui.label(
+                                        RichText::new(local_time(*at)).monospace().color(color),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if let Some(tag) = tag {
+                                            badge(ui, tag, color);
+                                        }
+                                        ui.label(RichText::new(text).color(color).small());
+                                    });
+                                    ui.end_row();
+                                }
+                            }
                         }
-                    }
-                }
+                    });
             });
-        });
 
         if let Some(i) = clicked {
             self.selected = Some(i);
@@ -725,8 +781,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        self.sandbox_on_exit();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_sandbox();
         let p = pal(ui);
         egui::Panel::top("header")
             .frame(
@@ -741,7 +802,12 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(400.0)
             .show_separator_line(false)
-            .frame(Frame::new().fill(p.bg).inner_margin(Margin { left: 12, right: 4, top: 12, bottom: 12 }))
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 12,
+                right: 4,
+                top: 12,
+                bottom: 12,
+            }))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -839,7 +905,11 @@ pub(crate) fn code_box(ui: &mut egui::Ui, text: &str, id: &str) {
                 // Right to left: the Copy button takes its width first, the text gets the rest,
                 // so the row never asks for more than the panel has.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if ui.small_button("Copy").on_hover_text("Copy to clipboard").clicked() {
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_text("Copy to clipboard")
+                        .clicked()
+                    {
                         ui.ctx().copy_text(text.to_string());
                     }
                     let mut t = text;

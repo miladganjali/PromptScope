@@ -1,5 +1,5 @@
 use clap::Parser;
-use promptscope::cli::{Cli, Cmd, list_agents, render_file, run};
+use promptscope::cli::{Cli, Cmd, list_agents, render_file, run, sandbox};
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -14,6 +14,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Render { file }) => render_file(file),
+        Some(Cmd::Sandbox { action }) => sandbox(action),
     }
 }
 

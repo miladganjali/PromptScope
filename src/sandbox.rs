@@ -1,0 +1,381 @@
+//! The Docker sandbox: a Linux desktop (noVNC) with AI agents preinstalled, whose only way
+//! out is PromptScope's intercept proxy (`mitm.rs`). Driven through the `docker` command,
+//! so nothing beyond Docker itself is needed.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+
+pub const IMAGE: &str = "promptscope-sandbox";
+pub const CONTAINER: &str = "promptscope-sandbox";
+pub const HOME_VOLUME: &str = "promptscope-home";
+pub const DEFAULT_PROXY_PORT: u16 = 8899;
+pub const DEFAULT_DESKTOP_PORT: u16 = 6080;
+const DOCKERFILE: &str = include_str!("../sandbox/Dockerfile");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// The `docker` command is not installed.
+    NoDocker,
+    /// Docker is installed but its engine is not running (the message says why).
+    EngineDown(String),
+    /// The image for this version has not been built yet.
+    NoImage,
+    Stopped,
+    Running,
+}
+
+impl Status {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Status::NoDocker => "Docker not installed",
+            Status::EngineDown(_) => "Docker not running",
+            Status::NoImage => "Image not built",
+            Status::Stopped => "Stopped",
+            Status::Running => "Running",
+        }
+    }
+}
+
+fn docker() -> Command {
+    let mut c = Command::new("docker");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+fn run(args: &[&str]) -> Result<String> {
+    let out = docker()
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("running docker (is Docker installed?)")?;
+    if !out.status.success() {
+        bail!(
+            "docker {}: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The Dockerfile plus a layer for the extra packages from the settings. Entries are apt
+/// package names, or `npm:<package>` for global npm packages.
+pub fn recipe(extra: &[String]) -> String {
+    let (npm, apt): (Vec<&str>, Vec<&str>) = extra
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "@/:._+-".contains(c))
+        })
+        .partition(|s| s.starts_with("npm:"));
+    let mut r = DOCKERFILE.to_string();
+    if !apt.is_empty() {
+        r.push_str(&format!(
+            "\nRUN apt-get update && apt-get install -y --no-install-recommends {} && rm -rf /var/lib/apt/lists/*\n",
+            apt.join(" ")
+        ));
+    }
+    if !npm.is_empty() {
+        let names: Vec<&str> = npm.iter().map(|s| &s[4..]).collect();
+        r.push_str(&format!(
+            "\nRUN npm install -g --no-fund --no-audit {}\n",
+            names.join(" ")
+        ));
+    }
+    r
+}
+
+/// FNV-1a: a stable hash, so the tag only changes when the recipe does.
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `promptscope-sandbox:<version>-<recipe hash>`.
+pub fn image_tag(extra: &[String]) -> String {
+    format!(
+        "{IMAGE}:{}-{:08x}",
+        env!("CARGO_PKG_VERSION"),
+        fnv(&recipe(extra)) as u32
+    )
+}
+
+pub fn status(extra: &[String]) -> Status {
+    match docker()
+        .args(["version", "--format", "{{.Server.Version}}"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Err(_) => return Status::NoDocker,
+        Ok(o) if !o.status.success() => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            return Status::EngineDown(err.lines().last().unwrap_or("").trim().to_string());
+        }
+        Ok(_) => {}
+    }
+    if let Ok(state) = run(&["inspect", "-f", "{{.State.Running}}", CONTAINER])
+        && state == "true"
+    {
+        return Status::Running;
+    }
+    if run(&["image", "inspect", "--format", "{{.Id}}", &image_tag(extra)]).is_err() {
+        return Status::NoImage;
+    }
+    Status::Stopped
+}
+
+/// The company proxy as the build container sees it: an address on this machine is reached
+/// through `host.docker.internal`.
+fn proxy_for_container(url: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(url) else {
+        return url.to_string();
+    };
+    if matches!(
+        u.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    ) {
+        let _ = u.set_host(Some("host.docker.internal"));
+    }
+    u.to_string().trim_end_matches('/').to_string()
+}
+
+/// Build the image, calling `on_line` for each line of build output. Downloads go through
+/// `company_proxy` when there is one (Docker keeps these build arguments out of the image).
+pub fn build(
+    extra: &[String],
+    company_proxy: Option<&str>,
+    mut on_line: impl FnMut(String),
+) -> Result<()> {
+    let tag = image_tag(extra);
+    let mut cmd = docker();
+    cmd.args(["build", "--progress=plain", "-t", &tag]);
+    if let Some(p) = company_proxy {
+        let p = proxy_for_container(p);
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            cmd.arg("--build-arg").arg(format!("{name}={p}"));
+        }
+        cmd.args(["--build-arg", "NO_PROXY=localhost,127.0.0.1"]);
+    }
+    let mut child = cmd
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running docker build (is Docker installed?)")?;
+    let recipe = recipe(extra);
+    let mut stdin = child.stdin.take().context("docker build stdin")?;
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(recipe.as_bytes());
+    });
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let readers: Vec<Box<dyn Read + Send>> = vec![
+        Box::new(child.stdout.take().context("docker build stdout")?),
+        Box::new(child.stderr.take().context("docker build stderr")?),
+    ];
+    for r in readers {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(r).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
+    drop(tx);
+    let mut last = vec![];
+    for line in rx {
+        last.push(line.clone());
+        if last.len() > 20 {
+            last.remove(0);
+        }
+        on_line(line);
+    }
+    if !child.wait()?.success() {
+        bail!("docker build failed:\n{}", last.join("\n"));
+    }
+    Ok(())
+}
+
+pub struct StartOptions<'a> {
+    pub extra: &'a [String],
+    pub project_dir: &'a Path,
+    pub ca_cert: &'a Path,
+    pub proxy_port: u16,
+    pub desktop_port: u16,
+    pub token: &'a str,
+}
+
+/// (Re)create the container. The old one is removed first: it holds the previous run's
+/// token. Sign-ins live in the home volume and are kept.
+pub fn start(o: &StartOptions) -> Result<()> {
+    if !o.project_dir.is_dir() {
+        bail!("project folder does not exist: {}", o.project_dir.display());
+    }
+    let tag = image_tag(o.extra);
+    if run(&["image", "inspect", "--format", "{{.Id}}", &tag]).is_err() {
+        bail!("build the sandbox image first");
+    }
+    let _ = run(&["rm", "-f", CONTAINER]);
+    let workspace = format!(
+        "type=bind,source={},target=/workspace",
+        o.project_dir.display()
+    );
+    // The public certificate goes in as a variable, not a file mount: Docker Desktop can
+    // serve a stale copy of a single bind-mounted Windows file.
+    let ca = format!(
+        "PS_CA_PEM={}",
+        std::fs::read_to_string(o.ca_cert)
+            .with_context(|| format!("reading {}", o.ca_cert.display()))?
+    );
+    let home = format!("type=volume,source={HOME_VOLUME},target=/home/agent");
+    let publish = format!("127.0.0.1:{}:6080", o.desktop_port);
+    let port = format!("PS_PROXY_PORT={}", o.proxy_port);
+    run(&[
+        "run",
+        "-d",
+        "--name",
+        CONTAINER,
+        "--hostname",
+        "sandbox",
+        "--cap-add",
+        "NET_ADMIN",
+        "--shm-size",
+        "1g",
+        "-p",
+        &publish,
+        "--mount",
+        &workspace,
+        "--mount",
+        &home,
+        "-e",
+        &port,
+        "-e",
+        &ca,
+        &tag,
+    ])?;
+    // The token is handed over in a root-only file, not as a container variable: every
+    // `docker exec` shell would inherit a variable.
+    let mut child = docker()
+        .args([
+            "exec", "-i", "-u", "root", CONTAINER, "sh", "-c",
+            "umask 077; cat > /run/promptscope-token.tmp && mv /run/promptscope-token.tmp /run/promptscope-token",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("handing the token to the sandbox")?;
+    child
+        .stdin
+        .take()
+        .context("docker exec stdin")?
+        .write_all(o.token.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let _ = stop();
+        bail!(
+            "could not hand the token to the sandbox: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+pub fn stop() -> Result<()> {
+    run(&["rm", "-f", CONTAINER]).map(|_| ())
+}
+
+/// Remove the container and the home volume (sign-ins, VS Code state).
+pub fn reset() -> Result<()> {
+    stop()?;
+    match run(&["volume", "rm", HOME_VOLUME]) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("no such volume") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn desktop_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/vnc.html?autoconnect=1&resize=remote&reconnect=1")
+}
+
+/// A shell in the sandbox, for a terminal window on the host.
+pub fn shell_command() -> String {
+    format!("docker exec -it -u agent -w /workspace {CONTAINER} bash -l")
+}
+
+/// Where the CA files are kept.
+pub fn ca_dir() -> PathBuf {
+    crate::settings::data_dir()
+}
+
+/// The company proxy to use for these settings, chosen as for any public provider.
+pub fn company_proxy(
+    settings: &crate::settings::Settings,
+    env: &crate::net::EnvMap,
+) -> Option<String> {
+    crate::net::resolve_company_proxy(
+        &settings.company_proxy,
+        &crate::agents::Upstream::https("api.anthropic.com"),
+        env,
+    )
+}
+
+/// The intercept proxy's config for these settings and this run's token.
+pub fn intercept_config(
+    settings: &crate::settings::Settings,
+    env: &crate::net::EnvMap,
+    token: &str,
+) -> crate::mitm::InterceptConfig {
+    crate::mitm::InterceptConfig {
+        log_dir: settings.log_dir(),
+        ca_dir: ca_dir(),
+        company_proxy: company_proxy(settings, env),
+        port: settings.sandbox_proxy_port,
+        token: token.to_string(),
+        passthrough: settings.passthrough_hosts.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipe_adds_only_clean_extra_packages() {
+        let r = recipe(&["htop".into(), "npm:cowsay".into(), "bad; rm -rf /".into()]);
+        assert!(r.contains("install -y --no-install-recommends htop &&"));
+        assert!(r.contains("npm install -g --no-fund --no-audit cowsay"));
+        assert!(!r.contains("rm -rf /\n"));
+        assert_eq!(recipe(&[]), DOCKERFILE);
+    }
+
+    #[test]
+    fn local_company_proxy_is_reached_through_the_host() {
+        assert_eq!(
+            proxy_for_container("http://u:p@127.0.0.1:3128"),
+            "http://u:p@host.docker.internal:3128"
+        );
+        assert_eq!(
+            proxy_for_container("http://192.168.1.5:8080/"),
+            "http://192.168.1.5:8080"
+        );
+    }
+
+    #[test]
+    fn tag_changes_with_the_recipe() {
+        assert_ne!(image_tag(&[]), image_tag(&["htop".into()]));
+        assert!(image_tag(&[]).starts_with("promptscope-sandbox:"));
+    }
+}

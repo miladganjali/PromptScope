@@ -23,6 +23,14 @@ pub struct Settings {
     pub company_proxy: CompanyProxy,
     /// Dark window theme (the default) or light.
     pub dark: bool,
+    /// Port of the sandbox's intercept proxy, on 127.0.0.1.
+    pub sandbox_proxy_port: u16,
+    /// Port of the sandbox desktop (noVNC), on 127.0.0.1.
+    pub sandbox_desktop_port: u16,
+    /// Hosts the sandbox reaches without decryption (e.g. apps that pin certificates).
+    pub passthrough_hosts: Vec<String>,
+    /// Extra apt packages, or `npm:<package>`, added to the sandbox image.
+    pub extra_packages: Vec<String>,
 }
 
 impl Default for Settings {
@@ -36,6 +44,10 @@ impl Default for Settings {
             project_dir: None,
             company_proxy: CompanyProxy::Auto,
             dark: true,
+            sandbox_proxy_port: crate::sandbox::DEFAULT_PROXY_PORT,
+            sandbox_desktop_port: crate::sandbox::DEFAULT_DESKTOP_PORT,
+            passthrough_hosts: vec![],
+            extra_packages: vec![],
         }
     }
 }
@@ -46,6 +58,13 @@ fn project_dirs() -> Option<directories::ProjectDirs> {
 
 pub fn settings_path() -> Option<PathBuf> {
     project_dirs().map(|d| d.config_dir().join("settings.json"))
+}
+
+/// The app's data folder (captures, the sandbox CA).
+pub fn data_dir() -> PathBuf {
+    project_dirs()
+        .map(|d| d.data_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Where captures go unless the user picks another folder.

@@ -91,6 +91,38 @@ Not supported: **Cursor CLI** and **Amp**. They build the system prompt on their
 
 Four wire formats are captured: Anthropic Messages, OpenAI Chat Completions, OpenAI Responses and Gemini `generateContent`. Other traffic, such as token counting, model lists and telemetry, is forwarded but not logged. The window shows it as greyed "housekeeping" rows, hidden by default.
 
+## Sandbox (Docker)
+
+Run agents, including GUI ones like VS Code with Copilot Chat or Cline, in a Docker container whose only way out is PromptScope. Every model call is captured, even from apps that have no base-URL setting.
+
+```
+sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept proxy (127.0.0.1:8899) ──▶ AI provider
+```
+
+- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 5 GB of disk for the image.
+- **Desktop:** the sandbox is a Linux desktop you open in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace`.
+- **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
+- **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
+- **Password:** the relay adds a random password, new for each start, that the apps inside never see.
+- **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** removes them.
+- **Included:**
+  - CLI agents: Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and Mistral Vibe.
+  - VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code.
+  - Firefox.
+  - More packages can be added with `extra_packages` in the settings.
+
+In the window, use the **Sandbox** card. From the command line:
+
+```bash
+promptscope sandbox build                     # once, a few minutes
+promptscope sandbox start --project . --open  # logs calls in this terminal
+promptscope sandbox shell                     # a shell inside, from another terminal
+promptscope sandbox stop
+promptscope sandbox proxy                     # only the intercept proxy, for your own container or VM
+```
+
+See [the sandbox page](https://miladganjali.github.io/PromptScope/sandbox.html) for details and troubleshooting.
+
 ## Company proxy
 
 ```

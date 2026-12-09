@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sandbox · PromptScope</title>
+  <meta name="description" content="Run AI agents and their GUIs in a Docker sandbox whose only way out is PromptScope.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon-192.png">
+  <meta property="og:title" content="Sandbox · PromptScope">
+  <meta property="og:description" content="Run AI agents and their GUIs in a Docker sandbox whose only way out is PromptScope.">
+  <meta property="og:image" content="https://miladganjali.github.io/PromptScope/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#0b1117">
+  <script>try{var t=localStorage.getItem("ps-theme")||(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");document.documentElement.dataset.theme=t}catch(e){}</script>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">PromptScope</a>
+      <nav class="nav" aria-label="Main">
+        <a href="guide.html">Guide</a>
+        <a href="agents.html">Agents</a>
+        <a href="proxy.html">Proxy &amp; captures</a>
+        <a href="sandbox.html" aria-current="page">Sandbox</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="icon-btn" href="https://github.com/miladganjali/PromptScope" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">
+          <svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <button class="icon-btn menu-btn" type="button" data-menu aria-label="Open menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs">
+    <aside class="sidebar" aria-label="On this page">
+      <h4>Sandbox</h4>
+      <ul>
+        <li><a href="#how">How it works</a></li>
+        <li><a href="#start">Start it</a></li>
+        <li><a href="#inside">What's inside</a></li>
+        <li><a href="#certificate">The certificate</a></li>
+        <li><a href="#settings">Settings</a></li>
+        <li><a href="#troubleshooting">Troubleshooting</a></li>
+      </ul>
+      <h4>More</h4>
+      <ul>
+        <li><a href="guide.html">Guide</a></li>
+        <li><a href="agents.html">Agents</a></li>
+        <li><a href="proxy.html">Proxy &amp; captures</a></li>
+      </ul>
+    </aside>
+
+    <main class="content" id="main">
+      <h1>Sandbox</h1>
+      <p class="subtitle">Run agents, including GUI ones like VS Code extensions, in a Docker container whose only way out is PromptScope. Every model call is captured, even from apps that have no base-URL setting.</p>
+
+      <h2 id="how">How it works<a class="anchor" href="#how" aria-label="Link to How it works">#</a></h2>
+      <div class="code"><div class="code-head"><span class="code-lang">route</span><button class="copy-btn" type="button">Copy</button></div><pre>sandbox app ──▶ relay (127.0.0.1:3128) ──▶ PromptScope intercept proxy (host, 127.0.0.1:8899) ──▶ AI provider</pre></div>
+      <ul>
+        <li>The sandbox is a Linux desktop that you open in your browser at <code>http://127.0.0.1:6080</code>.</li>
+        <li>A firewall inside the container drops all outgoing traffic, except the relay's connection to PromptScope on your machine.</li>
+        <li>PromptScope decrypts HTTPS with a certificate authority of its own. It forwards each request unchanged, optionally through your company proxy, and captures model calls like any other agent's. Captures are listed with the agent <code>sandbox</code> and the full URL.</li>
+        <li>The relay adds a random password to each request, new for every start. Only the relay knows it, so apps inside the sandbox never see it and need no proxy settings of their own.</li>
+        <li>Your project folder is mounted as <code>/workspace</code>.</li>
+        <li>The sandbox's home folder is a Docker volume, so sign-ins survive a restart.</li>
+      </ul>
+
+      <h2 id="start">Start it<a class="anchor" href="#start" aria-label="Link to Start it">#</a></h2>
+      <p>You need <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>, or Docker Engine on Linux, and about 5 GB of disk space for the image.</p>
+      <ol>
+        <li>In the window, choose a <strong>project folder</strong>.</li>
+        <li>In the <strong>Sandbox</strong> card, click <strong>Build sandbox image</strong>. The first build takes several minutes, and you only need to build again after an update.</li>
+        <li>Click <strong>Start sandbox</strong>. The desktop opens in your browser.</li>
+        <li>Open <strong>Agent terminal</strong> on the desktop, or click <strong>Open terminal</strong> to get a shell on your machine. Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
+      </ol>
+      <p>From the command line:</p>
+      <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox build
+promptscope sandbox start --project . --open
+promptscope sandbox shell      # in another terminal
+promptscope sandbox stop
+promptscope sandbox proxy      # only the intercept proxy, for your own container or VM</pre></div>
+
+      <h2 id="inside">What's inside<a class="anchor" href="#inside" aria-label="Link to What's inside">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Kind</th><th>Included</th></tr></thead>
+          <tbody>
+            <tr><td>CLI agents</td><td>Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot CLI, OpenCode, Mistral Vibe</td></tr>
+            <tr><td>VS Code</td><td>The Claude Code and Cline extensions, plus GitHub Copilot Chat, which comes with VS Code</td></tr>
+            <tr><td>Other</td><td>Firefox (for sign-ins and web apps), a terminal, a file manager, a text editor, Node.js 24, git and Python</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>To add more, list apt packages, or npm packages as <code>npm:&lt;name&gt;</code>, under <code>extra_packages</code> in the settings file, then build again.</p>
+
+      <h2 id="certificate">The certificate<a class="anchor" href="#certificate" aria-label="Link to The certificate">#</a></h2>
+      <ul>
+        <li>On first use, PromptScope creates <code>sandbox-ca.pem</code> and <code>sandbox-ca.key</code> in its data folder.</li>
+        <li>Only the certificate (<code>.pem</code>) is given to the sandbox. The sandbox's system store, browsers and Node.js trust it there.</li>
+        <li>The key never leaves your machine, and nothing outside the sandbox trusts the certificate.</li>
+      </ul>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p>Anyone who has the key can impersonate websites to the sandbox. Keep the data folder private, and delete both files to get a new certificate.</p>
+      </div>
+
+      <h2 id="settings">Settings<a class="anchor" href="#settings" aria-label="Link to Settings">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>sandbox_proxy_port</code></td><td><code>8899</code></td><td>Port of the intercept proxy. It listens on 127.0.0.1 only.</td></tr>
+            <tr><td><code>sandbox_desktop_port</code></td><td><code>6080</code></td><td>Port of the desktop in the browser. It listens on 127.0.0.1 only.</td></tr>
+            <tr><td><code>passthrough_hosts</code></td><td>none</td><td>Hosts passed through without decryption, for apps that pin their certificates. A host also matches its subdomains.</td></tr>
+            <tr><td><code>extra_packages</code></td><td>none</td><td>Extra apt packages, or <code>npm:&lt;name&gt;</code>, added to the image.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><strong>Reset sandbox</strong> removes the home volume, which deletes your sign-ins and VS Code state inside the sandbox. Your project folder is not touched.</p>
+
+      <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
+      <h3>"Docker not running"</h3>
+      <p>Start Docker Desktop and wait until it says the engine is running.</p>
+      <h3>An app says it has no internet</h3>
+      <p>The app ignores the proxy settings (<code>HTTPS_PROXY</code>, or <code>--proxy-server</code> for Chromium-based apps), so the firewall blocks it. This is by design: nothing leaves the sandbox without going through PromptScope.</p>
+      <h3>Certificate errors in one app</h3>
+      <p>The app pins its certificates or brings its own certificate store. Add its host to <code>passthrough_hosts</code>. Its traffic then still goes through PromptScope, but is not decrypted.</p>
+      <h3>The desktop page does not load</h3>
+      <p>Give it a few seconds after starting, then reload the page. Check that nothing else uses port 6080.</p>
+
+      <nav class="pager" aria-label="Pages">
+        <a href="proxy.html"><small>Previous</small><strong>← Proxy &amp; captures</strong></a>
+        <a class="next" href="index.html"><small>Back to</small><strong>Home →</strong></a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>PromptScope</span>
+      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="sandbox.html">Sandbox</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a></span>
+    </div>
+  </footer>
+
+  <script src="assets/main.js"></script>
+</body>
+</html>

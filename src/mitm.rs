@@ -1,0 +1,535 @@
+//! The sandbox's intercept proxy: an HTTP forward proxy that decrypts HTTPS with a local
+//! certificate authority, so every model call made inside the sandbox is captured, even by
+//! apps that have no base-URL setting.
+//!
+//! The CA's private key stays on the host; only its public certificate is given to the
+//! sandbox. Each client must send `Proxy-Authorization` with the token of this run.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum::body::Body;
+use axum::http::{Method, Request, Response, StatusCode, header};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, date_time_ymd,
+};
+use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+use crate::agents::Upstream;
+use crate::proxy::{EventSink, Shared, forward, install_crypto};
+
+pub const CA_CERT_FILE: &str = "sandbox-ca.pem";
+const CA_KEY_FILE: &str = "sandbox-ca.key";
+pub const PROXY_USER: &str = "promptscope";
+
+/// The local certificate authority that signs a certificate for each host the sandbox visits.
+pub struct Ca {
+    issuer: Issuer<'static, KeyPair>,
+    cert_der: CertificateDer<'static>,
+    pub cert_pem: String,
+    /// One key for every leaf certificate: generating keys is the slow part, and the leaf
+    /// key never leaves this process.
+    leaf_key: KeyPair,
+    configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
+}
+
+fn year() -> i32 {
+    chrono::Datelike::year(&chrono::Utc::now())
+}
+
+impl Ca {
+    /// Load the CA from `dir`, or create it the first time.
+    pub fn load_or_create(dir: &Path) -> Result<Self> {
+        install_crypto();
+        let cert_path = dir.join(CA_CERT_FILE);
+        let key_path = dir.join(CA_KEY_FILE);
+        let (cert_pem, key) = if cert_path.is_file() && key_path.is_file() {
+            let pem = std::fs::read_to_string(&cert_path)?;
+            let key = KeyPair::from_pem(&std::fs::read_to_string(&key_path)?)
+                .context("reading the sandbox CA key")?;
+            (pem, key)
+        } else {
+            std::fs::create_dir_all(dir)?;
+            let key = KeyPair::generate()?;
+            let mut params = CertificateParams::default();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, "PromptScope sandbox CA");
+            dn.push(DnType::OrganizationName, "PromptScope (local only)");
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                KeyUsagePurpose::KeyCertSign,
+                KeyUsagePurpose::CrlSign,
+                KeyUsagePurpose::DigitalSignature,
+            ];
+            params.not_before = date_time_ymd(year() - 1, 1, 1);
+            params.not_after = date_time_ymd(year() + 10, 1, 1);
+            let cert = params.self_signed(&key)?;
+            std::fs::write(&key_path, key.serialize_pem())?;
+            std::fs::write(&cert_path, cert.pem())?;
+            (cert.pem(), key)
+        };
+        let cert_der = CertificateDer::from(
+            pem_body(&cert_pem).context("the sandbox CA certificate is not valid PEM")?,
+        );
+        let issuer = Issuer::from_ca_cert_der(&cert_der, key)
+            .map_err(|e| anyhow!("reading the sandbox CA certificate: {e}"))?;
+        Ok(Self {
+            issuer,
+            cert_der,
+            cert_pem,
+            leaf_key: KeyPair::generate()?,
+            configs: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn cert_path(dir: &Path) -> PathBuf {
+        dir.join(CA_CERT_FILE)
+    }
+
+    /// The TLS config that presents a certificate for `host`, made on first use.
+    pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>> {
+        if let Some(c) = self.configs.lock().unwrap().get(host) {
+            return Ok(c.clone());
+        }
+        let leaf = self.leaf_cert(host)?;
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key.serialize_der()));
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone(), self.cert_der.clone()], key)?;
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let config = Arc::new(config);
+        self.configs
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), config.clone());
+        Ok(config)
+    }
+
+    /// A certificate for `host` signed by the CA.
+    fn leaf_cert(&self, host: &str) -> Result<rcgen::Certificate> {
+        let mut params = CertificateParams::new(vec![host.to_string()])?;
+        params
+            .distinguished_name
+            .push(DnType::CommonName, host.to_string());
+        // A random serial for every certificate. Without one, rcgen derives it from the
+        // key, which all leaf certificates share, and browsers reject two different
+        // certificates with the same issuer and serial (SEC_ERROR_REUSED_ISSUER_AND_SERIAL).
+        let mut serial: [u8; 16] = rand::random();
+        serial[0] &= 0x7f; // keep it positive
+        serial[0] |= 0x01; // and 16 bytes long
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+        params.is_ca = IsCa::NoCa;
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = date_time_ymd(year() - 1, 1, 1);
+        params.not_after = date_time_ymd(year() + 1, 1, 1);
+        Ok(params.signed_by(&self.leaf_key, &self.issuer)?)
+    }
+}
+
+fn pem_body(pem: &str) -> Option<Vec<u8>> {
+    let body: String = pem
+        .lines()
+        .skip_while(|l| !l.starts_with("-----BEGIN CERTIFICATE-----"))
+        .skip(1)
+        .take_while(|l| !l.starts_with("-----END"))
+        .collect();
+    base64_decode(body.trim())
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = B64.iter().position(|&x| x == c)? as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// A random token for this run, used as the proxy password.
+pub fn new_token() -> String {
+    let bytes: [u8; 18] = rand::random();
+    base64_encode(&bytes).replace(['+', '/'], "x")
+}
+
+#[derive(Clone)]
+pub struct InterceptConfig {
+    pub log_dir: PathBuf,
+    /// Folder holding the CA files.
+    pub ca_dir: PathBuf,
+    pub company_proxy: Option<String>,
+    pub port: u16,
+    pub token: String,
+    /// Hosts tunnelled without decryption (e.g. apps that pin certificates).
+    pub passthrough: Vec<String>,
+}
+
+struct State {
+    shared: Arc<Shared>,
+    ca: Ca,
+    expected_auth: String,
+    passthrough: Vec<String>,
+    company_proxy: Option<String>,
+}
+
+pub struct InterceptHandle {
+    pub addr: SocketAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl InterceptHandle {
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.task).await;
+        self.task.abort();
+    }
+}
+
+pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHandle> {
+    let shared = Shared::new(
+        "sandbox",
+        cfg.log_dir.clone(),
+        cfg.company_proxy.as_deref(),
+        sink,
+        true,
+    )?;
+    let ca = Ca::load_or_create(&cfg.ca_dir)?;
+    // Docker Desktop forwards host.docker.internal to the host's loopback, so the proxy
+    // never has to listen on the network.
+    let listener = TcpListener::bind(("127.0.0.1", cfg.port))
+        .await
+        .with_context(|| format!("port {} is busy or not allowed", cfg.port))?;
+    let addr = listener.local_addr()?;
+    let state = Arc::new(State {
+        shared,
+        ca,
+        expected_auth: format!(
+            "Basic {}",
+            base64_encode(format!("{PROXY_USER}:{}", cfg.token).as_bytes())
+        ),
+        passthrough: cfg
+            .passthrough
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
+        company_proxy: cfg.company_proxy,
+    });
+    let (tx, mut rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req| {
+                            let st = st.clone();
+                            async move { Ok::<_, Infallible>(proxy_request(st, req).await) }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .preserve_header_case(true)
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .with_upgrades()
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+    Ok(InterceptHandle {
+        addr,
+        shutdown: Some(tx),
+        task,
+    })
+}
+
+fn simple(status: StatusCode, text: &str) -> Response<Body> {
+    let mut r = Response::new(Body::from(text.to_string()));
+    *r.status_mut() = status;
+    r
+}
+
+fn split_authority(authority: &str, default_port: u16) -> (String, u16) {
+    match authority.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => match p.parse() {
+            Ok(port) => (h.trim_matches(['[', ']']).to_string(), port),
+            Err(_) => (authority.to_string(), default_port),
+        },
+        _ => (authority.to_string(), default_port),
+    }
+}
+
+fn is_passthrough(list: &[String], host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    list.iter()
+        .any(|p| host == *p || host.ends_with(&format!(".{}", p.trim_start_matches("*."))))
+}
+
+async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body> {
+    let authorized = req
+        .headers()
+        .get(header::PROXY_AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == st.expected_auth);
+    if !authorized {
+        let mut r = simple(
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            "PromptScope: proxy token missing or wrong",
+        );
+        r.headers_mut().insert(
+            header::PROXY_AUTHENTICATE,
+            header::HeaderValue::from_static("Basic realm=\"PromptScope sandbox\""),
+        );
+        return r;
+    }
+
+    if req.method() == Method::CONNECT {
+        let Some(authority) = req.uri().authority().map(|a| a.to_string()) else {
+            return simple(StatusCode::BAD_REQUEST, "CONNECT needs host:port");
+        };
+        let (host, port) = split_authority(&authority, 443);
+        tokio::spawn(async move {
+            let upgraded = match hyper::upgrade::on(req).await {
+                Ok(u) => TokioIo::new(u),
+                Err(_) => return,
+            };
+            if is_passthrough(&st.passthrough, &host) {
+                let _ = tunnel(upgraded, &host, port, st.company_proxy.as_deref()).await;
+            } else {
+                intercept(st, upgraded, host, port).await;
+            }
+        });
+        return Response::new(Body::empty());
+    }
+
+    // Plain http:// request in absolute form.
+    let Some(authority) = req.uri().authority().map(|a| a.to_string()) else {
+        return simple(
+            StatusCode::BAD_REQUEST,
+            "PromptScope is a proxy: send absolute URLs or CONNECT",
+        );
+    };
+    let (host, port) = split_authority(&authority, 80);
+    let upstream = Upstream {
+        https: false,
+        host,
+        port,
+    };
+    let mut req = req.map(Body::new);
+    req.headers_mut().remove(header::PROXY_AUTHORIZATION);
+    forward(&st.shared, &upstream, req).await
+}
+
+/// Decrypt the tunnel with a certificate for `host` and forward each request inside it.
+async fn intercept(st: Arc<State>, io: TokioIo<hyper::upgrade::Upgraded>, host: String, port: u16) {
+    let config = match st.ca.server_config(&host) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let tls = match tokio_rustls::TlsAcceptor::from(config).accept(io).await {
+        Ok(t) => t,
+        Err(_) => return, // the client does not trust the CA, or gave up
+    };
+    let upstream = Upstream {
+        https: true,
+        host,
+        port,
+    };
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = st.clone();
+        let upstream = upstream.clone();
+        async move { Ok::<_, Infallible>(forward(&st.shared, &upstream, req.map(Body::new)).await) }
+    });
+    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(tls), svc)
+        .await;
+}
+
+/// Pipe the client straight to `host:port`, through the company proxy when there is one.
+async fn tunnel(
+    mut client: TokioIo<hyper::upgrade::Upgraded>,
+    host: &str,
+    port: u16,
+    company_proxy: Option<&str>,
+) -> Result<()> {
+    let mut server = match company_proxy {
+        None => TcpStream::connect((host, port)).await?,
+        Some(p) => connect_via(p, host, port).await?,
+    };
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
+}
+
+async fn connect_via(proxy: &str, host: &str, port: u16) -> Result<TcpStream> {
+    let url = reqwest::Url::parse(proxy).context("company proxy URL")?;
+    let phost = url.host_str().context("company proxy URL has no host")?;
+    let pport = url.port_or_known_default().unwrap_or(8080);
+    let mut s = TcpStream::connect((phost, pport)).await?;
+    let mut head = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+    if !url.username().is_empty() {
+        let user = percent_decode(url.username());
+        let pass = percent_decode(url.password().unwrap_or(""));
+        head.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode(format!("{user}:{pass}").as_bytes())
+        ));
+    }
+    head.push_str("\r\n");
+    s.write_all(head.as_bytes()).await?;
+    let mut buf = vec![];
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if s.read(&mut byte).await? == 0 || buf.len() > 16 * 1024 {
+            bail!("company proxy closed the connection");
+        }
+        buf.push(byte[0]);
+    }
+    let status = String::from_utf8_lossy(&buf);
+    if !status
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|c| c.starts_with('2'))
+    {
+        bail!(
+            "company proxy refused the tunnel: {}",
+            status.lines().next().unwrap_or("")
+        );
+    }
+    Ok(s)
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips() {
+        for s in ["", "a", "ab", "abc", "promptscope:secret"] {
+            assert_eq!(
+                base64_decode(&base64_encode(s.as_bytes())).unwrap(),
+                s.as_bytes()
+            );
+        }
+        assert_eq!(base64_encode(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn splits_authorities() {
+        assert_eq!(
+            split_authority("api.anthropic.com:443", 443),
+            ("api.anthropic.com".into(), 443)
+        );
+        assert_eq!(
+            split_authority("example.com", 80),
+            ("example.com".into(), 80)
+        );
+        assert_eq!(split_authority("[::1]:8080", 80), ("::1".into(), 8080));
+    }
+
+    #[test]
+    fn passthrough_matches_subdomains() {
+        let list = vec!["example.com".to_string()];
+        assert!(is_passthrough(&list, "example.com"));
+        assert!(is_passthrough(&list, "a.Example.com"));
+        assert!(!is_passthrough(&list, "notexample.com"));
+    }
+
+    #[test]
+    fn ca_signs_leaf_certificates_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::load_or_create(dir.path()).unwrap();
+        assert!(ca.cert_pem.contains("BEGIN CERTIFICATE"));
+        ca.server_config("api.anthropic.com").unwrap();
+        let again = Ca::load_or_create(dir.path()).unwrap();
+        assert_eq!(again.cert_pem, ca.cert_pem);
+    }
+
+    #[test]
+    fn every_leaf_certificate_has_its_own_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::load_or_create(dir.path()).unwrap();
+        let serial = |host: &str| {
+            let cert = ca.leaf_cert(host).unwrap();
+            let (_, x) = x509_parser::parse_x509_certificate(cert.der()).unwrap();
+            x.tbs_certificate.raw_serial().to_vec()
+        };
+        let a = serial("claude.com");
+        assert_ne!(a, serial("api.anthropic.com"));
+        assert_ne!(a, serial("claude.com"));
+        assert!(a[0] & 0x80 == 0, "serial must be positive");
+    }
+}

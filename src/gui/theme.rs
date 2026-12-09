@@ -77,7 +77,11 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 
 fn style(dark: bool) -> Style {
     let p = if dark { DARK } else { LIGHT };
-    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    let mut v = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     let r8 = CornerRadius::same(8);
 
     v.panel_fill = p.bg;
@@ -140,11 +144,23 @@ fn style(dark: bool) -> Style {
     s.spacing.interact_size.y = 24.0;
     s.spacing.menu_margin = Margin::same(8);
     s.text_styles = [
-        (TextStyle::Heading, FontId::new(20.0, FontFamily::Proportional)),
+        (
+            TextStyle::Heading,
+            FontId::new(20.0, FontFamily::Proportional),
+        ),
         (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
-        (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+        (
+            TextStyle::Button,
+            FontId::new(14.0, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(13.0, FontFamily::Monospace),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(11.5, FontFamily::Proportional),
+        ),
     ]
     .into();
     s
@@ -272,7 +288,11 @@ mod tests {
     fn lum(c: Color32) -> f64 {
         let ch = |v: u8| {
             let s = v as f64 / 255.0;
-            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
         };
         0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
     }
@@ -286,8 +306,14 @@ mod tests {
     fn text_colours_meet_wcag_aa() {
         for p in [DARK, LIGHT] {
             for bg in [p.bg, p.surface, p.raised] {
-                for fg in [p.text, p.muted, p.accent, p.teal, p.success, p.warn, p.error] {
-                    assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}: {:.2}", contrast(fg, bg));
+                for fg in [
+                    p.text, p.muted, p.accent, p.teal, p.success, p.warn, p.error,
+                ] {
+                    assert!(
+                        contrast(fg, bg) >= 4.5,
+                        "{fg:?} on {bg:?}: {:.2}",
+                        contrast(fg, bg)
+                    );
                 }
             }
             assert!(contrast(p.on_accent, p.accent) >= 4.5);

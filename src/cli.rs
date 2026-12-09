@@ -37,6 +37,39 @@ pub enum Cmd {
     Agents,
     /// Print the Markdown for a capture again (give any of its files).
     Render { file: PathBuf },
+    /// Run agents in a Docker sandbox whose traffic all goes through PromptScope.
+    Sandbox {
+        #[command(subcommand)]
+        action: SandboxCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SandboxCmd {
+    /// Show whether Docker, the image and the sandbox are ready.
+    Status,
+    /// Build the sandbox image (a few minutes the first time).
+    Build,
+    /// Start the sandbox and log its traffic in this terminal.
+    Start {
+        /// Project folder to mount as /workspace (default: the saved one, else this folder).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Also open the desktop in the browser.
+        #[arg(long)]
+        open: bool,
+    },
+    /// Stop the sandbox.
+    Stop,
+    /// Open a shell in the running sandbox, in this terminal.
+    Shell,
+    /// Open the sandbox desktop in the browser.
+    Desktop,
+    /// Remove the sandbox and its home volume (sign-ins, VS Code state).
+    Reset,
+    /// Run only the intercept proxy, for a container or VM of your own. Prints the proxy
+    /// URL with this run's token and the certificate to trust.
+    Proxy,
 }
 
 #[derive(Args, Default)]
@@ -322,5 +355,146 @@ pub fn run(args: RunArgs) -> Result<()> {
         println!("\nStopped.");
         handle.stop().await;
     });
+    Ok(())
+}
+
+pub fn sandbox(action: SandboxCmd) -> Result<()> {
+    use crate::sandbox as sb;
+    let mut settings = Settings::load();
+    match action {
+        SandboxCmd::Status => {
+            let st = sb::status(&settings.extra_packages);
+            println!("{}", st.label());
+            if let sb::Status::EngineDown(why) = st {
+                println!("  {why}");
+            }
+            println!("  image: {}", sb::image_tag(&settings.extra_packages));
+        }
+        SandboxCmd::Build => {
+            load_dotenv();
+            let proxy = sb::company_proxy(&settings, &process_env());
+            sb::build(&settings.extra_packages, proxy.as_deref(), |line| {
+                println!("{line}")
+            })?;
+            println!("\nBuilt {}.", sb::image_tag(&settings.extra_packages));
+        }
+        SandboxCmd::Stop => {
+            sb::stop()?;
+            println!("Stopped.");
+        }
+        SandboxCmd::Reset => {
+            if Confirm::new()
+                .with_prompt("Remove the sandbox and its home volume? Sign-ins inside it are lost.")
+                .default(false)
+                .interact()?
+            {
+                sb::reset()?;
+                println!("Removed.");
+            }
+        }
+        SandboxCmd::Shell => {
+            let status = std::process::Command::new("docker")
+                .args([
+                    "exec",
+                    "-it",
+                    "-u",
+                    "agent",
+                    "-w",
+                    "/workspace",
+                    sb::CONTAINER,
+                    "bash",
+                    "-l",
+                ])
+                .status()?;
+            if !status.success() {
+                bail!("could not open a shell: is the sandbox running?");
+            }
+        }
+        SandboxCmd::Desktop => {
+            crate::launch::open_url(&sb::desktop_url(settings.sandbox_desktop_port))?;
+        }
+        SandboxCmd::Proxy => {
+            load_dotenv();
+            let token = crate::mitm::new_token();
+            let cfg = sb::intercept_config(&settings, &process_env(), &token);
+            let ca_cert = crate::mitm::Ca::cert_path(&cfg.ca_dir);
+            let rt = tokio::runtime::Runtime::new()?;
+            let log_dir = cfg.log_dir.clone();
+            let handle = rt.block_on(crate::mitm::start(
+                cfg,
+                Arc::new(move |ev| print_event(ev, &log_dir)),
+            ))?;
+            println!(
+                "
+Intercept proxy listening on http://{}
+  proxy URL:   http://{}:{token}@host.docker.internal:{}
+  trust:       {}
+  logs:        {}
+
+Press Ctrl+C to stop.
+",
+                handle.addr,
+                crate::mitm::PROXY_USER,
+                handle.addr.port(),
+                ca_cert.display(),
+                settings.log_dir().display()
+            );
+            rt.block_on(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+            rt.block_on(handle.stop());
+        }
+        SandboxCmd::Start { project, open } => {
+            load_dotenv();
+            let env = process_env();
+            if let Some(p) = project {
+                settings.project_dir = Some(std::path::absolute(&p).unwrap_or(p));
+                settings.save()?;
+            }
+            let project_dir = settings
+                .project_dir
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            let token = crate::mitm::new_token();
+            let cfg = sb::intercept_config(&settings, &env, &token);
+            let ca_cert = crate::mitm::Ca::cert_path(&cfg.ca_dir);
+            let rt = tokio::runtime::Runtime::new()?;
+            let log_dir = cfg.log_dir.clone();
+            let handle = rt.block_on(crate::mitm::start(
+                cfg,
+                Arc::new(move |ev| print_event(ev, &log_dir)),
+            ))?;
+            if let Err(e) = sb::start(&sb::StartOptions {
+                extra: &settings.extra_packages,
+                project_dir: &project_dir,
+                ca_cert: &ca_cert,
+                proxy_port: handle.addr.port(),
+                desktop_port: settings.sandbox_desktop_port,
+                token: &token,
+            }) {
+                rt.block_on(handle.stop());
+                return Err(e);
+            }
+            let url = sb::desktop_url(settings.sandbox_desktop_port);
+            println!(
+                "\nSandbox running.\n  desktop:   {url}\n  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
+                project_dir.display(),
+                handle.addr,
+                settings.log_dir().display()
+            );
+            if open {
+                // The desktop needs a moment to come up.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = crate::launch::open_url(&url);
+            }
+            rt.block_on(async {
+                let _ = tokio::signal::ctrl_c().await;
+            });
+            println!("\nStopping the sandbox…");
+            let _ = sb::stop();
+            rt.block_on(handle.stop());
+        }
+    }
     Ok(())
 }

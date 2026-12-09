@@ -119,11 +119,42 @@ impl BurstGuard {
     }
 }
 
-struct Shared {
-    cfg: ProxyConfig,
+/// Everything a forward needs, shared by the reverse proxy and the sandbox's intercept proxy.
+pub(crate) struct Shared {
+    agent: String,
+    log_dir: PathBuf,
     client: reqwest::Client,
     sink: EventSink,
     guard: Mutex<BurstGuard>,
+    /// Store `https://host/path` instead of just `/path` (the intercept proxy sees many hosts).
+    full_url: bool,
+}
+
+impl Shared {
+    pub(crate) fn new(
+        agent: &str,
+        log_dir: PathBuf,
+        company_proxy: Option<&str>,
+        sink: EventSink,
+        full_url: bool,
+    ) -> Result<Arc<Self>> {
+        let client = build_client(company_proxy)?;
+        std::fs::create_dir_all(&log_dir)
+            .with_context(|| format!("creating log folder {}", log_dir.display()))?;
+        Ok(Arc::new(Self {
+            agent: agent.to_string(),
+            log_dir,
+            client,
+            sink,
+            guard: Mutex::new(BurstGuard::new(BURST_THRESHOLD, BURST_WINDOW)),
+            full_url,
+        }))
+    }
+}
+
+struct Reverse {
+    shared: Arc<Shared>,
+    upstream: Upstream,
 }
 
 pub struct ProxyHandle {
@@ -165,20 +196,22 @@ pub fn build_client(company_proxy: Option<&str>) -> Result<reqwest::Client> {
 }
 
 pub async fn start(cfg: ProxyConfig, sink: EventSink) -> Result<ProxyHandle> {
-    let client = build_client(cfg.company_proxy.as_deref())?;
-    std::fs::create_dir_all(&cfg.log_dir)
-        .with_context(|| format!("creating log folder {}", cfg.log_dir.display()))?;
+    let shared = Shared::new(
+        &cfg.agent,
+        cfg.log_dir.clone(),
+        cfg.company_proxy.as_deref(),
+        sink,
+        false,
+    )?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port))
         .await
         .with_context(|| format!("port {} is busy or not allowed", cfg.port))?;
     let addr = listener.local_addr()?;
-    let shared = Arc::new(Shared {
-        cfg,
-        client,
-        sink,
-        guard: Mutex::new(BurstGuard::new(BURST_THRESHOLD, BURST_WINDOW)),
+    let state = Arc::new(Reverse {
+        shared,
+        upstream: cfg.upstream,
     });
-    let app = Router::new().fallback(handle).with_state(shared);
+    let app = Router::new().fallback(handle).with_state(state);
     let (tx, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -218,7 +251,13 @@ fn header_pairs(h: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn handle(State(st): State<Arc<Shared>>, req: Request) -> Response {
+async fn handle(State(st): State<Arc<Reverse>>, req: Request) -> Response {
+    forward(&st.shared, &st.upstream, req).await
+}
+
+/// Forward one request to `upstream`, stream the reply back and write a capture when it is a
+/// model call.
+pub(crate) async fn forward(st: &Arc<Shared>, upstream_at: &Upstream, req: Request) -> Response {
     let started_at = Utc::now();
     let t0 = Instant::now();
     let (parts, body) = req.into_parts();
@@ -257,7 +296,7 @@ async fn handle(State(st): State<Arc<Shared>>, req: Request) -> Response {
         headers.append(k.clone(), v.clone());
     }
 
-    let url = format!("{}{}", st.cfg.upstream.base_url(), path_and_query);
+    let url = format!("{}{}", upstream_at.base_url(), path_and_query);
     let upstream = st
         .client
         .request(parts.method.clone(), &url)
@@ -275,7 +314,7 @@ async fn handle(State(st): State<Arc<Shared>>, req: Request) -> Response {
                 path: path_only(&path_and_query),
                 message: message.clone(),
             });
-            let body = serde_json::json!({ "error": { "type": "proxy_error", "message": format!("PromptScope could not reach {}: {message}", st.cfg.upstream.host) } });
+            let body = serde_json::json!({ "error": { "type": "proxy_error", "message": format!("PromptScope could not reach {}: {message}", upstream_at.host) } });
             return (
                 StatusCode::BAD_GATEWAY,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -303,6 +342,11 @@ async fn handle(State(st): State<Arc<Shared>>, req: Request) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     let shared = st.clone();
     let request_headers = header_pairs(&parts.headers);
+    let captured_url = if st.full_url {
+        url.clone()
+    } else {
+        path_and_query.clone()
+    };
     tokio::spawn(async move {
         let mut stream = upstream.bytes_stream();
         let mut buf: Vec<u8> = vec![];
@@ -327,9 +371,9 @@ async fn handle(State(st): State<Arc<Shared>>, req: Request) -> Response {
         drop(tx);
         if complete {
             let capture = Capture {
-                agent: shared.cfg.agent.clone(),
+                agent: shared.agent.clone(),
                 method,
-                url: path_and_query,
+                url: captured_url,
                 started_at,
                 duration_ms: t0.elapsed().as_millis() as u64,
                 status: status.as_u16(),
@@ -386,7 +430,7 @@ fn on_complete(st: &Shared, c: Capture) {
         Burst::Suppress => return,
     }
 
-    match write_capture(&st.cfg.log_dir, &c, format) {
+    match write_capture(&st.log_dir, &c, format) {
         Ok(meta) => (st.sink)(ProxyEvent::Captured(meta)),
         Err(e) => (st.sink)(ProxyEvent::WriteError {
             at: Utc::now(),

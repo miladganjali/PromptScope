@@ -1,0 +1,146 @@
+//! The sandbox's intercept proxy: token check, plain-HTTP forwarding with capture, and
+//! HTTPS decryption with the local CA.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::Response;
+use promptscope::mitm::{Ca, InterceptConfig, InterceptHandle, PROXY_USER, start};
+use promptscope::proxy::{ProxyEvent, install_crypto};
+use tokio::net::TcpListener;
+
+async fn fake_anthropic() -> u16 {
+    let app = Router::new().fallback(|_req: Request| async {
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(concat!(
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\n"
+            )))
+            .unwrap()
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    port
+}
+
+type Events = Arc<Mutex<Vec<ProxyEvent>>>;
+
+async fn start_intercept(dir: &Path) -> (InterceptHandle, Events) {
+    let events: Events = Arc::default();
+    let e = events.clone();
+    let cfg = InterceptConfig {
+        log_dir: dir.join("logs"),
+        ca_dir: dir.to_path_buf(),
+        company_proxy: None,
+        port: 0,
+        token: "tok123".into(),
+        passthrough: vec![],
+    };
+    let h = start(cfg, Arc::new(move |ev| e.lock().unwrap().push(ev)))
+        .await
+        .unwrap();
+    (h, events)
+}
+
+fn client(proxy: &str, ca_pem: Option<&str>) -> reqwest::Client {
+    install_crypto();
+    let mut b = reqwest::Client::builder().proxy(reqwest::Proxy::all(proxy).unwrap());
+    if let Some(pem) = ca_pem {
+        b = b.tls_certs_only([reqwest::Certificate::from_pem(pem.as_bytes()).unwrap()]);
+    }
+    b.build().unwrap()
+}
+
+async fn wait_for_md(dir: &Path) -> String {
+    for _ in 0..100 {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "md") {
+                    return std::fs::read_to_string(e.path()).unwrap();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no capture written");
+}
+
+#[tokio::test]
+async fn refuses_clients_without_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = start_intercept(dir.path()).await;
+    let res = client(&format!("http://{}", h.addr), None)
+        .get("http://example.invalid/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    let res = client(&format!("http://{PROXY_USER}:wrong@{}", h.addr), None)
+        .get("http://example.invalid/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+}
+
+#[tokio::test]
+async fn captures_plain_http_model_calls_with_full_url() {
+    let up = fake_anthropic().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (h, events) = start_intercept(dir.path()).await;
+    let res = client(&format!("http://{PROXY_USER}:tok123@{}", h.addr), None)
+        .post(format!("http://127.0.0.1:{up}/v1/messages"))
+        .header("x-api-key", "sk-live-secret")
+        .body(r#"{"model":"m","messages":[{"role":"user","content":"ping"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(res.text().await.unwrap().contains("pong"));
+    let md = wait_for_md(&dir.path().join("logs")).await;
+    assert!(
+        md.contains(&format!("http://127.0.0.1:{up}/v1/messages")),
+        "{md}"
+    );
+    assert!(!md.contains("sk-live-secret") && !md.contains("tok123"));
+    let captured = events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, ProxyEvent::Captured(m) if m.agent == "sandbox"));
+    assert!(captured);
+}
+
+#[tokio::test]
+async fn decrypts_https_with_the_local_ca() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, events) = start_intercept(dir.path()).await;
+    let ca = Ca::load_or_create(dir.path()).unwrap();
+    // Nothing listens on port 9 here, so a 502 written by PromptScope proves the TLS
+    // handshake was made with a certificate from our CA that the client trusted.
+    let res = client(
+        &format!("http://{PROXY_USER}:tok123@{}", h.addr),
+        Some(&ca.cert_pem),
+    )
+    .post("https://localhost:9/v1/messages")
+    .body("{}")
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        res.text()
+            .await
+            .unwrap()
+            .contains("PromptScope could not reach localhost")
+    );
+    let printed = format!("{:?}", events.lock().unwrap());
+    assert!(printed.contains("UpstreamError"), "{printed}");
+}

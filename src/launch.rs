@@ -17,26 +17,35 @@ pub fn launch_agent(dir: &Path, env: &[(String, String)], command: Option<&str>)
 
 /// Open a file or folder with the default application.
 pub fn open_path(path: &Path) -> Result<()> {
+    open_target(path.as_os_str())
+}
+
+/// Open a web address in the default browser.
+pub fn open_url(url: &str) -> Result<()> {
+    open_target(std::ffi::OsStr::new(url))
+}
+
+fn open_target(target: &std::ffi::OsStr) -> Result<()> {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = Command::new("explorer");
-        c.arg(path);
+        c.arg(target);
         c
     };
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");
-        c.arg(path);
+        c.arg(target);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut cmd = {
         let mut c = Command::new("xdg-open");
-        c.arg(path);
+        c.arg(target);
         c
     };
     cmd.spawn()
-        .with_context(|| format!("opening {}", path.display()))?;
+        .with_context(|| format!("opening {}", target.to_string_lossy()))?;
     Ok(())
 }
 
