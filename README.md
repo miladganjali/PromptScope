@@ -127,6 +127,16 @@ promptscope sandbox stop
 promptscope sandbox proxy                     # only the intercept proxy, for your own container or VM
 ```
 
+**Install software as root.** The sandbox has no `sudo` on purpose, so agents can't change the system. While it runs, open a root shell from your machine and install without `sudo`:
+
+```bash
+docker exec -it -u root promptscope-sandbox bash -l   # -l loads the proxy settings; without it downloads fail
+apt-get update && apt-get install -y curl gnupg
+```
+
+> [!WARNING]
+> It lasts only until the next start: each start creates a new container, and only `/home/agent` is kept. Root can also change the firewall and certificates that keep traffic going through PromptScope, so run only commands you understand, and never give an agent a root shell. For Debian packages, `extra_packages` builds them into the image instead.
+
 See [the sandbox page](https://miladganjali.github.io/PromptScope/sandbox.html) for details and troubleshooting.
 
 ### Project containers (Docker Compose)

@@ -52,6 +52,7 @@
         <li><a href="#image">Where the image comes from</a></li>
         <li><a href="#clipboard">Copy and paste</a></li>
         <li><a href="#inside">What's inside</a></li>
+        <li><a href="#root">Install software as root</a></li>
         <li><a href="#certificate">The certificate</a></li>
         <li><a href="#settings">Settings</a></li>
         <li><a href="#troubleshooting">Troubleshooting</a></li>
@@ -131,6 +132,23 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       </div>
       <p>To add more, list apt packages, or npm packages as <code>npm:&lt;name&gt;</code>, under <code>extra_packages</code> in the settings file, then build again.</p>
 
+      <h2 id="root">Install software as root<a class="anchor" href="#root" aria-label="Link to Install software as root">#</a></h2>
+      <p>The sandbox has no <code>sudo</code> on purpose. You and the agents work as the normal user <code>agent</code>, so an agent can't change the system. To install something that needs root, open a root shell from your own machine while the sandbox runs:</p>
+      <div class="code"><pre>docker exec -it -u root promptscope-sandbox bash -l</pre></div>
+      <p>Keep the <code>-l</code>: it loads the sandbox's proxy settings. Without it, downloads try to connect directly and fail with <em>Couldn't connect to server</em>, because the sandbox lets traffic out only through PromptScope. Then run the install commands in that shell, without <code>sudo</code>:</p>
+      <div class="code"><pre>apt-get update
+apt-get install -y curl gnupg</pre></div>
+      <p>Type <code>exit</code> to leave the root shell.</p>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p><strong>It lasts only until the next start.</strong> Every <strong>Start sandbox</strong> creates a new container from the image, and only your home folder (<code>/home/agent</code>) is kept. Software installed as root is gone, so install it again after each start. For packages from Debian's own repositories, use <code>extra_packages</code> instead (see <a href="#inside">What's inside</a>), which builds them into the image.</p>
+      </div>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p><strong>Root can undo the sandbox's protection.</strong> In the root shell you can change the firewall and certificates that keep the sandbox's traffic going through PromptScope. Only run commands you understand, never give an agent a root shell, and don't install software that starts its own <code>sudo</code> or root service for the agent user.</p>
+      </div>
+      <p>Downloads also go through PromptScope. If <code>apt-get</code> or <code>curl</code> can't connect, see <a href="#troubleshooting">An app says it has no internet</a>.</p>
+
       <h2 id="certificate">The certificate<a class="anchor" href="#certificate" aria-label="Link to The certificate">#</a></h2>
       <ul>
         <li>On first use, PromptScope creates <code>sandbox-ca.pem</code> and <code>sandbox-ca.key</code> in its data folder.</li>
@@ -163,6 +181,10 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       <p>Start Docker Desktop and wait until it says the engine is running.</p>
       <h3>The base image does not download</h3>
       <p>Docker downloads it with its own proxy setting, not PromptScope's. Behind a company proxy, set it in Docker Desktop under <strong>Settings → Resources → Proxies</strong>. PromptScope builds the base on your machine when the download fails, so setup still finishes, only more slowly.</p>
+      <h3>"sudo: command not found"</h3>
+      <p>There is no <code>sudo</code> in the sandbox on purpose. Use a root shell from your machine instead: see <a href="#root">Install software as root</a>.</p>
+      <h3>Downloads in a root shell fail with "Couldn't connect to server"</h3>
+      <p>The shell was opened without <code>-l</code>, so it has no proxy settings. Leave it and open it again with <code>docker exec -it -u root promptscope-sandbox bash -l</code>, or run <code>source /etc/profile.d/promptscope.sh</code> in it.</p>
       <h3>An app says it has no internet</h3>
       <p>The app ignores the proxy settings (<code>HTTPS_PROXY</code>, or <code>--proxy-server</code> for Chromium-based apps), so the firewall blocks it. This is by design: nothing leaves the sandbox without going through PromptScope.</p>
       <h3>Certificate errors in one app</h3>
