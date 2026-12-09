@@ -44,7 +44,7 @@ impl Status {
     }
 }
 
-fn docker() -> Command {
+pub(crate) fn docker() -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))] // only Windows changes it
     let mut c = Command::new("docker");
     #[cfg(windows)]
@@ -113,7 +113,7 @@ pub fn recipe(extra: &[String]) -> String {
 }
 
 /// FNV-1a: a stable hash, so the tag only changes when the recipe does.
-fn fnv(s: &str) -> u64 {
+pub(crate) fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
@@ -442,9 +442,127 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
         if err.contains("Can't open display") {
             bail!("the sandbox desktop is still starting: try again in a few seconds");
         }
-        bail!("sandbox clipboard: {}", err.trim());
+        bail!("sandbox: {}", err.trim());
     }
     Ok(out.stdout)
+}
+
+/// Adds (`add`) or removes (`remove`) the project-containers MCP server in each agent's own
+/// settings in the sandbox, keeping everything else in those files. A file it cannot read
+/// (JSON with comments, say) is left alone.
+const REGISTER_MCP: &str = r#"
+import json, os, sys
+mode, url, name = sys.argv[1], sys.argv[2], "promptscope"
+NL = chr(10)
+home = os.path.expanduser("~")
+changed = []
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".promptscope-tmp"
+    with open(tmp, "w", newline="") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    changed.append(path.replace(home, "~"))
+
+def edit_json(path, key, entry):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        if mode != "add":
+            return
+        data = {}
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    servers = data.get(key)
+    if not isinstance(servers, dict):
+        if mode != "add":
+            return
+        servers = data[key] = {}
+    if mode == "add":
+        if servers.get(name) == entry:
+            return
+        servers[name] = entry
+    else:
+        if name not in servers:
+            return
+        del servers[name]
+    write(path, json.dumps(data, indent=2) + NL)
+
+edit_json(home + "/.claude.json", "mcpServers", {"type": "http", "url": url})
+edit_json(home + "/.gemini/settings.json", "mcpServers", {"httpUrl": url})
+edit_json(home + "/.copilot/mcp-config.json", "mcpServers", {"type": "http", "url": url, "tools": ["*"]})
+edit_json(home + "/.config/Code/User/mcp.json", "servers", {"type": "http", "url": url})
+edit_json(home + "/.config/opencode/opencode.json", "mcp", {"type": "remote", "url": url, "enabled": True})
+
+path = home + "/.codex/config.toml"
+try:
+    with open(path) as f:
+        old = f.read()
+except FileNotFoundError:
+    old = ""
+header = "[mcp_servers." + name + "]"
+keep, skip = [], False
+for line in old.splitlines():
+    if line.strip().startswith("["):
+        skip = line.strip() == header
+    if not skip:
+        keep.append(line)
+new = NL.join(keep).rstrip(NL)
+if mode == "add":
+    new = (new + NL + NL if new else "") + header + NL + 'url = "' + url + '"' + NL
+elif new:
+    new += NL
+if new != old and (old or mode == "add"):
+    write(path, new)
+print(", ".join(changed))
+"#;
+
+/// Offer the project-containers tools to the agents in the sandbox (`on`), or take them
+/// away. Returns the files changed.
+pub fn register_mcp(on: bool) -> Result<String> {
+    let mode = if on { "add" } else { "remove" };
+    let out = exec_agent(
+        &format!("python3 - {mode} {}", crate::mcp::URL),
+        REGISTER_MCP.as_bytes(),
+    )?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// After the sandbox starts: offer the project-containers tools to its agents (or take them
+/// away when that is off), and join the stack's networks if it already runs. Returns notes
+/// for the log; nothing here stops the sandbox from starting.
+pub fn prepare_containers(
+    project_dir: &Path,
+    pc: &crate::compose::ProjectContainers,
+) -> Vec<String> {
+    let mut notes = vec![];
+    match register_mcp(pc.enabled) {
+        Ok(files) if !files.is_empty() => {
+            notes.push(format!("Project containers: updated {files}"))
+        }
+        Ok(_) => {}
+        Err(e) => notes.push(format!(
+            "Project containers: could not update the agents' settings: {e:#}"
+        )),
+    }
+    if pc.enabled && pc.join_network {
+        let joined = crate::compose::Project::new(project_dir, pc)
+            .and_then(|p| p.config())
+            .and_then(|cfg| crate::compose::join_networks(&cfg));
+        match joined {
+            Ok(nets) if !nets.is_empty() => notes.push(format!(
+                "Project containers: the sandbox joined {}",
+                nets.join(", ")
+            )),
+            Ok(_) => {}
+            Err(e) => notes.push(format!("Project containers: {e:#}")),
+        }
+    }
+    notes
 }
 
 /// Where pictures sent to the sandbox are saved, so an agent can also be given the path.
@@ -599,6 +717,18 @@ pub fn intercept_config(
         token: token.to_string(),
         passthrough: settings.passthrough_hosts.clone(),
         also_listen: engine_gateway().into_iter().collect(),
+        containers: settings.project_dir.clone().map(|dir| {
+            let project = dir.clone();
+            crate::mcp::Setup {
+                project_dir: dir,
+                // Read again on every call, so a change in PromptScope applies at once.
+                load: std::sync::Arc::new(move || {
+                    let mut s = crate::settings::Settings::load();
+                    s.project_dir = Some(project.clone());
+                    s.containers()
+                }),
+            }
+        }),
     }
 }
 
@@ -647,6 +777,100 @@ mod tests {
         assert!(!BASE_DOCKERFILE.contains("@anthropic-ai/claude-code"));
         assert!(!BASE_DOCKERFILE.contains("packages.microsoft.com"));
         assert!(AGENTS_DOCKERFILE.contains("FROM ${BASE}"));
+    }
+
+    /// Runs the script that registers the MCP server against a scratch home folder.
+    #[test]
+    fn mcp_registration_adds_and_removes_only_its_own_entries() {
+        let python = ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+        let Some(python) = python else {
+            return; // no Python here; the sandbox has it
+        };
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::write(
+            h.join(".claude.json"),
+            r#"{"theme": "dark", "mcpServers": {"other": {"type": "stdio"}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(h.join(".codex")).unwrap();
+        std::fs::write(
+            h.join(".codex/config.toml"),
+            "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(h.join(".config/Code/User")).unwrap();
+        std::fs::write(h.join(".config/Code/User/mcp.json"), "// comments\n{}").unwrap();
+        let run = |mode: &str| {
+            let mut c = Command::new(python);
+            c.args(["-", mode, crate::mcp::URL])
+                .env("HOME", h)
+                .env("USERPROFILE", h)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = c.spawn().unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(REGISTER_MCP.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let read_json = |p: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(h.join(p)).unwrap()).unwrap()
+        };
+        run("add");
+        let claude = read_json(".claude.json");
+        assert_eq!(claude["theme"], "dark");
+        assert_eq!(claude["mcpServers"]["other"]["type"], "stdio");
+        assert_eq!(claude["mcpServers"]["promptscope"]["url"], crate::mcp::URL);
+        assert_eq!(
+            read_json(".gemini/settings.json")["mcpServers"]["promptscope"]["httpUrl"],
+            crate::mcp::URL
+        );
+        assert_eq!(
+            read_json(".config/opencode/opencode.json")["mcp"]["promptscope"]["type"],
+            "remote"
+        );
+        assert_eq!(
+            read_json(".copilot/mcp-config.json")["mcpServers"]["promptscope"]["type"],
+            "http"
+        );
+        let toml = std::fs::read_to_string(h.join(".codex/config.toml")).unwrap();
+        assert!(toml.contains("model = \"o3\"") && toml.contains("[mcp_servers.other]"));
+        assert!(toml.contains(&format!(
+            "[mcp_servers.promptscope]\nurl = \"{}\"\n",
+            crate::mcp::URL
+        )));
+        // A file with comments is left alone.
+        assert_eq!(
+            std::fs::read_to_string(h.join(".config/Code/User/mcp.json")).unwrap(),
+            "// comments\n{}"
+        );
+        // Adding again changes nothing.
+        assert_eq!(run("add").trim(), "");
+        run("remove");
+        let claude = read_json(".claude.json");
+        assert!(claude["mcpServers"].get("promptscope").is_none());
+        assert_eq!(claude["mcpServers"]["other"]["type"], "stdio");
+        let toml = std::fs::read_to_string(h.join(".codex/config.toml")).unwrap();
+        assert_eq!(
+            toml,
+            "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"\n"
+        );
     }
 
     #[test]

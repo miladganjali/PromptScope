@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project containers · PromptScope</title>
+  <meta name="description" content="Let agents in the PromptScope sandbox manage your project's Docker Compose containers, without Docker inside the sandbox.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon-192.png">
+  <meta property="og:title" content="Project containers · PromptScope">
+  <meta property="og:description" content="Let agents in the PromptScope sandbox manage your project's Docker Compose containers, without Docker inside the sandbox.">
+  <meta property="og:image" content="https://miladganjali.github.io/PromptScope/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#0b1117">
+  <script>try{var t=localStorage.getItem("ps-theme")||(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");document.documentElement.dataset.theme=t}catch(e){}</script>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">PromptScope</a>
+      <nav class="nav" aria-label="Main">
+        <a href="guide.html">Guide</a>
+        <a href="agents.html">Agents</a>
+        <a href="proxy.html">Proxy &amp; captures</a>
+        <a href="sandbox.html">Sandbox</a>
+        <a href="containers.html" aria-current="page">Containers</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="icon-btn" href="https://github.com/miladganjali/PromptScope" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">
+          <svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <button class="icon-btn menu-btn" type="button" data-menu aria-label="Open menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs">
+    <aside class="sidebar" aria-label="On this page">
+      <h4>Project containers</h4>
+      <ul>
+        <li><a href="#why">Why not Docker in the sandbox</a></li>
+        <li><a href="#how">How it works</a></li>
+        <li><a href="#start">Turn it on</a></li>
+        <li><a href="#tools">The tools</a></li>
+        <li><a href="#approval">Approval</a></li>
+        <li><a href="#refused">Always refused</a></li>
+        <li><a href="#network">The stack's network</a></li>
+        <li><a href="#agents">Agents</a></li>
+        <li><a href="#limits">Known limits</a></li>
+        <li><a href="#troubleshooting">Troubleshooting</a></li>
+      </ul>
+      <h4>More</h4>
+      <ul>
+        <li><a href="guide.html">Guide</a></li>
+        <li><a href="sandbox.html">Sandbox</a></li>
+        <li><a href="proxy.html">Proxy &amp; captures</a></li>
+      </ul>
+    </aside>
+
+    <main class="content" id="main">
+      <h1>Project containers</h1>
+      <p class="subtitle">Your project runs as a Docker Compose stack of several containers. Agents in the sandbox can see it, start it, rebuild it and read its logs, while it keeps running on your machine's Docker, outside the sandbox.</p>
+
+      <h2 id="why">Why not Docker in the sandbox<a class="anchor" href="#why" aria-label="Link to Why not Docker in the sandbox">#</a></h2>
+      <ul>
+        <li><strong>Docker inside the sandbox</strong> needs a privileged container, which weakens the sandbox. It also keeps a second copy of every image.</li>
+        <li><strong>Your machine's Docker socket in the sandbox</strong> gives the agent your whole machine. One <code>docker run -v /:/host --privileged</code> and the sandbox no longer protects anything.</li>
+        <li><strong>A general Docker MCP server</strong> has the same problem: a tool that runs any container with any volumes reaches your machine through Docker.</li>
+      </ul>
+      <p>So PromptScope offers a few tools for <em>your project's compose stack only</em>, and checks what they run.</p>
+
+      <h2 id="how">How it works<a class="anchor" href="#how" aria-label="Link to How it works">#</a></h2>
+      <div class="code"><div class="code-head"><span class="code-lang">route</span><button class="copy-btn" type="button">Copy</button></div><pre>agent ──MCP──▶ relay (127.0.0.1:3128/mcp) ──▶ PromptScope (host) ──▶ docker compose, for your project only
+  │
+  └──── on the stack's network ────▶ web:80, db:5432, …</pre></div>
+      <ul>
+        <li>PromptScope adds an MCP server named <code>promptscope</code> to the agents in the sandbox. They reach it through the relay that already carries their internet traffic, so the agent never holds a password.</li>
+        <li>Every tool runs <code>docker compose</code> on your machine, for the compose files of your project folder. Nothing else is reachable.</li>
+        <li>Each call shows up in PromptScope's list as a <strong>containers</strong> row, next to the model calls. Calls are kept in <code>container-calls.jsonl</code> in the log folder.</li>
+      </ul>
+
+      <h2 id="start">Turn it on<a class="anchor" href="#start" aria-label="Link to Turn it on">#</a></h2>
+      <ol>
+        <li>Choose your project folder. It needs a compose file: <code>compose.yaml</code>, <code>compose.yml</code>, <code>docker-compose.yaml</code> or <code>docker-compose.yml</code>. To use others, list them under <strong>Compose files</strong>, separated by commas.</li>
+        <li>In the <strong>Sandbox</strong> card, open <strong>Project containers</strong> and tick <strong>Let sandbox agents manage this project's containers</strong>.</li>
+        <li>Review the check and click <strong>Approve this configuration</strong>.</li>
+        <li>Start the sandbox, or start a new agent session if it is already running.</li>
+      </ol>
+      <p>From the command line:</p>
+      <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox containers on
+promptscope sandbox containers check     # what the agent would run, and what changed
+promptscope sandbox containers approve
+promptscope sandbox containers allow web # let the agent run commands in `web` (--deny: take it back)
+promptscope sandbox containers off</pre></div>
+
+      <h2 id="tools">The tools<a class="anchor" href="#tools" aria-label="Link to The tools">#</a></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tool</th><th>Does</th><th>Needs</th></tr></thead>
+          <tbody>
+            <tr><td><code>containers_status</code></td><td>The services and their containers: state, health, ports</td><td>nothing</td></tr>
+            <tr><td><code>container_logs</code></td><td>The latest log lines of a service (at most 1,000)</td><td>nothing</td></tr>
+            <tr><td><code>compose_config</code></td><td>The resolved compose configuration</td><td>nothing</td></tr>
+            <tr><td><code>restart</code>, <code>stop</code>, <code>start</code></td><td>For one service or all</td><td>nothing</td></tr>
+            <tr><td><code>up</code></td><td><code>docker compose up -d</code>, for all services or some</td><td>approval</td></tr>
+            <tr><td><code>build</code></td><td>Rebuild a service's image and recreate its container</td><td>approval</td></tr>
+            <tr><td><code>down</code></td><td>Remove the containers and networks. Volumes, and so your data, are kept.</td><td>nothing</td></tr>
+            <tr><td><code>exec</code></td><td>Run a shell command inside a service's container (at most 5 minutes)</td><td><strong>Allow commands</strong> for that service</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The agent only gives service names, never Docker options. Results are cut to their last 16,000 characters, so long builds don't fill the model's context.</p>
+
+      <h2 id="approval">Approval<a class="anchor" href="#approval" aria-label="Link to Approval">#</a></h2>
+      <p>The compose file is in your project folder, so the agent can edit it. That is why <code>up</code> and <code>build</code> only run a configuration you approved:</p>
+      <ul>
+        <li>PromptScope reads the configuration with <code>docker compose config</code>, so <code>extends</code>, <code>include</code>, override files and <code>.env</code> values are already resolved. Nothing can hide in them.</li>
+        <li>Approving stores a fingerprint (SHA-256) of that configuration. Any change, even in <code>.env</code>, needs a new approval. The agent is told it is waiting for you.</li>
+        <li>When it changed, the <strong>Project containers</strong> section shows the changes, for example <code>+ services.db.environment.POSTGRES_DB = "shop"</code>.</li>
+        <li><code>up</code> and <code>build</code> then run exactly the configuration that was checked, not the files, which could change in between.</li>
+      </ul>
+
+      <h2 id="refused">Always refused<a class="anchor" href="#refused" aria-label="Link to Always refused">#</a></h2>
+      <p>These settings give a container power over your machine. PromptScope never runs them, approved or not, and approving is not possible while they are there:</p>
+      <ul>
+        <li><code>privileged</code>, <code>cap_add</code>, <code>devices</code>, <code>device_cgroup_rules</code>, and <code>security_opt</code> with <code>unconfined</code> or <code>disable</code></li>
+        <li><code>network_mode</code>, <code>pid</code>, <code>ipc</code>, <code>uts</code>, <code>userns_mode</code> or <code>cgroup</code> set to <code>host</code> or to another container, and <code>cgroup_parent</code></li>
+        <li>mounting the Docker engine (<code>docker.sock</code>, its named pipe on Windows), or any named pipe</li>
+        <li>bind mounts, <code>env_file</code>, <code>secrets</code>, <code>configs</code>, volume <code>device</code> options and build contexts outside the project folder, for example <code>~/.ssh</code> or <code>C:\Users</code>. Links are followed, so a link inside the project can't point out of it.</li>
+        <li><code>volumes_from</code> another container, the host's network as a compose network, and builds with <code>network: host</code>, <code>privileged</code>, entitlements or your SSH agent</li>
+      </ul>
+      <p>Ports published on all addresses (<code>"6379:6379"</code>) work, but you get a warning: they are open to your network, not only your machine. Use <code>"127.0.0.1:6379:6379"</code> to keep them local.</p>
+
+      <h2 id="network">The stack's network<a class="anchor" href="#network" aria-label="Link to The stack's network">#</a></h2>
+      <ul>
+        <li>With <strong>Put the sandbox on the stack's network</strong> (on by default), PromptScope connects the sandbox to the networks the stack creates. The agent reaches services by name: <code>curl http://web</code>, <code>psql -h db</code>.</li>
+        <li>The sandbox's firewall is opened for those networks only, except their gateway, which on Docker Engine is your machine. The internet still goes only through PromptScope.</li>
+        <li>This happens when the sandbox starts and after <code>up</code>, <code>build</code>, <code>start</code>, <code>restart</code> and <code>containers_status</code>. <code>down</code> disconnects the sandbox first, so Docker can remove the networks.</li>
+      </ul>
+
+      <h2 id="agents">Agents<a class="anchor" href="#agents" aria-label="Link to Agents">#</a></h2>
+      <p>PromptScope adds the server to each agent's own settings in the sandbox and keeps everything else in those files:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Agent</th><th>File</th></tr></thead>
+          <tbody>
+            <tr><td>Claude Code</td><td><code>~/.claude.json</code></td></tr>
+            <tr><td>Codex</td><td><code>~/.codex/config.toml</code></td></tr>
+            <tr><td>Gemini CLI</td><td><code>~/.gemini/settings.json</code></td></tr>
+            <tr><td>GitHub Copilot CLI</td><td><code>~/.copilot/mcp-config.json</code></td></tr>
+            <tr><td>OpenCode</td><td><code>~/.config/opencode/opencode.json</code></td></tr>
+            <tr><td>VS Code (Copilot Chat)</td><td><code>~/.config/Code/User/mcp.json</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Turning project containers off removes it again. A file PromptScope can't read, for example JSON with comments, is left alone.</p>
+      <div class="callout">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+        <p>Gemini CLI runs MCP servers only in folders you trust. Answer its question about trusting <code>/workspace</code> with yes, or the tools stay off.</p>
+      </div>
+
+      <h2 id="limits">Known limits<a class="anchor" href="#limits" aria-label="Link to Known limits">#</a></h2>
+      <ul>
+        <li><strong>Builds use your machine's network.</strong> The <code>RUN</code> steps of your Dockerfiles run on your machine's Docker, not through PromptScope's proxy. They can't reach your files: a build only sees its build context, which must be in the project folder.</li>
+        <li><strong>Your containers may reach the internet directly.</strong> A command run with <code>exec</code> can too. That is why <code>exec</code> is off for every service until you allow it.</li>
+        <li><strong>Container logs and command output go to the model</strong>, like anything else the agent reads.</li>
+      </ul>
+
+      <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
+      <h3>The agent doesn't have the tools</h3>
+      <p>Start a new agent session: agents read their MCP servers when they start. In Claude Code, <code>claude mcp list</code> should show <code>promptscope … ✔ Connected</code>.</p>
+      <h3>"Waiting for approval"</h3>
+      <p>The configuration changed since you approved it. Open <strong>Project containers</strong>, look at the changes and approve them.</p>
+      <h3>"no compose file"</h3>
+      <p>The project folder has none of the usual names. List yours under <strong>Compose files</strong>.</p>
+      <h3>Services don't resolve by name</h3>
+      <p>Check that <strong>Put the sandbox on the stack's network</strong> is on, then call <code>containers_status</code> or <code>up</code>, which join the networks once the stack exists.</p>
+
+      <nav class="pager" aria-label="Pages">
+        <a href="sandbox.html"><small>Previous</small><strong>← Sandbox</strong></a>
+        <a class="next" href="index.html"><small>Back to</small><strong>Home →</strong></a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>PromptScope · © 2026 Milad Ganjali</span>
+      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="sandbox.html">Sandbox</a> · <a href="containers.html">Containers</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a> · <a href="https://github.com/miladganjali/PromptScope/blob/main/LICENSE.md">License</a></span>
+    </div>
+  </footer>
+
+  <script src="assets/main.js"></script>
+</body>
+</html>

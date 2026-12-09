@@ -75,6 +75,8 @@ pub enum ProxyEvent {
         at: DateTime<Utc>,
         message: String,
     },
+    /// An agent in the sandbox used a project-containers tool (`mcp.rs`).
+    ToolCall(crate::mcp::Call),
 }
 
 pub type EventSink = Arc<dyn Fn(ProxyEvent) + Send + Sync>;

@@ -129,6 +129,25 @@ promptscope sandbox proxy                     # only the intercept proxy, for yo
 
 See [the sandbox page](https://miladganjali.github.io/PromptScope/sandbox.html) for details and troubleshooting.
 
+### Project containers (Docker Compose)
+
+If your project runs as a compose stack, agents in the sandbox can manage it without Docker inside the sandbox and without the Docker socket. Turn it on under **Sandbox → Project containers**. PromptScope then adds a `promptscope` MCP server to the agents in the sandbox, with tools for your project's stack only:
+- status, logs, restart, stop and start;
+- `up` and `build`, which run only a configuration you approved;
+- `exec`, off for each service until you allow it.
+
+- **Safety check:** the configuration is read with `docker compose config`, so includes, overrides and `.env` are resolved first. Settings that give a container power over your machine are refused even when approved: privileged mode, host namespaces, the Docker socket, and files outside the project folder.
+- **Approval:** any change to the configuration needs a new approval, and the window shows what changed.
+- **Network:** the sandbox joins the stack's network, so the agent reaches services by name (`http://web`, `db:5432`). Its internet still goes only through PromptScope.
+- **Activity:** every call is listed in PromptScope next to the model calls.
+
+```bash
+promptscope sandbox containers on | check | approve | off
+promptscope sandbox containers allow web      # let the agent run commands in `web` (--deny: take it back)
+```
+
+See [the project containers page](https://miladganjali.github.io/PromptScope/containers.html).
+
 ## Company proxy
 
 ```

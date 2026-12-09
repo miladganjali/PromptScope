@@ -48,6 +48,7 @@ pub(super) struct SandboxState {
     clip_last: Arc<Mutex<u64>>,
     /// Stops the automatic clipboard sync thread, while one runs.
     clip_sync: Option<Arc<AtomicBool>>,
+    pub(super) containers: super::containers_ui::ContainersState,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -69,6 +70,7 @@ impl Default for SandboxState {
             clip_busy: false,
             clip_last: Arc::new(Mutex::new(0)),
             clip_sync: None,
+            containers: Default::default(),
             tx,
             rx,
         }
@@ -170,6 +172,7 @@ impl App {
 
     pub(super) fn drain_sandbox(&mut self) {
         self.sandbox_clip_sync();
+        self.drain_containers();
         let s = &mut self.sandbox;
         if !s.checking && s.busy.is_none() && s.checked.is_none_or(|t| t.elapsed() >= STATUS_EVERY)
         {
@@ -288,7 +291,8 @@ impl App {
         self.sandbox.intercept = Some(handle);
         let extra = self.settings.extra_packages.clone();
         let desktop_port = self.settings.sandbox_desktop_port;
-        self.sandbox_job("Starting", move |_| {
+        let containers = self.settings.containers();
+        self.sandbox_job("Starting", move |tx| {
             sb::start(&sb::StartOptions {
                 extra: &extra,
                 project_dir: &project,
@@ -296,7 +300,11 @@ impl App {
                 proxy_port,
                 desktop_port,
                 token: &token,
-            })
+            })?;
+            for line in sb::prepare_containers(&project, &containers) {
+                let _ = tx.send(Msg::Line(line));
+            }
+            Ok(())
         });
     }
 
@@ -468,6 +476,13 @@ impl App {
                     }
                 }
             }
+        }
+
+        if matches!(
+            self.sandbox.status,
+            Some(Status::Stopped) | Some(Status::Running)
+        ) {
+            self.containers_ui(ui);
         }
 
         if let Some((is_err, msg)) = &self.sandbox.message {

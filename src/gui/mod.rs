@@ -1,5 +1,6 @@
 //! The window: setup + start/stop on the left, live request list on top, viewer below.
 
+mod containers_ui;
 mod sandbox_ui;
 mod theme;
 mod viewer;
@@ -92,6 +93,18 @@ enum NoteKind {
     Housekeeping,
     Warning,
     Error,
+    /// An agent used a project-containers tool.
+    Tool {
+        ok: bool,
+    },
+}
+
+fn call_row(c: &crate::mcp::Call) -> Row {
+    Row::Note {
+        at: c.at,
+        text: c.text(),
+        kind: NoteKind::Tool { ok: c.ok },
+    }
 }
 
 struct Running {
@@ -242,7 +255,17 @@ impl App {
 
     fn reload_rows(&mut self) {
         let dir = self.log_dir();
-        self.rows = list_captures(&dir).into_iter().map(Row::Capture).collect();
+        let mut rows: Vec<(DateTime<Utc>, Row)> = list_captures(&dir)
+            .into_iter()
+            .map(|m| (m.started_at, Row::Capture(m)))
+            .collect();
+        rows.extend(
+            crate::mcp::list_calls(&dir)
+                .iter()
+                .map(|c| (c.at, call_row(c))),
+        );
+        rows.sort_by_key(|(at, _)| *at);
+        self.rows = rows.into_iter().map(|(_, r)| r).collect();
         self.loaded_dir = Some(dir);
         self.selected = None;
         self.viewer = None;
@@ -340,6 +363,10 @@ impl App {
                     text: format!("could not write capture: {message}"),
                     kind: NoteKind::Error,
                 },
+                ProxyEvent::ToolCall(c) => {
+                    self.sandbox_tool_called(&c.tool);
+                    call_row(&c)
+                }
             };
             self.rows.push(row);
         }
@@ -749,6 +776,12 @@ impl App {
                                         NoteKind::Housekeeping => (p.muted, None),
                                         NoteKind::Warning => (p.warn, Some("warning")),
                                         NoteKind::Error => (p.error, Some("error")),
+                                        NoteKind::Tool { ok: true } => {
+                                            (p.accent, Some("containers"))
+                                        }
+                                        NoteKind::Tool { ok: false } => {
+                                            (p.warn, Some("containers"))
+                                        }
                                     };
                                     ui.label(
                                         RichText::new(local_time(*at)).monospace().color(color),

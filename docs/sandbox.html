@@ -26,6 +26,7 @@
         <a href="agents.html">Agents</a>
         <a href="proxy.html">Proxy &amp; captures</a>
         <a href="sandbox.html" aria-current="page">Sandbox</a>
+        <a href="containers.html">Containers</a>
       </nav>
       <div class="topbar-actions">
         <a class="icon-btn" href="https://github.com/miladganjali/PromptScope" aria-label="GitHub repository">
@@ -60,6 +61,7 @@
         <li><a href="guide.html">Guide</a></li>
         <li><a href="agents.html">Agents</a></li>
         <li><a href="proxy.html">Proxy &amp; captures</a></li>
+        <li><a href="containers.html">Project containers</a></li>
       </ul>
     </aside>
 
@@ -77,6 +79,7 @@
         <li>Your project folder is mounted as <code>/workspace</code>.</li>
         <li>The sandbox's home folder is a Docker volume, so sign-ins survive a restart.</li>
       </ul>
+      <p>If your project runs as a Docker Compose stack, agents in the sandbox can manage it too, without Docker inside the sandbox. See <a href="containers.html">Project containers</a>.</p>
 
       <h2 id="start">Start it<a class="anchor" href="#start" aria-label="Link to Start it">#</a></h2>
       <p>You need <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>, or Docker Engine on Linux, and about 5 GB of disk space for the image.</p>
@@ -149,6 +152,7 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
             <tr><td><code>passthrough_hosts</code></td><td>none</td><td>Hosts passed through without decryption, for apps that pin their certificates. A host also matches its subdomains.</td></tr>
             <tr><td><code>extra_packages</code></td><td>none</td><td>Extra apt packages, or <code>npm:&lt;name&gt;</code>, added to the image.</td></tr>
             <tr><td><code>clipboard_auto_sync</code></td><td><code>false</code></td><td>Send every copy on your machine to the sandbox's clipboard.</td></tr>
+            <tr><td><code>containers</code></td><td>off</td><td>Project containers, per project folder: whether it is on, the compose files, the services allowed to run commands, joining the network, and the approved configuration. See <a href="containers.html">Project containers</a>.</td></tr>
           </tbody>
         </table>
       </div>
@@ -173,7 +177,7 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
 
       <nav class="pager" aria-label="Pages">
         <a href="proxy.html"><small>Previous</small><strong>← Proxy &amp; captures</strong></a>
-        <a class="next" href="index.html"><small>Back to</small><strong>Home →</strong></a>
+        <a class="next" href="containers.html"><small>Next</small><strong>Project containers →</strong></a>
       </nav>
     </main>
   </div>
@@ -181,7 +185,7 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
   <footer class="footer">
     <div class="footer-inner">
       <span>PromptScope · © 2026 Milad Ganjali</span>
-      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="sandbox.html">Sandbox</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a> · <a href="https://github.com/miladganjali/PromptScope/blob/main/LICENSE.md">License</a></span>
+      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="sandbox.html">Sandbox</a> · <a href="containers.html">Containers</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a> · <a href="https://github.com/miladganjali/PromptScope/blob/main/LICENSE.md">License</a></span>
     </div>
   </footer>
 
