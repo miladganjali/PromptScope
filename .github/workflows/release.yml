@@ -59,7 +59,7 @@ jobs:
         run: |
           name="promptscope-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
-          cp README.md .env.example "$name/"
+          cp README.md LICENSE.md COMMERCIAL.md .env.example "$name/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             cp "target/${{ matrix.target }}/release/promptscope.exe" "$name/"
             7z a "$name.zip" "$name" > /dev/null

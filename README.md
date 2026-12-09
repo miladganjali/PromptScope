@@ -190,3 +190,12 @@ The workflow checks that the tag matches `Cargo.toml`, runs the tests, builds Wi
 | `src/net.rs` | `.env`, `HTTPS_PROXY` / `NO_PROXY`, password redaction |
 | `src/launch.rs` | Opening a terminal in the project folder |
 | `src/session.rs`, `src/settings.rs` | Turning saved settings into a running setup |
+
+## License
+
+PromptScope is made by Milad Ganjali and licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+
+- **Free** for non-commercial use: personal use, study, research, hobby projects, and charities, schools and government institutions.
+- **Commercial use**, including internal use at a for-profit company, needs a paid commercial license. Every commercial license requires a visible credit: "PromptScope by Milad Ganjali".
+
+See [COMMERCIAL.md](COMMERCIAL.md) for details. To ask for a commercial license, contact [Milad Ganjali on GitHub](https://github.com/miladganjali).
