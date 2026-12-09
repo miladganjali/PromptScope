@@ -85,10 +85,11 @@
       <h2 id="start">Start it<a class="anchor" href="#start" aria-label="Link to Start it">#</a></h2>
       <p>You need <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>, or Docker Engine on Linux, and about 5 GB of disk space for the image.</p>
       <ol>
-        <li>In the window, choose a <strong>project folder</strong>.</li>
-        <li>In the <strong>Sandbox</strong> card, click <strong>Set up sandbox image</strong>. PromptScope downloads the desktop and the open-source agents from GitHub (about 1.5 GB), then installs VS Code, Claude Code and Copilot from their vendors. You only need to do this again after an update.</li>
+        <li>In the window, under <strong>Where does the agent run?</strong>, choose <strong>In the sandbox</strong>. Three steps follow.</li>
+        <li><strong>Step 1:</strong> choose a <strong>project folder</strong>.</li>
+        <li><strong>Step 2:</strong> the first time, click <strong>Set up sandbox image</strong>. PromptScope downloads the desktop and the open-source agents from GitHub (about 1.5 GB), then installs VS Code, Claude Code and Copilot from their vendors. You only need to do this again after an update.</li>
         <li>Click <strong>Start sandbox</strong>. The desktop opens in your browser.</li>
-        <li>Open <strong>Agent terminal</strong> on the desktop, or click <strong>Open terminal</strong> to get a shell on your machine. Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
+        <li><strong>Step 3:</strong> open <strong>Agent terminal</strong> on the desktop, or click <strong>Open terminal</strong> to get a shell on your machine. Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
       </ol>
       <p>From the command line:</p>
       <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox build      # --local: build the desktop here instead of downloading it
@@ -108,7 +109,7 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       <p>If the download fails, PromptScope builds the base on your machine instead. <strong>Build it all here instead</strong> (or <code>sandbox build --local</code>) skips the download.</p>
 
       <h2 id="clipboard">Copy and paste<a class="anchor" href="#clipboard" aria-label="Link to Copy and paste">#</a></h2>
-      <p>The desktop in the browser can't take pictures from your clipboard, and it mangles text outside Latin-1. Use the buttons in the <strong>Sandbox</strong> card instead:</p>
+      <p>The desktop in the browser can't take pictures from your clipboard, and it mangles text outside Latin-1. Use the <strong>Clipboard</strong> buttons in step 3 instead:</p>
       <ul>
         <li><strong>Send clipboard</strong> puts the text or screenshot you copied (for example with Win+Shift+S) on the sandbox's clipboard. Press Ctrl+V in the sandbox. Claude Code pastes pictures with Ctrl+V too. Pictures are also saved in <code>~/Pictures/Clipboard</code>, so you can give an agent the file's path.</li>
         <li><strong>Get clipboard</strong> copies what is on the sandbox's clipboard to your machine.</li>
@@ -174,7 +175,7 @@ apt-get install -y curl gnupg</pre></div>
           </tbody>
         </table>
       </div>
-      <p><strong>Reset sandbox</strong> removes the home volume, which deletes your sign-ins and VS Code state inside the sandbox. Your project folder is not touched.</p>
+      <p><strong>Reset sandbox</strong>, under <strong>⚙ Settings</strong>, removes the home volume, which deletes your sign-ins and VS Code state inside the sandbox. Your project folder is not touched.</p>
 
       <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
       <h3>"Docker not running"</h3>

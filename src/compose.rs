@@ -613,7 +613,11 @@ fn compose_warnings(stderr: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(|l| match l.split_once("msg=") {
-            Some((_, m)) => m.trim().trim_matches('"').replace("\\\"", "\""),
+            Some((_, m)) => m
+                .trim()
+                .trim_matches('"')
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\"),
             None => l.to_string(),
         })
         .collect()
@@ -1069,6 +1073,13 @@ mod tests {
         assert_eq!(
             w,
             vec!["The \"DC_X\" variable is not set. Defaulting to a blank string."]
+        );
+        let w = compose_warnings(
+            r#"level=warning msg="D:\\RSO\\core\\docker-compose.yml: `version` is obsolete""#,
+        );
+        assert_eq!(
+            w,
+            vec![r"D:\RSO\core\docker-compose.yml: `version` is obsolete"]
         );
     }
 

@@ -203,6 +203,54 @@ pub fn section_title(ui: &mut Ui, text: &str) {
     );
 }
 
+/// A numbered step heading: a small circle with the number (a tick once `done`), then the
+/// title.
+pub fn step(ui: &mut Ui, n: u32, title: &str, done: bool) {
+    let p = pal(ui);
+    ui.horizontal(|ui| {
+        let d = 20.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(d, d), egui::Sense::hover());
+        let (fill, fg) = if done {
+            (p.success, p.on_accent)
+        } else {
+            (mix(p.surface, p.accent, 0.22), p.accent)
+        };
+        ui.painter().circle_filled(rect.center(), d / 2.0, fill);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if done {
+                "✓".to_string()
+            } else {
+                n.to_string()
+            },
+            FontId::new(12.0, FontFamily::Proportional),
+            fg,
+        );
+        ui.label(RichText::new(title).strong().color(p.strong));
+    });
+}
+
+/// A row of buttons where one is chosen (filled). Returns the index clicked, if any.
+pub fn segmented(ui: &mut Ui, options: &[&str], chosen: usize, min_width: f32) -> Option<usize> {
+    let p = pal(ui);
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, label) in options.iter().enumerate() {
+            let b = if i == chosen {
+                primary_button(&p, label)
+            } else {
+                Button::new(RichText::new(*label).strong()).corner_radius(8)
+            };
+            if ui.add(b.min_size(vec2(min_width, 30.0))).clicked() {
+                clicked = Some(i);
+            }
+        }
+    });
+    clicked
+}
+
 /// The main call to action: solid accent fill.
 pub fn primary_button(p: &Palette, text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_owned()).strong().color(p.on_accent))

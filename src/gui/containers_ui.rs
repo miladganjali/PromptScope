@@ -1,4 +1,4 @@
-//! Project containers, inside the Sandbox card: whether sandbox agents may manage the
+//! Project containers, a card below the sandbox steps: whether sandbox agents may manage the
 //! project's Docker Compose stack, which compose files, the safety check of the
 //! configuration and its approval, and which services the agent may run commands in.
 
@@ -19,7 +19,7 @@ enum Msg {
 
 pub(super) struct ContainersState {
     open: bool,
-    report: Option<Result<Report, String>>,
+    pub(super) report: Option<Result<Report, String>>,
     checking: bool,
     /// What the files field shows, kept while the user types.
     files_text: Option<String>,
@@ -134,34 +134,72 @@ impl App {
         self.containers_refresh();
     }
 
+    /// One line on the state of the project's containers, for the collapsed card.
+    fn containers_summary(&self) -> (String, egui::Color32) {
+        let p = if self.settings.dark {
+            theme::DARK
+        } else {
+            theme::LIGHT
+        };
+        let pc = self.settings.containers();
+        let c = &self.sandbox.containers;
+        if !pc.enabled {
+            return (
+                "Off: agents can't use this project's Docker Compose stack".into(),
+                p.muted,
+            );
+        }
+        if c.checking {
+            return ("Checking the compose file…".into(), p.muted);
+        }
+        match &c.report {
+            None => ("On".into(), p.muted),
+            Some(Err(_)) => ("The compose file could not be read".into(), p.error),
+            Some(Ok(r)) => {
+                let n = r.services.len();
+                let mut parts = vec![format!("{n} service{}", if n == 1 { "" } else { "s" })];
+                if !r.checked.risky.is_empty() {
+                    parts.push(format!("{} risky", r.checked.risky.len()));
+                }
+                let refused = pc.strict && !r.checked.risky.is_empty();
+                let (state, color) = if refused {
+                    ("refused", p.error)
+                } else if r.approved {
+                    ("✓ approved", p.success)
+                } else {
+                    ("needs your approval", p.warn)
+                };
+                parts.push(state.into());
+                (parts.join(" · "), color)
+            }
+        }
+    }
+
     pub(super) fn containers_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         if self.settings.project_dir.is_none() {
+            ui.label(RichText::new("🐳  Project containers").strong());
+            ui.label(
+                RichText::new("Choose a project folder first.")
+                    .small()
+                    .color(p.muted),
+            );
             return;
         }
         let mut pc = self.settings.containers();
         let mut changed = false;
         let running = self.sandbox.running();
-        ui.add_space(6.0);
+        let (summary, color) = self.containers_summary();
         let header = egui::CollapsingHeader::new(
             RichText::new("🐳  Project containers (Docker Compose)").strong(),
         )
         .id_salt("project-containers")
         .open(Some(self.sandbox.containers.open))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(
-                    "Let agents in the sandbox see, start, rebuild and read the logs of this project's \
-                     compose stack. It runs on this computer's Docker, not inside the sandbox, and \
-                     the agent gets no Docker access beyond these tools.",
-                )
-                .small()
-                .color(p.muted),
-            );
             let mut on = pc.enabled;
             if ui
                 .checkbox(&mut on, "Let sandbox agents manage this project's containers")
-                .on_hover_text("Adds a \"promptscope\" MCP server to the agents in the sandbox, with tools for this project's compose stack only.")
+                .on_hover_text("Adds a \"promptscope\" MCP server to the agents in the sandbox, with tools for this project's compose stack only. The stack runs on this computer's Docker, not inside the sandbox.")
                 .changed()
             {
                 pc.enabled = on;
@@ -174,143 +212,209 @@ impl App {
                 }
             }
             if !pc.enabled {
+                ui.label(
+                    RichText::new(
+                        "Agents in the sandbox could then see, start, rebuild and read the logs of this project's \
+                         compose stack, which runs on this computer's Docker. They get no Docker access beyond that.",
+                    )
+                    .small()
+                    .color(p.muted),
+                );
                 return;
             }
+            ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Compose files").small());
-                let text = self
-                    .sandbox
-                    .containers
-                    .files_text
-                    .get_or_insert_with(|| pc.files.join(", "));
-                let r = ui.add(
-                    egui::TextEdit::singleline(text)
-                        .hint_text("found automatically (compose.yaml, docker-compose.yml…)")
-                        .desired_width(f32::INFINITY),
-                );
-                if r.lost_focus() {
-                    let files: Vec<String> = text
-                        .split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    if files != pc.files {
-                        pc.files = files;
-                        changed = true;
+            let checking = self.sandbox.containers.checking;
+            match self.sandbox.containers.report.clone() {
+                None => {
+                    ui.label(RichText::new("Checking the compose file…").small().color(p.muted));
+                }
+                Some(Err(e)) => {
+                    theme::note(ui, &e, p.error, p.error);
+                    if ui.add_enabled(!checking, egui::Button::new("⟳  Check again")).clicked() {
                         self.sandbox.containers.report = None;
                     }
                 }
-            });
-            let mut join = pc.join_network;
-            if ui
-                .checkbox(&mut join, "Put the sandbox on the stack's network")
-                .on_hover_text("The agent reaches services by name (http://web:80, db:5432). The sandbox's internet still goes only through PromptScope.")
-                .changed()
-            {
-                pc.join_network = join;
-                changed = true;
-            }
-            let mut strict = pc.strict;
-            if ui
-                .checkbox(&mut strict, "Refuse risky settings")
-                .on_hover_text("Never start or rebuild containers with the Docker socket, privileged mode, host namespaces or files outside the project folder, even when approved. Off: they are shown as risky and need your approval like any other setting.")
-                .changed()
-            {
-                pc.strict = strict;
-                changed = true;
-            }
-
-            ui.add_space(4.0);
-            let checking = self.sandbox.containers.checking;
-            if ui
-                .add_enabled(!checking, egui::Button::new(if checking { "Checking…" } else { "Check compose file" }))
-                .on_hover_text("Read the compose configuration, check it and compare it with what you approved")
-                .clicked()
-            {
-                self.sandbox.containers.report = None;
-            }
-            match &self.sandbox.containers.report {
-                None => {}
-                Some(Err(e)) => theme::note(ui, e, p.error, p.error),
                 Some(Ok(r)) => {
-                    let r = r.clone();
-                    ui.label(
-                        RichText::new(format!(
-                            "Project `{}`: {} service{} ({})",
-                            r.name,
-                            r.services.len(),
-                            if r.services.len() == 1 { "" } else { "s" },
-                            r.services.join(", ")
-                        ))
-                        .small(),
-                    );
-                    for risky in &r.checked.risky {
-                        if pc.strict {
-                            theme::note(ui, &format!("Refused: {risky}"), p.error, p.error);
-                        } else {
-                            theme::note(ui, &format!("Risky: {risky}"), p.warn, p.text);
-                        }
-                    }
-                    if !pc.strict && !r.checked.risky.is_empty() {
+                    // What it is, and a way to read it again.
+                    ui.horizontal(|ui| {
+                        let n = r.services.len();
                         ui.label(
-                            RichText::new("Risky settings give these containers power over this computer, and so does code the agent writes that runs in them. Approving lets the agent start them.")
-                                .small()
-                                .color(p.muted),
-                        );
-                    }
-                    for w in &r.checked.warnings {
-                        theme::note(ui, w, p.warn, p.text);
-                    }
-                    if pc.strict && !r.checked.risky.is_empty() {
+                            RichText::new(format!(
+                                "Project `{}` · {n} service{}",
+                                r.name,
+                                if n == 1 { "" } else { "s" }
+                            ))
+                            .strong(),
+                        )
+                        .on_hover_text(r.services.join(", "));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!checking, egui::Button::new("⟳  Check again").small())
+                                .on_hover_text("Read the compose file again and compare it with what you approved")
+                                .clicked()
+                            {
+                                self.sandbox.containers.report = None;
+                            }
+                        });
+                    });
+
+                    // Whether the agent may start it: the one thing to act on.
+                    let refused = pc.strict && !r.checked.risky.is_empty();
+                    if refused {
                         theme::note(
                             ui,
-                            "The agent cannot start or rebuild this stack until these settings are removed from the compose file, or \"Refuse risky settings\" is turned off.",
+                            "Refused: the agent can't start or rebuild this stack while it has risky settings. Remove them from the compose file, or turn off \"Refuse risky settings\" under Options.",
                             p.error,
                             p.text,
                         );
                     } else if r.approved {
                         theme::note(ui, "✓ Approved: the agent can start and rebuild this stack.", p.success, p.text);
                     } else {
-                        let what = if r.changes.is_empty() {
-                            "Not approved yet: the agent can read status and logs and restart services, but not start or rebuild the stack."
-                        } else {
-                            "Changed since you approved it. The agent cannot start or rebuild the stack until you approve the changes:"
-                        };
-                        theme::note(ui, what, p.warn, p.text);
+                        theme::note(
+                            ui,
+                            if r.changes.is_empty() {
+                                "Needs your approval before the agent can start or rebuild the stack. Until then it can read status and logs and restart services."
+                            } else {
+                                "Changed since you approved it. Approve the changes so the agent can start or rebuild the stack:"
+                            },
+                            p.warn,
+                            p.text,
+                        );
                         if !r.changes.is_empty() {
                             code_box(ui, &r.changes.join("\n"), "compose-changes");
                         }
                         if ui
-                            .add(primary_button(&p, "Approve this configuration"))
-                            .on_hover_text("Lets the agent run `up` and `build` with exactly this configuration. Any later change needs a new approval.")
+                            .add(primary_button(&p, "Approve this configuration").min_size(egui::vec2(ui.available_width(), 30.0)))
+                            .on_hover_text("Lets the agent run `up` and `build` with exactly this configuration. Any later change needs a new approval. Read the warnings first.")
                             .clicked()
                         {
                             self.containers_approve();
                             pc = self.settings.containers();
                         }
                     }
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Allow commands in (exec)").small().strong());
-                    ui.horizontal_wrapped(|ui| {
-                        for s in &r.services {
-                            let mut allowed = pc.exec_services.contains(s);
-                            if ui
-                                .checkbox(&mut allowed, s)
-                                .on_hover_text("The agent may run shell commands inside this service's container. Containers may reach the internet directly, without PromptScope.")
-                                .changed()
-                            {
-                                if allowed {
-                                    pc.exec_services.push(s.clone());
-                                } else {
-                                    pc.exec_services.retain(|x| x != s);
+
+                    // Warnings: a few grouped lines, closed until asked for.
+                    let risky = group_by_service(&r.checked.risky);
+                    let others = group_warnings(&r.checked.warnings);
+                    if !risky.is_empty() || !others.is_empty() {
+                        let mut parts = vec![];
+                        if !risky.is_empty() {
+                            parts.push(format!("{} risky", r.checked.risky.len()));
+                        }
+                        if !others.is_empty() {
+                            parts.push(format!("{} other", r.checked.warnings.len()));
+                        }
+                        let color = if refused { p.error } else { p.warn };
+                        egui::CollapsingHeader::new(
+                            RichText::new(format!("⚠  Warnings ({})", parts.join(", "))).color(color),
+                        )
+                        .id_salt("containers-warnings")
+                        .show(ui, |ui| {
+                            if !risky.is_empty() {
+                                ui.label(RichText::new("Power over this computer").small().strong());
+                                for line in &risky {
+                                    bullet(ui, line, color);
                                 }
+                                ui.label(
+                                    RichText::new("Code the agent writes that runs in these containers has that power too.")
+                                        .small()
+                                        .color(p.muted),
+                                );
+                                ui.add_space(4.0);
+                            }
+                            for line in &others {
+                                bullet(ui, line, p.text);
+                            }
+                        });
+                    }
+
+                    // Which services the agent may run commands in.
+                    let allowed = r.services.iter().filter(|s| pc.exec_services.contains(s)).count();
+                    egui::CollapsingHeader::new(format!(
+                        "⌨  Commands: allowed in {allowed} of {} services",
+                        r.services.len()
+                    ))
+                    .id_salt("containers-exec")
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("The agent may run shell commands (exec) inside these services. Containers may reach the internet directly, without PromptScope.")
+                                .small()
+                                .color(p.muted),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.small_button("All").clicked() {
+                                pc.exec_services = r.services.clone();
                                 changed = true;
                             }
-                        }
+                            if ui.small_button("None").clicked() {
+                                pc.exec_services.clear();
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for s in &r.services {
+                                let mut on = pc.exec_services.contains(s);
+                                if ui.checkbox(&mut on, s).changed() {
+                                    if on {
+                                        pc.exec_services.push(s.clone());
+                                    } else {
+                                        pc.exec_services.retain(|x| x != s);
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        });
                     });
                 }
             }
+
+            egui::CollapsingHeader::new("⚙  Options")
+                .id_salt("containers-options")
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Compose files").small().strong().color(p.muted));
+                    let text = self
+                        .sandbox
+                        .containers
+                        .files_text
+                        .get_or_insert_with(|| pc.files.join(", "));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("found automatically (compose.yaml, docker-compose.yml…)")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .on_hover_text("Paths from the project folder, separated by commas. Empty: found automatically, also one folder down (core/docker-compose.yml).");
+                    if r.lost_focus() {
+                        let files: Vec<String> = text
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if files != pc.files {
+                            pc.files = files;
+                            changed = true;
+                            self.sandbox.containers.report = None;
+                        }
+                    }
+                    let mut join = pc.join_network;
+                    if ui
+                        .checkbox(&mut join, "Put the sandbox on the stack's network")
+                        .on_hover_text("The agent reaches services by name (http://web:80, db:5432). The sandbox's internet still goes only through PromptScope.")
+                        .changed()
+                    {
+                        pc.join_network = join;
+                        changed = true;
+                    }
+                    let mut strict = pc.strict;
+                    if ui
+                        .checkbox(&mut strict, "Refuse risky settings")
+                        .on_hover_text("Never start or rebuild containers with the Docker socket, privileged mode, host namespaces or files outside the project folder, even when approved. Off: they are listed under Warnings and need your approval like any other setting.")
+                        .changed()
+                    {
+                        pc.strict = strict;
+                        changed = true;
+                    }
+                });
             if let Some((is_err, msg)) = &self.sandbox.containers.note {
                 if *is_err {
                     theme::note(ui, msg, p.error, p.error);
@@ -322,16 +426,103 @@ impl App {
         if header.header_response.clicked() {
             self.sandbox.containers.open = !self.sandbox.containers.open;
         }
+        if !self.sandbox.containers.open {
+            ui.label(RichText::new(summary).small().color(color));
+        }
         if changed {
             self.settings.set_containers(pc);
             self.save();
         }
-        if self.sandbox.containers.open
-            && self.settings.containers().enabled
+        if self.settings.containers().enabled
             && self.sandbox.containers.report.is_none()
             && !self.sandbox.containers.checking
         {
             self.containers_refresh();
         }
+    }
+}
+
+/// One line of a list, with a coloured dot.
+fn bullet(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new("•").color(color));
+        ui.add(egui::Label::new(RichText::new(text).small()).wrap());
+    });
+}
+
+/// `svc: reason` lines grouped by reason: `app, nginx: mounts the Docker engine`.
+fn group_by_service(items: &[String]) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<String>)> = vec![];
+    for item in items {
+        let (svc, reason) = item.split_once(": ").unwrap_or(("", item.as_str()));
+        match groups.iter_mut().find(|(r, _)| r == reason) {
+            Some((_, svcs)) => svcs.push(svc.to_string()),
+            None => groups.push((reason.to_string(), vec![svc.to_string()])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(reason, svcs)| {
+            let svcs: Vec<String> = svcs.into_iter().filter(|s| !s.is_empty()).collect();
+            if svcs.is_empty() {
+                reason
+            } else {
+                format!("{}: {reason}", svcs.join(", "))
+            }
+        })
+        .collect()
+}
+
+/// The other warnings, with the many open-port ones on a single line.
+fn group_warnings(items: &[String]) -> Vec<String> {
+    const OPEN: &str = " is open to your network, not only this computer";
+    let (ports, others): (Vec<&String>, Vec<&String>) =
+        items.iter().partition(|w| w.ends_with(OPEN));
+    let mut out = vec![];
+    if !ports.is_empty() {
+        let list: Vec<String> = ports
+            .iter()
+            .map(|w| w.trim_end_matches(OPEN).replacen(": port ", " ", 1))
+            .collect();
+        out.push(format!(
+            "Ports open to your network, not only this computer: {}",
+            list.join(", ")
+        ));
+    }
+    out.extend(others.into_iter().cloned());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_are_grouped() {
+        let risky = vec![
+            "app: mounts the Docker engine (/var/run/docker.sock)".to_string(),
+            "nginx: mounts the Docker engine (/var/run/docker.sock)".to_string(),
+            "db: runs privileged".to_string(),
+        ];
+        assert_eq!(
+            group_by_service(&risky),
+            vec![
+                "app, nginx: mounts the Docker engine (/var/run/docker.sock)",
+                "db: runs privileged"
+            ]
+        );
+        let w = vec![
+            "db: port 3308 is open to your network, not only this computer".to_string(),
+            "redis: port 6379 is open to your network, not only this computer".to_string(),
+            "docker compose: `version` is obsolete".to_string(),
+        ];
+        assert_eq!(
+            group_warnings(&w),
+            vec![
+                "Ports open to your network, not only this computer: db 3308, redis 6379",
+                "docker compose: `version` is obsolete"
+            ]
+        );
     }
 }

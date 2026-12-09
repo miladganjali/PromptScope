@@ -35,6 +35,9 @@ pub struct Settings {
     pub clipboard_auto_sync: bool,
     /// Project containers (Docker Compose) that sandbox agents may manage, per project folder.
     pub containers: crate::compose::PerProject,
+    /// The window shows the sandbox steps (the default) or those for an agent on this
+    /// computer.
+    pub run_in_sandbox: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +57,7 @@ impl Default for Settings {
             extra_packages: vec![],
             clipboard_auto_sync: false,
             containers: Default::default(),
+            run_in_sandbox: true,
         }
     }
 }

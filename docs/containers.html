@@ -90,8 +90,8 @@
 
       <h2 id="start">Turn it on<a class="anchor" href="#start" aria-label="Link to Turn it on">#</a></h2>
       <ol>
-        <li>Choose your project folder. It needs a compose file: <code>compose.yaml</code>, <code>compose.yml</code>, <code>docker-compose.yaml</code> or <code>docker-compose.yml</code>. To use others, list them under <strong>Compose files</strong>, separated by commas.</li>
-        <li>In the <strong>Sandbox</strong> card, open <strong>Project containers</strong> and tick <strong>Let sandbox agents manage this project's containers</strong>.</li>
+        <li>Choose your project folder. It needs a compose file: <code>compose.yaml</code>, <code>compose.yml</code>, <code>docker-compose.yaml</code> or <code>docker-compose.yml</code>. PromptScope also looks one folder down, for example <code>core/docker-compose.yml</code>. To use others, list them under <strong>Options → Compose files</strong>, separated by commas.</li>
+        <li>With <strong>In the sandbox</strong> chosen, open the <strong>Project containers</strong> card below the sandbox steps and tick <strong>Let sandbox agents manage this project's containers</strong>.</li>
         <li>Review the check and click <strong>Approve this configuration</strong>.</li>
         <li>Start the sandbox, or start a new agent session if it is already running.</li>
       </ol>
@@ -114,7 +114,7 @@ promptscope sandbox containers off</pre></div>
             <tr><td><code>up</code></td><td><code>docker compose up -d</code>, for all services or some</td><td>approval</td></tr>
             <tr><td><code>build</code></td><td>Rebuild a service's image and recreate its container</td><td>approval</td></tr>
             <tr><td><code>down</code></td><td>Remove the containers and networks. Volumes, and so your data, are kept.</td><td>nothing</td></tr>
-            <tr><td><code>exec</code></td><td>Run a shell command inside a service's container (at most an hour)</td><td><strong>Allow commands</strong> for that service</td></tr>
+            <tr><td><code>exec</code></td><td>Run a shell command inside a service's container (at most an hour)</td><td>That service ticked under <strong>Commands</strong></td></tr>
             <tr><td><code>job_status</code></td><td>Whether a long call still runs, or how it ended</td><td>nothing</td></tr>
           </tbody>
         </table>
@@ -141,7 +141,7 @@ promptscope sandbox containers off</pre></div>
         <li>bind mounts, <code>env_file</code>, <code>secrets</code>, <code>configs</code>, volume <code>device</code> options and build contexts outside the project folder, for example <code>~/.ssh</code> or <code>C:\Users</code>. Links are followed, so a link inside the project can't point out of it.</li>
         <li><code>volumes_from</code> another container, the host's network as a compose network, and builds with <code>network: host</code>, <code>privileged</code>, entitlements or your SSH agent</li>
       </ul>
-      <p>Tick <strong>Refuse risky settings</strong> (or run <code>promptscope sandbox containers strict</code>) to never start or rebuild a stack that uses them, even when approved. <code>strict --off</code> allows them again.</p>
+      <p>Risky settings are listed under <strong>Warnings</strong> in the card. Tick <strong>Options → Refuse risky settings</strong> (or run <code>promptscope sandbox containers strict</code>) to never start or rebuild a stack that uses them, even when approved. <code>strict --off</code> allows them again.</p>
       <div class="callout warn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
         <p>A container with the Docker socket controls Docker on your machine, and so does any code that runs in it. When the agent edits code in <code>/workspace</code> that such a container runs, that code has the same power. This is true whenever you run the stack, with or without PromptScope.</p>
@@ -191,7 +191,7 @@ promptscope sandbox containers off</pre></div>
       <h3>"Waiting for approval"</h3>
       <p>The configuration changed since you approved it. Open <strong>Project containers</strong>, look at the changes and approve them.</p>
       <h3>"no compose file"</h3>
-      <p>The project folder has none of the usual names. List yours under <strong>Compose files</strong>.</p>
+      <p>The project folder has none of the usual names. List yours under <strong>Options → Compose files</strong>.</p>
       <h3>Services don't resolve by name</h3>
       <p>Check that <strong>Put the sandbox on the stack's network</strong> is on, then call <code>containers_status</code> or <code>up</code>, which join the networks once the stack exists.</p>
 

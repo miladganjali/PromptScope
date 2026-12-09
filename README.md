@@ -39,11 +39,10 @@ The command line (`promptscope run`) needs none of them. On WSL, the window need
 
 Run `promptscope` with no arguments, or double-click it.
 
-1. **Setup** (left): choose your agent and how you sign in. Pick a **project folder**, the folder your agent should work in, and a **log folder** for the captures. The default log folder is your app-data folder.
-2. **Company proxy**: *Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file. *Manual* takes a URL such as `http://user:password@proxy:8080`. *Off* always connects directly.
-3. Press **Start**.
-4. Press **Launch agent in project folder**. A terminal opens in your project folder with the agent already pointed at the logger. You can also copy the PowerShell or bash command shown and run it yourself.
-5. Use your agent. Each model call appears in **Requests**. Click one to see its system prompt, tools, messages, response, token usage and headers. Captures from earlier runs in the same log folder are listed too.
+1. Under **Where does the agent run?** (top left), choose **In the sandbox** (see [Sandbox](#sandbox-docker)) or **On this computer**. Numbered steps follow.
+2. **On this computer:** in step 1, choose your agent, how you sign in, and a **project folder**. In step 2, press **Start logging**. In step 3, press **Launch agent in project folder**, or copy the PowerShell or bash command shown and run it yourself.
+3. Use your agent. Each model call appears in **Requests** on the right. Click a row, or use ↑ and ↓, to see its system prompt, tools, messages, response, token usage and headers. The **From** column says whether it came from the sandbox or this computer. Captures from earlier runs in the same log folder are listed too.
+4. Things you set once are under **⚙ Settings** in the header: port, log folder (default: your app-data folder), **company proxy** (*Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file, *Manual* takes a URL such as `http://user:password@proxy:8080`, *Off* connects directly) and **Reset sandbox**.
 
 ## Use the command line
 
@@ -107,7 +106,7 @@ sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept p
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
 - **Password:** the relay adds a random password, new for each start, that the apps inside never see.
-- **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** removes them.
+- **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** (under ⚙ Settings) removes them.
 - **Included:**
   - CLI agents: Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and Mistral Vibe.
   - VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code.
