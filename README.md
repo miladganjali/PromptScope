@@ -196,9 +196,9 @@ The same tag starts `.github/workflows/sandbox-image.yml`, which publishes the s
 
 ## License
 
-PromptScope is made by Milad Ganjali and licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+PromptScope is made by Milad GanjAli and licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md).
 
 - **Free** for non-commercial use: personal use, study, research, hobby projects, and charities, schools and government institutions.
-- **Commercial use**, including internal use at a for-profit company, needs a paid commercial license. Every commercial license requires a visible credit: "PromptScope by Milad Ganjali".
+- **Commercial use**, including internal use at a for-profit company, needs a paid commercial license. Every commercial license requires a visible credit: "PromptScope by Milad GanjAli".
 
-See [COMMERCIAL.md](COMMERCIAL.md) for details. To ask for a commercial license, contact [Milad Ganjali on GitHub](https://github.com/miladganjali).
+See [COMMERCIAL.md](COMMERCIAL.md) for details. To ask for a commercial license, contact [Milad GanjAli on GitHub](https://github.com/miladganjali).

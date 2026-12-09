@@ -2,7 +2,7 @@
 name = "promptscope"
 version = "0.3.0"
 edition = "2024"
-authors = ["Milad Ganjali"]
+authors = ["Milad GanjAli"]
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/miladganjali/PromptScope"
 

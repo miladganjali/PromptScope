@@ -1,4 +1,4 @@
-Required Notice: Copyright (c) 2026 Milad Ganjali (https://github.com/miladganjali)
+Required Notice: Copyright (c) 2026 Milad GanjAli (https://github.com/miladganjali)
 
 # PolyForm Noncommercial License 1.0.0
 
