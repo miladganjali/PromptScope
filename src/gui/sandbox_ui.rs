@@ -1,14 +1,16 @@
 //! The Sandbox card: build, start and stop the Docker sandbox and open its desktop.
 //! Docker commands can take minutes, so they run on threads and report back on a channel.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
 use super::theme::{self, badge, pal, primary_button, section_title};
 use super::{App, code_box};
+use crate::clipboard;
 use crate::launch::{launch_agent, open_url};
 use crate::mitm::{self, InterceptHandle};
 use crate::proxy;
@@ -21,6 +23,12 @@ enum Msg {
     Line(String),
     /// A long job finished: (what, error).
     Done(&'static str, Option<String>),
+    /// A clipboard transfer finished: Ok(message) or Err(error). `manual` when a button
+    /// started it.
+    Clip {
+        result: Result<String, String>,
+        manual: bool,
+    },
 }
 
 pub(super) struct SandboxState {
@@ -33,6 +41,13 @@ pub(super) struct SandboxState {
     intercept: Option<InterceptHandle>,
     confirm_reset: bool,
     message: Option<(bool, String)>,
+    /// The last clipboard transfer's note: (is error, text).
+    clip_note: Option<(bool, String)>,
+    clip_busy: bool,
+    /// Fingerprint of the last clip moved either way (see `sandbox::sync_clipboard`).
+    clip_last: Arc<Mutex<u64>>,
+    /// Stops the automatic clipboard sync thread, while one runs.
+    clip_sync: Option<Arc<AtomicBool>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -50,6 +65,10 @@ impl Default for SandboxState {
             intercept: None,
             confirm_reset: false,
             message: None,
+            clip_note: None,
+            clip_busy: false,
+            clip_last: Arc::new(Mutex::new(0)),
+            clip_sync: None,
             tx,
             rx,
         }
@@ -79,7 +98,77 @@ impl App {
         });
     }
 
+    /// Move the clipboard one way on a thread: `to_sandbox` sends this computer's clipboard,
+    /// otherwise the sandbox's is copied here.
+    fn sandbox_clip(&mut self, to_sandbox: bool) {
+        let tx = self.sandbox.tx.clone();
+        let ctx = self.ctx.clone();
+        let last = self.sandbox.clip_last.clone();
+        self.sandbox.clip_busy = true;
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<String> {
+                if to_sandbox {
+                    let clip = clipboard::read_host()?.ok_or_else(|| {
+                        anyhow::anyhow!("Your clipboard holds no text or picture. Copy or take a screenshot (Win+Shift+S) first.")
+                    })?;
+                    let saved = sb::push_clip(&clip)?;
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = clip.hash();
+                    Ok(sb::sent_message(&clip, saved.as_deref()))
+                } else {
+                    let clip = sb::pull_clip()?.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "The sandbox's clipboard is empty: copy something there first."
+                        )
+                    })?;
+                    *last.lock().unwrap_or_else(|e| e.into_inner()) = clip.hash();
+                    clipboard::write_host(&clip)?;
+                    Ok(format!(
+                        "Copied {} from the sandbox: paste it here.",
+                        clip.describe()
+                    ))
+                }
+            })();
+            let _ = tx.send(Msg::Clip {
+                result: result.map_err(|e| format!("{e:#}")),
+                manual: true,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Start or stop the automatic clipboard sync to match the setting and the sandbox.
+    fn sandbox_clip_sync(&mut self) {
+        let want = self.settings.clipboard_auto_sync
+            && self.sandbox.running()
+            && self.sandbox.busy.is_none()
+            && self.sandbox.status == Some(Status::Running);
+        match (&self.sandbox.clip_sync, want) {
+            (None, true) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let (flag, last) = (stop.clone(), self.sandbox.clip_last.clone());
+                let tx = self.sandbox.tx.clone();
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    sb::sync_clipboard(&flag, &last, |r| {
+                        let _ = tx.send(Msg::Clip {
+                            result: r.map_err(|e| format!("{e:#}")),
+                            manual: false,
+                        });
+                        ctx.request_repaint();
+                    });
+                });
+                self.sandbox.clip_sync = Some(stop);
+            }
+            (Some(stop), false) => {
+                stop.store(true, Ordering::Relaxed);
+                self.sandbox.clip_sync = None;
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn drain_sandbox(&mut self) {
+        self.sandbox_clip_sync();
         let s = &mut self.sandbox;
         if !s.checking && s.busy.is_none() && s.checked.is_none_or(|t| t.elapsed() >= STATUS_EVERY)
         {
@@ -108,6 +197,15 @@ impl App {
                         s.message = Some((true, "The sandbox stopped.".into()));
                     }
                     s.status = Some(st);
+                }
+                Msg::Clip { result, manual } => {
+                    if manual {
+                        s.clip_busy = false;
+                    }
+                    s.clip_note = Some(match result {
+                        Ok(m) => (false, m),
+                        Err(e) => (true, e),
+                    });
                 }
                 Msg::Line(l) => {
                     s.log.push(l);
@@ -299,6 +397,41 @@ impl App {
                             };
                         }
                     });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 8.0) / 2.0;
+                        let free = !busy && !self.sandbox.clip_busy;
+                        if ui
+                            .add_enabled(free, egui::Button::new("📋  Send clipboard").min_size(egui::vec2(w, 30.0)))
+                            .on_hover_text("Put the text or screenshot you copied here on the sandbox's clipboard, then press Ctrl+V in the sandbox. Pictures are also saved in ~/Pictures/Clipboard there.")
+                            .clicked()
+                        {
+                            self.sandbox_clip(true);
+                        }
+                        if ui
+                            .add_enabled(free, egui::Button::new("📥  Get clipboard").min_size(egui::vec2(w, 30.0)))
+                            .on_hover_text("Copy what is on the sandbox's clipboard (text or a picture) to this computer.")
+                            .clicked()
+                        {
+                            self.sandbox_clip(false);
+                        }
+                    });
+                    let mut auto = self.settings.clipboard_auto_sync;
+                    if ui
+                        .checkbox(&mut auto, "Send every copy automatically")
+                        .on_hover_text("Everything you copy on this computer, passwords included, goes to the sandbox, where its agents can read it. Off: only the button sends.")
+                        .changed()
+                    {
+                        self.settings.clipboard_auto_sync = auto;
+                        self.save();
+                    }
+                    if let Some((is_err, msg)) = &self.sandbox.clip_note {
+                        if *is_err {
+                            theme::note(ui, msg, p.error, p.error);
+                        } else {
+                            theme::note(ui, msg, p.accent, p.text);
+                        }
+                    }
                     ui.add_space(4.0);
                     if ui
                         .add_enabled(!busy, theme::danger_button(&p, "■  Stop sandbox").min_size(size))

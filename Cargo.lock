@@ -3280,6 +3280,7 @@ name = "promptscope"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "axum",
  "brotli",
  "bytes",
@@ -3293,6 +3294,7 @@ dependencies = [
  "futures-util",
  "hyper",
  "hyper-util",
+ "image",
  "rand",
  "rcgen",
  "reqwest",

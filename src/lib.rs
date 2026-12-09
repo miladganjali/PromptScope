@@ -7,6 +7,7 @@
 pub mod agents;
 pub mod capture;
 pub mod cli;
+pub mod clipboard;
 pub mod gui;
 pub mod launch;
 pub mod mitm;

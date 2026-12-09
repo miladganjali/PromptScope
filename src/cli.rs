@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use dialoguer::{Confirm, Input, Select};
 
@@ -65,6 +65,14 @@ pub enum SandboxCmd {
     Shell,
     /// Open the sandbox desktop in the browser.
     Desktop,
+    /// Send this computer's clipboard (text or a screenshot) to the sandbox, for Ctrl+V there.
+    Paste {
+        /// Keep running and send every new copy (Ctrl+C to stop).
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Copy the sandbox's clipboard (text or a picture) to this computer.
+    Copy,
     /// Remove the sandbox and its home volume (sign-ins, VS Code state).
     Reset,
     /// Run only the intercept proxy, for a container or VM of your own. Prints the proxy
@@ -399,6 +407,8 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
                     "-it",
                     "-u",
                     "agent",
+                    "-e",
+                    "DISPLAY=:1",
                     "-w",
                     "/workspace",
                     sb::CONTAINER,
@@ -409,6 +419,27 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
             if !status.success() {
                 bail!("could not open a shell: is the sandbox running?");
             }
+        }
+        SandboxCmd::Paste { watch } => {
+            if watch {
+                // Ctrl+C ends the process, and with it the loop.
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                println!("Sending every new copy to the sandbox. Press Ctrl+C to stop.");
+                sb::sync_clipboard(&stop, &std::sync::Mutex::new(0), |r| match r {
+                    Ok(msg) => println!("{msg}"),
+                    Err(e) => eprintln!("{e:#}"),
+                });
+            } else {
+                let clip = crate::clipboard::read_host()?
+                    .context("the clipboard holds no text or picture")?;
+                let saved = sb::push_clip(&clip)?;
+                println!("{}", sb::sent_message(&clip, saved.as_deref()));
+            }
+        }
+        SandboxCmd::Copy => {
+            let clip = sb::pull_clip()?.context("the sandbox's clipboard is empty")?;
+            crate::clipboard::write_host(&clip)?;
+            println!("Copied {} from the sandbox.", clip.describe());
         }
         SandboxCmd::Desktop => {
             crate::launch::open_url(&sb::desktop_url(settings.sandbox_desktop_port))?;

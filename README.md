@@ -110,6 +110,7 @@ sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept p
   - VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code.
   - Firefox.
   - More packages can be added with `extra_packages` in the settings.
+- **Clipboard:** the browser desktop can't take pictures and mangles non-Latin text, so **Send clipboard** puts what you copied (text or a screenshot) on the sandbox's clipboard. Press Ctrl+V there; Claude Code pastes pictures this way too. **Get clipboard** copies the other way. **Send every copy automatically** is off by default, because with it on everything you copy, passwords included, reaches the agents.
 
 In the window, use the **Sandbox** card. From the command line:
 
@@ -117,6 +118,8 @@ In the window, use the **Sandbox** card. From the command line:
 promptscope sandbox build                     # once, a few minutes
 promptscope sandbox start --project . --open  # logs calls in this terminal
 promptscope sandbox shell                     # a shell inside, from another terminal
+promptscope sandbox paste                     # send your clipboard or screenshot (--watch: every copy)
+promptscope sandbox copy                      # copy the sandbox's clipboard here
 promptscope sandbox stop
 promptscope sandbox proxy                     # only the intercept proxy, for your own container or VM
 ```

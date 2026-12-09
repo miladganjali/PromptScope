@@ -31,6 +31,8 @@ pub struct Settings {
     pub passthrough_hosts: Vec<String>,
     /// Extra apt packages, or `npm:<package>`, added to the sandbox image.
     pub extra_packages: Vec<String>,
+    /// Send everything copied on this computer to the sandbox's clipboard (off: only on a click).
+    pub clipboard_auto_sync: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +50,7 @@ impl Default for Settings {
             sandbox_desktop_port: crate::sandbox::DEFAULT_DESKTOP_PORT,
             passthrough_hosts: vec![],
             extra_packages: vec![],
+            clipboard_auto_sync: false,
         }
     }
 }

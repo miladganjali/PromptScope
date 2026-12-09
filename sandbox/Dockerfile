@@ -241,6 +241,9 @@ RUN chmod +x /usr/local/bin/code /usr/local/bin/promptscope-entrypoint \
     && sed -i 's#/usr/share/code/code#/usr/local/bin/code#g' /usr/share/applications/com.microsoft.VSCode*.desktop \
     && ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html
 
+# Clipboard bridge: PromptScope puts text and screenshots on the desktop's clipboard.
+RUN apt-get update && apt-get install -y --no-install-recommends xclip && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /workspace
 EXPOSE 6080
 ENTRYPOINT ["/usr/local/bin/promptscope-entrypoint"]

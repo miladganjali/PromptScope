@@ -48,6 +48,7 @@
       <ul>
         <li><a href="#how">How it works</a></li>
         <li><a href="#start">Start it</a></li>
+        <li><a href="#clipboard">Copy and paste</a></li>
         <li><a href="#inside">What's inside</a></li>
         <li><a href="#certificate">The certificate</a></li>
         <li><a href="#settings">Settings</a></li>
@@ -88,8 +89,22 @@
       <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox build
 promptscope sandbox start --project . --open
 promptscope sandbox shell      # in another terminal
+promptscope sandbox paste      # send your clipboard or screenshot (--watch: every copy)
+promptscope sandbox copy       # copy the sandbox's clipboard here
 promptscope sandbox stop
 promptscope sandbox proxy      # only the intercept proxy, for your own container or VM</pre></div>
+
+      <h2 id="clipboard">Copy and paste<a class="anchor" href="#clipboard" aria-label="Link to Copy and paste">#</a></h2>
+      <p>The desktop in the browser can't take pictures from your clipboard, and it mangles text outside Latin-1. Use the buttons in the <strong>Sandbox</strong> card instead:</p>
+      <ul>
+        <li><strong>Send clipboard</strong> puts the text or screenshot you copied (for example with Win+Shift+S) on the sandbox's clipboard. Press Ctrl+V in the sandbox. Claude Code pastes pictures with Ctrl+V too. Pictures are also saved in <code>~/Pictures/Clipboard</code>, so you can give an agent the file's path.</li>
+        <li><strong>Get clipboard</strong> copies what is on the sandbox's clipboard to your machine.</li>
+        <li><strong>Send every copy automatically</strong> sends each new copy without a click. It is off by default.</li>
+      </ul>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p>With automatic sending on, everything you copy, passwords included, reaches the sandbox, where its agents can read it.</p>
+      </div>
 
       <h2 id="inside">What's inside<a class="anchor" href="#inside" aria-label="Link to What's inside">#</a></h2>
       <div class="table-wrap">
@@ -124,6 +139,7 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
             <tr><td><code>sandbox_desktop_port</code></td><td><code>6080</code></td><td>Port of the desktop in the browser. It listens on 127.0.0.1 only.</td></tr>
             <tr><td><code>passthrough_hosts</code></td><td>none</td><td>Hosts passed through without decryption, for apps that pin their certificates. A host also matches its subdomains.</td></tr>
             <tr><td><code>extra_packages</code></td><td>none</td><td>Extra apt packages, or <code>npm:&lt;name&gt;</code>, added to the image.</td></tr>
+            <tr><td><code>clipboard_auto_sync</code></td><td><code>false</code></td><td>Send every copy on your machine to the sandbox's clipboard.</td></tr>
           </tbody>
         </table>
       </div>

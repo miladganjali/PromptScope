@@ -381,6 +381,9 @@ impl App {
         });
 
         ui.add_space(10.0);
+        card(ui, |ui| self.sandbox_ui(ui));
+
+        ui.add_space(10.0);
         card(ui, |ui| {
             section_title(ui, "Start your agent");
             ui.add_space(2.0);
@@ -390,9 +393,6 @@ impl App {
                 Err(e) => theme::note(ui, &format!("{e:#}"), p.warn, p.text),
             }
         });
-
-        ui.add_space(10.0);
-        card(ui, |ui| self.sandbox_ui(ui));
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {

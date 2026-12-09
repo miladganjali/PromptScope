@@ -292,6 +292,146 @@ pub fn start(o: &StartOptions) -> Result<()> {
     Ok(())
 }
 
+/// Run a script in the sandbox as the desktop's user, with `input` on its stdin.
+fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
+    let mut child = docker()
+        .args([
+            "exec",
+            "-i",
+            "-u",
+            "agent",
+            "-e",
+            "DISPLAY=:1",
+            "-e",
+            "HOME=/home/agent",
+            CONTAINER,
+            "sh",
+            "-c",
+            script,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running docker (is the sandbox running?)")?;
+    let mut stdin = child.stdin.take().context("docker exec stdin")?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let out = child.wait_with_output()?;
+    let _ = writer.join();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("is not running") || err.contains("No such container") {
+            bail!("the sandbox is not running");
+        }
+        if err.contains("Can't open display") {
+            bail!("the sandbox desktop is still starting: try again in a few seconds");
+        }
+        bail!("sandbox clipboard: {}", err.trim());
+    }
+    Ok(out.stdout)
+}
+
+/// Where pictures sent to the sandbox are saved, so an agent can also be given the path.
+pub const CLIPBOARD_DIR: &str = "/home/agent/Pictures/Clipboard";
+
+// xclip reads its input, then stays in the background to serve the clipboard; its standard
+// streams are closed so `docker exec` returns at once.
+const PUSH_TEXT: &str = r#"set -e
+f=$(mktemp); cat >"$f"
+xclip -selection clipboard -i "$f" </dev/null >/dev/null 2>&1
+rm -f "$f""#;
+const PUSH_IMAGE: &str = r#"set -e
+d=/home/agent/Pictures/Clipboard; mkdir -p "$d"
+f="$d/clipboard-$(date +%Y%m%d-%H%M%S)-$$.png"; cat >"$f"
+xclip -selection clipboard -t image/png -i "$f" </dev/null >/dev/null 2>&1
+echo "$f""#;
+const PULL: &str = r#"t=$(xclip -selection clipboard -o -t TARGETS 2>/dev/null) || exit 0
+if printf '%s\n' "$t" | grep -qx image/png; then
+  printf 'I'; exec xclip -selection clipboard -o -t image/png
+elif printf '%s\n' "$t" | grep -qx UTF8_STRING; then
+  printf 'T'; exec xclip -selection clipboard -o -t UTF8_STRING
+elif printf '%s\n' "$t" | grep -qx STRING; then
+  printf 'T'; exec xclip -selection clipboard -o
+fi"#;
+
+/// Put text or a picture on the sandbox desktop's clipboard, so Ctrl+V pastes it there
+/// (Claude Code pastes pictures with Ctrl+V too). For a picture, returns the file it was
+/// also saved to inside the sandbox.
+pub fn push_clip(clip: &crate::clipboard::Clip) -> Result<Option<String>> {
+    use crate::clipboard::Clip;
+    match clip {
+        Clip::Text(t) => exec_agent(PUSH_TEXT, t.as_bytes()).map(|_| None),
+        Clip::Image(png) => {
+            let out = exec_agent(PUSH_IMAGE, png)?;
+            Ok(Some(String::from_utf8_lossy(&out).trim().to_string()))
+        }
+    }
+}
+
+/// What the sandbox desktop's clipboard holds: a picture, text, or `None`.
+pub fn pull_clip() -> Result<Option<crate::clipboard::Clip>> {
+    use crate::clipboard::Clip;
+    let out = exec_agent(PULL, &[])?;
+    Ok(match out.split_first() {
+        Some((b'I', png)) if !png.is_empty() => Some(Clip::Image(png.to_vec())),
+        Some((b'T', text)) if !text.is_empty() => {
+            Some(Clip::Text(String::from_utf8_lossy(text).into_owned()))
+        }
+        _ => None,
+    })
+}
+
+/// What to tell the user after `push_clip`.
+pub fn sent_message(clip: &crate::clipboard::Clip, saved: Option<&str>) -> String {
+    match saved {
+        Some(path) => format!(
+            "Sent a {} to the sandbox: press Ctrl+V there (also saved as {path}).",
+            clip.describe()
+        ),
+        None => format!(
+            "Sent {} to the sandbox: press Ctrl+V there.",
+            clip.describe()
+        ),
+    }
+}
+
+/// Send each new copy on this computer to the sandbox until `stop` is set. What is on the
+/// clipboard when this starts is not sent. `last` holds the fingerprint of the last clip
+/// moved either way, so a clip fetched from the sandbox is not sent back to it.
+pub fn sync_clipboard(
+    stop: &std::sync::atomic::AtomicBool,
+    last: &std::sync::Mutex<u64>,
+    mut report: impl FnMut(Result<String>),
+) {
+    use std::sync::atomic::Ordering;
+    let mut marker = crate::clipboard::change_marker();
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let m = crate::clipboard::change_marker();
+        if m == marker {
+            continue;
+        }
+        marker = m;
+        let Ok(Some(clip)) = crate::clipboard::read_host() else {
+            continue;
+        };
+        {
+            let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+            if *last == clip.hash() {
+                continue;
+            }
+            *last = clip.hash();
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        report(push_clip(&clip).map(|saved| sent_message(&clip, saved.as_deref())));
+    }
+}
+
 pub fn stop() -> Result<()> {
     run(&["rm", "-f", CONTAINER]).map(|_| ())
 }
@@ -312,7 +452,7 @@ pub fn desktop_url(port: u16) -> String {
 
 /// A shell in the sandbox, for a terminal window on the host.
 pub fn shell_command() -> String {
-    format!("docker exec -it -u agent -w /workspace {CONTAINER} bash -l")
+    format!("docker exec -it -u agent -e DISPLAY=:1 -w /workspace {CONTAINER} bash -l")
 }
 
 /// Where the CA files are kept.
