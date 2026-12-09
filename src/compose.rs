@@ -29,6 +29,32 @@ pub const DEFAULT_FILES: &[&str] = &[
     "docker-compose.yml",
 ];
 
+/// The compose file used when none is chosen: the first of `DEFAULT_FILES` in the project
+/// folder, else in one of its subfolders (alphabetically), as in `core/docker-compose.yml`.
+pub fn find_default(dir: &Path) -> Option<PathBuf> {
+    let in_dir = |d: &Path| {
+        DEFAULT_FILES
+            .iter()
+            .map(|f| d.join(f))
+            .find(|p| p.is_file())
+    };
+    if let Some(f) = in_dir(dir) {
+        return Some(f);
+    }
+    let mut subs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            !n.starts_with('.') && !matches!(n.as_str(), "node_modules" | "vendor" | "target")
+        })
+        .map(|e| e.path())
+        .collect();
+    subs.sort();
+    subs.iter().find_map(|d| in_dir(d))
+}
+
 /// What the user chose for one project folder.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -43,6 +69,10 @@ pub struct ProjectContainers {
     pub join_network: bool,
     /// SHA-256 of the approved configuration.
     pub approved: Option<String>,
+    /// Refuse settings that give a container power over this computer (the Docker socket,
+    /// privileged mode, files outside the project…), even when approved. Off by default:
+    /// many stacks need some of them, and the user approves them like any other setting.
+    pub strict: bool,
 }
 
 impl Default for ProjectContainers {
@@ -53,6 +83,7 @@ impl Default for ProjectContainers {
             exec_services: vec![],
             join_network: true,
             approved: None,
+            strict: false,
         }
     }
 }
@@ -75,16 +106,11 @@ impl Project {
                 .map(|f| dir.join(f))
                 .collect()
         } else {
-            DEFAULT_FILES
-                .iter()
-                .map(|f| dir.join(f))
-                .find(|p| p.is_file())
-                .into_iter()
-                .collect()
+            find_default(dir).into_iter().collect()
         };
         if files.is_empty() {
             bail!(
-                "no compose file in {} (looked for {})",
+                "no compose file in {} or its subfolders (looked for {}). Choose one under Sandbox → Project containers → Compose files",
                 dir.display(),
                 DEFAULT_FILES.join(", ")
             );
@@ -106,14 +132,21 @@ impl Project {
         })
     }
 
-    /// `docker compose --project-directory <dir> -f … <args>`.
+    /// `docker compose -f … <args>`, run in the first file's folder. That folder is Compose's
+    /// own project directory: relative paths and `.env` are found from there, as when you run
+    /// `docker compose` next to the file yourself.
     fn command(&self, args: &[&str]) -> std::process::Command {
         let mut c = crate::sandbox::docker();
-        c.arg("compose").arg("--project-directory").arg(&self.dir);
+        c.arg("compose");
         for f in &self.files {
             c.arg("-f").arg(f);
         }
-        c.args(args).current_dir(&self.dir);
+        let workdir = self
+            .files
+            .first()
+            .and_then(|f| f.parent())
+            .unwrap_or(&self.dir);
+        c.args(args).current_dir(workdir);
         c
     }
 
@@ -126,16 +159,29 @@ impl Project {
     /// The resolved configuration, as `docker compose config` prints it. Env files are not
     /// read into it, so where they come from can be checked.
     pub fn config(&self) -> Result<Config> {
-        let (ok, out) = self.run(
-            &["config", "--format", "json", "--no-env-resolution"],
+        // Only stdout holds the configuration; warnings go to stderr. It is read whole: a
+        // big stack's configuration is longer than a tool result may be.
+        let o = run_full(
+            self.command(&["config", "--format", "json", "--no-env-resolution"]),
             Duration::from_secs(60),
         )?;
-        if !ok {
-            bail!("the compose file is not valid: {}", out.trim());
+        match o.ok {
+            None => bail!("`docker compose config` did not finish within 60 seconds"),
+            Some(false) => bail!(
+                "the compose file is not valid: {}",
+                if o.stderr.trim().is_empty() {
+                    o.stdout.trim()
+                } else {
+                    o.stderr.trim()
+                }
+            ),
+            Some(true) => {}
         }
-        let value: Value =
-            serde_json::from_str(&out).with_context(|| "reading `docker compose config` output")?;
-        Ok(Config::new(value))
+        let value: Value = serde_json::from_str(&o.stdout)
+            .with_context(|| "reading `docker compose config` output")?;
+        let mut cfg = Config::new(value);
+        cfg.warnings = compose_warnings(&o.stderr);
+        Ok(cfg)
     }
 }
 
@@ -143,11 +189,16 @@ impl Project {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub value: Value,
+    /// What `docker compose config` warned about, e.g. a variable that is not set.
+    pub warnings: Vec<String>,
 }
 
 impl Config {
     pub fn new(value: Value) -> Self {
-        Self { value }
+        Self {
+            value,
+            warnings: vec![],
+        }
     }
 
     pub fn name(&self) -> String {
@@ -245,8 +296,9 @@ pub fn diff(old: &[String], new: &[String]) -> Vec<String> {
 /// The result of checking a configuration.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Checked {
-    /// Settings PromptScope never runs, approved or not.
-    pub refused: Vec<String>,
+    /// Settings that give a container power over this computer. They need the user's
+    /// approval like any setting, and are refused outright when `strict` is on.
+    pub risky: Vec<String>,
     /// Settings that work but that the user should know about.
     pub warnings: Vec<String>,
 }
@@ -394,7 +446,10 @@ pub fn check(cfg: &Config, project_dir: &Path) -> Checked {
     }
     refused.sort();
     refused.dedup();
-    Checked { refused, warnings }
+    Checked {
+        risky: refused,
+        warnings,
+    }
 }
 
 fn mentions_docker(p: &str) -> bool {
@@ -473,10 +528,16 @@ fn starts_with(p: &[String], dir: &[String]) -> bool {
     p.len() >= dir.len() && p[..dir.len()] == *dir
 }
 
-/// Run a command, killing it after `timeout`. Returns success and the last 16,000
-/// characters of stdout and stderr (tool results go to a model, so they stay short).
-pub fn run_capped(mut cmd: std::process::Command, timeout: Duration) -> Result<(bool, String)> {
-    const CAP: usize = 16_000;
+/// What a command printed, kept apart.
+struct Output {
+    /// `None` when it was stopped after the timeout.
+    ok: Option<bool>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run a command, killing it after `timeout`.
+fn run_full(mut cmd: std::process::Command, timeout: Duration) -> Result<Output> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -492,13 +553,13 @@ pub fn run_capped(mut cmd: std::process::Command, timeout: Duration) -> Result<(
             let mut r = r;
             let mut buf = vec![];
             let _ = r.read_to_end(&mut buf);
-            buf
+            String::from_utf8_lossy(&buf).into_owned()
         }));
     }
     let start = Instant::now();
-    let status = loop {
+    let ok = loop {
         if let Some(s) = child.try_wait()? {
-            break Some(s);
+            break Some(s.success());
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
@@ -507,15 +568,26 @@ pub fn run_capped(mut cmd: std::process::Command, timeout: Duration) -> Result<(
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    let mut texts = readers.into_iter().map(|r| r.join().unwrap_or_default());
+    Ok(Output {
+        ok,
+        stdout: texts.next().unwrap_or_default(),
+        stderr: texts.next().unwrap_or_default(),
+    })
+}
+
+/// Run a command, killing it after `timeout`. Returns success and the last 16,000
+/// characters of stdout and stderr (tool results go to a model, so they stay short).
+pub fn run_capped(cmd: std::process::Command, timeout: Duration) -> Result<(bool, String)> {
+    const CAP: usize = 16_000;
+    let o = run_full(cmd, timeout)?;
     let mut out = String::new();
-    for r in readers {
-        let bytes = r.join().unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
+    for text in [&o.stdout, &o.stderr] {
         if !text.trim().is_empty() {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
-            out.push_str(&text);
+            out.push_str(text);
         }
     }
     if out.chars().count() > CAP {
@@ -525,13 +597,26 @@ pub fn run_capped(mut cmd: std::process::Command, timeout: Duration) -> Result<(
             out.chars().skip(skip).collect::<String>()
         );
     }
-    match status {
-        Some(s) => Ok((s.success(), out)),
+    match o.ok {
+        Some(ok) => Ok((ok, out)),
         None => Ok((
             false,
             format!("{out}\n(stopped after {} seconds)", timeout.as_secs()),
         )),
     }
+}
+
+/// Docker Compose's warnings (`level=warning msg="…"`), as plain sentences.
+fn compose_warnings(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.split_once("msg=") {
+            Some((_, m)) => m.trim().trim_matches('"').replace("\\\"", "\""),
+            None => l.to_string(),
+        })
+        .collect()
 }
 
 /// Where the approved configuration is kept, for the comparison when it changes.
@@ -588,10 +673,17 @@ pub fn report(project_dir: &Path, pc: &ProjectContainers) -> Result<Report> {
             diff(&old, &config.flat())
         }
     };
+    let mut checked = check(&config, project_dir);
+    checked.warnings.extend(
+        config
+            .warnings
+            .iter()
+            .map(|w| format!("docker compose: {w}")),
+    );
     Ok(Report {
         name: config.name(),
         services: config.services(),
-        checked: check(&config, project_dir),
+        checked,
         hash,
         approved,
         changes,
@@ -779,7 +871,7 @@ mod tests {
             "cgroup_parent": "x",
             "volumes_from": ["container:other"],
         }));
-        let r = check(&c, &dir()).refused;
+        let r = check(&c, &dir()).risky;
         for want in [
             "privileged",
             "cap_add",
@@ -820,7 +912,7 @@ mod tests {
             "volumes": {"v": {"driver_opts": {"type": "none", "o": "bind", "device": home}}},
             "networks": {"h": {"name": "host", "external": true}},
         }));
-        let r = check(&c, &dir()).refused;
+        let r = check(&c, &dir()).risky;
         assert!(r.iter().any(|x| x.contains("Docker engine")), "{r:?}");
         assert!(r.iter().any(|x| x.contains("named pipe")), "{r:?}");
         assert!(r.iter().any(|x| x.contains("other")), "{r:?}");
@@ -841,7 +933,7 @@ mod tests {
     fn open_ports_are_a_warning() {
         let c = cfg(json!({"ports": [{"target": 6379, "published": "6379"}]}));
         let ch = check(&c, &dir());
-        assert!(ch.refused.is_empty());
+        assert!(ch.risky.is_empty());
         assert_eq!(ch.warnings.len(), 1);
     }
 
@@ -903,6 +995,81 @@ mod tests {
                          "ext": {"name": "shared", "external": true}},
         }));
         assert_eq!(c.networks(), vec!["shop_back", "shop_default"]);
+    }
+
+    #[test]
+    fn the_compose_file_may_be_in_a_subfolder() {
+        let root = tempfile::tempdir().unwrap();
+        let core = root.path().join("core");
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::create_dir_all(root.path().join("node_modules/x")).unwrap();
+        std::fs::write(root.path().join("node_modules/x/compose.yaml"), "").unwrap();
+        std::fs::write(core.join("docker-compose.yml"), "services: {}").unwrap();
+        assert_eq!(
+            find_default(root.path()),
+            Some(core.join("docker-compose.yml"))
+        );
+        std::fs::write(root.path().join("compose.yaml"), "services: {}").unwrap();
+        assert_eq!(
+            find_default(root.path()),
+            Some(root.path().join("compose.yaml"))
+        );
+        // Commands run next to the first file, so its .env and relative paths are found.
+        let p = Project::new(
+            root.path(),
+            &ProjectContainers {
+                files: vec!["core/docker-compose.yml".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = p.command(&["ps"]);
+        assert_eq!(c.get_current_dir(), Some(core.as_path()));
+        assert!(!c.get_args().any(|a| a == "--project-directory"));
+    }
+
+    /// Uses the real `docker compose`; skipped where Docker is not installed.
+    #[test]
+    fn a_big_config_with_warnings_is_read() {
+        let mut version = crate::sandbox::docker();
+        version.args(["compose", "version"]);
+        if !run_capped(version, Duration::from_secs(20)).is_ok_and(|(ok, _)| ok) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut yaml = String::from("version: \"3.7\"\nservices:\n");
+        for i in 0..120 {
+            yaml.push_str(&format!(
+                "  svc{i}:\n    image: nginx:alpine\n    environment:\n      A: ${{NOT_SET_{i}}}\n      LONG: \"{}\"\n",
+                "x".repeat(100)
+            ));
+        }
+        std::fs::write(dir.path().join("compose.yaml"), yaml).unwrap();
+        let p = Project::new(dir.path(), &ProjectContainers::default()).unwrap();
+        let cfg = p.config().unwrap();
+        assert_eq!(cfg.services().len(), 120);
+        assert!(serde_json::to_string(&cfg.value).unwrap().len() > 16_000);
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("obsolete")),
+            "{:?}",
+            cfg.warnings
+        );
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("NOT_SET_")),
+            "{:?}",
+            cfg.warnings
+        );
+    }
+
+    #[test]
+    fn compose_warnings_read_as_sentences() {
+        let w = compose_warnings(
+            "time=\"2026-12-09T18:00:00Z\" level=warning msg=\"The \\\"DC_X\\\" variable is not set. Defaulting to a blank string.\"\n\n",
+        );
+        assert_eq!(
+            w,
+            vec!["The \"DC_X\" variable is not set. Defaulting to a blank string."]
+        );
     }
 
     #[test]

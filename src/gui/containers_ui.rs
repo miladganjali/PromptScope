@@ -211,6 +211,15 @@ impl App {
                 pc.join_network = join;
                 changed = true;
             }
+            let mut strict = pc.strict;
+            if ui
+                .checkbox(&mut strict, "Refuse risky settings")
+                .on_hover_text("Never start or rebuild containers with the Docker socket, privileged mode, host namespaces or files outside the project folder, even when approved. Off: they are shown as risky and need your approval like any other setting.")
+                .changed()
+            {
+                pc.strict = strict;
+                changed = true;
+            }
 
             ui.add_space(4.0);
             let checking = self.sandbox.containers.checking;
@@ -236,16 +245,27 @@ impl App {
                         ))
                         .small(),
                     );
-                    for refusal in &r.checked.refused {
-                        theme::note(ui, &format!("Never run: {refusal}"), p.error, p.error);
+                    for risky in &r.checked.risky {
+                        if pc.strict {
+                            theme::note(ui, &format!("Refused: {risky}"), p.error, p.error);
+                        } else {
+                            theme::note(ui, &format!("Risky: {risky}"), p.warn, p.text);
+                        }
+                    }
+                    if !pc.strict && !r.checked.risky.is_empty() {
+                        ui.label(
+                            RichText::new("Risky settings give these containers power over this computer, and so does code the agent writes that runs in them. Approving lets the agent start them.")
+                                .small()
+                                .color(p.muted),
+                        );
                     }
                     for w in &r.checked.warnings {
                         theme::note(ui, w, p.warn, p.text);
                     }
-                    if !r.checked.refused.is_empty() {
+                    if pc.strict && !r.checked.risky.is_empty() {
                         theme::note(
                             ui,
-                            "The agent cannot start or rebuild this stack until these settings are removed from the compose file.",
+                            "The agent cannot start or rebuild this stack until these settings are removed from the compose file, or \"Refuse risky settings\" is turned off.",
                             p.error,
                             p.text,
                         );

@@ -27,11 +27,13 @@ const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 pub const CALLS_FILE: &str = "container-calls.jsonl";
 
 const INSTRUCTIONS: &str = "These tools manage this project's Docker Compose containers, which run on the \
-user's computer, outside this sandbox. Use containers_status first. Services are reached from the sandbox \
+user's computer, outside this sandbox. Use containers_status first. Calls that \
+take longer than about 40 seconds (pulling images, building, long commands) go on in the background: \
+then call job_status to see how they ended, and never start them again meanwhile. Services are reached from the sandbox \
 by their service name (for example http://web:80 or db:5432). `up` and `build` need the user's approval in \
 PromptScope whenever the compose configuration changed; if a call says it is waiting for approval, ask the \
-user to approve it and try again. Settings that give containers power over the host (privileged mode, host \
-networking, the Docker socket, files outside the project) are always refused.";
+user to approve it and try again. The user may also have PromptScope refuse settings that give containers \
+power over the host (privileged mode, host networking, the Docker socket, files outside the project).";
 
 /// Where the server finds the project and its current settings (read on every call, so a
 /// change in PromptScope applies at once).
@@ -45,6 +47,45 @@ pub struct Server {
     setup: Setup,
     sink: EventSink,
     log_dir: PathBuf,
+    /// The call that changes the stack, while it runs: only one at a time, so a retry
+    /// cannot run `docker compose up` twice at once.
+    running: std::sync::Mutex<Option<Running>>,
+    /// How the last call that went on in the background ended, for `job_status`.
+    finished: std::sync::Mutex<Option<Finished>>,
+}
+
+struct Running {
+    tool: String,
+    args: String,
+    started: std::time::Instant,
+}
+
+struct Finished {
+    tool: String,
+    args: String,
+    result: ToolResult,
+    at: std::time::Instant,
+}
+
+/// MCP clients give up on a call after about a minute, so a call answers within this
+/// time and keeps going in the background if it needs longer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(40);
+
+/// Tools that only read, so they run even while another call changes the stack.
+fn reads_only(tool: &str) -> bool {
+    matches!(
+        tool,
+        "containers_status" | "container_logs" | "compose_config" | "job_status"
+    )
+}
+
+fn ago(t: std::time::Instant) -> String {
+    let s = t.elapsed().as_secs();
+    if s < 90 {
+        format!("{s} seconds")
+    } else {
+        format!("{} minutes", s / 60)
+    }
 }
 
 /// One tool call, as the list shows it.
@@ -132,12 +173,15 @@ fn tools() -> Value {
         {"name": "down",
          "description": "Stop and remove the stack's containers and networks. Volumes (data) are kept.",
          "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "job_status",
+         "description": "How the last long call ended (up, build, exec…), or that it is still running. Calls that take longer than about 40 seconds go on in the background.",
+         "inputSchema": {"type": "object", "properties": {}}},
         {"name": "exec",
          "description": "Run a shell command inside a running service container (sh -c). Only for services the user allowed in PromptScope.",
          "inputSchema": {"type": "object", "properties": {
              "service": service,
              "command": {"type": "string", "description": "The command, run with sh -c"},
-             "timeout_seconds": {"type": "integer", "description": "Default 60, at most 300"}},
+             "timeout_seconds": {"type": "integer", "description": "Stop it after this long (default 600, at most 3600)"}},
            "required": ["service", "command"]}}
     ])
 }
@@ -150,6 +194,8 @@ impl Server {
             setup,
             sink,
             log_dir,
+            running: std::sync::Mutex::new(None),
+            finished: std::sync::Mutex::new(None),
         })
     }
 
@@ -234,12 +280,7 @@ impl Server {
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let me = self.clone();
-                let (n, a) = (name.clone(), args.clone());
-                let result = tokio::task::spawn_blocking(move || me.call(&n, &a))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("the tool crashed: {e}")));
-                self.record(&name, &args, &result);
+                let result = self.clone().call_in_time(name, args).await;
                 let (text, is_error) = match result {
                     Ok(t) => (t, false),
                     Err(e) => (e, true),
@@ -252,6 +293,98 @@ impl Server {
             "" => rpc_error(id, -32600, "not a JSON-RPC request"),
             other => rpc_error(id, -32601, &format!("unknown method {other}")),
         })
+    }
+
+    /// Run a tool, answering within `ANSWER_WITHIN`: a call that takes longer goes on in
+    /// the background, and `job_status` tells how it ended.
+    async fn call_in_time(self: Arc<Self>, name: String, args: Value) -> ToolResult {
+        if name == "job_status" {
+            let r = self.job_status();
+            self.record(&name, &args, &r);
+            return r;
+        }
+        let exclusive = !reads_only(&name);
+        if exclusive {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = running.as_ref() {
+                let e = Err(format!(
+                    "`{}` is still running (for {}). Only one call that changes the stack runs at a time: wait, then call job_status to see how it ended. Do not start it again.",
+                    r.tool,
+                    ago(r.started)
+                ));
+                drop(running);
+                self.record(&name, &args, &e);
+                return e;
+            }
+            *running = Some(Running {
+                tool: name.clone(),
+                args: describe_args(&args),
+                started: std::time::Instant::now(),
+            });
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        let (n, a) = (name.clone(), args.clone());
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.call(&n, &a)))
+                .unwrap_or_else(|_| Err("the tool crashed".into()));
+            me.record(&n, &a, &r);
+            let _ = tx.send(r.clone());
+            if exclusive {
+                *me.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *me.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished {
+                    tool: n,
+                    args: describe_args(&a),
+                    result: r,
+                    at: std::time::Instant::now(),
+                });
+            }
+        });
+        match tokio::time::timeout(ANSWER_WITHIN, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("the tool crashed".into()),
+            Err(_) => Ok(format!(
+                "`{name}` is still running ({} seconds so far; pulling images or building can take minutes). It goes on in the background. Call job_status in a minute to see how it ended. Do not start it again.",
+                ANSWER_WITHIN.as_secs()
+            )),
+        }
+    }
+
+    /// What runs now, or how the last call that went on in the background ended.
+    fn job_status(&self) -> ToolResult {
+        if let Some(r) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let args = if r.args.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", r.args)
+            };
+            return Ok(format!(
+                "`{}`{args} is still running, for {} now. Check again in a minute.",
+                r.tool,
+                ago(r.started)
+            ));
+        }
+        let finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+        match finished.as_ref() {
+            None => Ok("Nothing is running, and nothing ran in the background yet.".into()),
+            Some(f) => {
+                let args = if f.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", f.args)
+                };
+                let head = format!("`{}`{args} finished {} ago", f.tool, ago(f.at));
+                match &f.result {
+                    Ok(t) => Ok(format!("{head}:\n{t}")),
+                    Err(e) => Err(format!("{head} and failed:\n{e}")),
+                }
+            }
+        }
     }
 
     /// Show the call in PromptScope and keep it in the log folder.
@@ -380,7 +513,7 @@ impl Server {
                 if let Some(s) = &service {
                     a.push(s);
                 }
-                let out = run(&project, &a, minutes(5))?;
+                let out = run(&project, &a, minutes(10))?;
                 let joined = if name == "stop" {
                     String::new()
                 } else {
@@ -405,10 +538,10 @@ impl Server {
                     }
                 }
                 let checked = compose::check(&cfg, dir);
-                if !checked.refused.is_empty() {
+                if pc.strict && !checked.risky.is_empty() {
                     return Err(format!(
-                        "PromptScope will not run this compose configuration: it gives containers power over this computer.\n- {}\nRemove these settings from the compose file.",
-                        checked.refused.join("\n- ")
+                        "PromptScope will not run this compose configuration: it gives containers power over this computer, and the user has PromptScope refuse that.\n- {}\nRemove these settings from the compose file, or ask the user to turn off \"Refuse risky settings\".",
+                        checked.risky.join("\n- ")
                     ));
                 }
                 if pc.approved.as_deref() != Some(cfg.hash().as_str()) {
@@ -426,12 +559,12 @@ impl Server {
                 if name == "build" {
                     let mut a = vec!["--progress", "quiet", "build"];
                     a.extend(&refs);
-                    out.push_str(&run(&pinned, &a, minutes(30))?);
+                    out.push_str(&run(&pinned, &a, minutes(60))?);
                     out.push('\n');
                 }
                 let mut a = vec!["up", "-d", "--quiet-pull"];
                 a.extend(&refs);
-                out.push_str(&run(&pinned, &a, minutes(15))?);
+                out.push_str(&run(&pinned, &a, minutes(60))?);
                 let joined = self.join(&pc, &cfg);
                 Ok(format!(
                     "{}\n{out}\n{joined}",
@@ -448,7 +581,7 @@ impl Server {
                 if let Ok(cfg) = project.config() {
                     compose::leave_networks(&cfg);
                 }
-                let out = run(&project, &["down"], minutes(5))?;
+                let out = run(&project, &["down"], minutes(10))?;
                 Ok(format!("The stack is down (volumes kept).\n{out}"))
             }
             "exec" => {
@@ -463,7 +596,10 @@ impl Server {
                 if command.trim().is_empty() {
                     return Err("Give a command to run.".into());
                 }
-                let secs = args["timeout_seconds"].as_u64().unwrap_or(60).clamp(1, 300);
+                let secs = args["timeout_seconds"]
+                    .as_u64()
+                    .unwrap_or(600)
+                    .clamp(1, 3600);
                 let (ok, out) = project
                     .run(
                         &["exec", "-T", &service, "sh", "-c", &command],
@@ -670,6 +806,43 @@ mod tests {
         let (s, _, _) = server(pc, dir.path().to_path_buf());
         let e = s.call("containers_status", &json!({})).unwrap_err();
         assert!(e.contains("no compose file"), "{e}");
+    }
+
+    #[test]
+    fn one_change_at_a_time_and_job_status_reports() {
+        let (s, _, _) = server(ProjectContainers::default(), PathBuf::from("."));
+        *s.running.lock().unwrap() = Some(Running {
+            tool: "up".into(),
+            args: String::new(),
+            started: std::time::Instant::now(),
+        });
+        let rt = rt();
+        let e = rt
+            .block_on(s.clone().call_in_time("up".into(), json!({})))
+            .unwrap_err();
+        assert!(
+            e.contains("still running") && e.contains("Do not start it again"),
+            "{e}"
+        );
+        // Reading still works (here it fails only because the feature is off).
+        let r = rt.block_on(
+            s.clone()
+                .call_in_time("containers_status".into(), json!({})),
+        );
+        assert!(r.unwrap_err().contains("turned off"));
+        assert!(s.job_status().unwrap().contains("`up` is still running"));
+        *s.running.lock().unwrap() = None;
+        *s.finished.lock().unwrap() = Some(Finished {
+            tool: "up".into(),
+            args: String::new(),
+            result: Ok("Started the stack.".into()),
+            at: std::time::Instant::now(),
+        });
+        let t = s.job_status().unwrap();
+        assert!(
+            t.contains("`up` finished") && t.contains("Started the stack."),
+            "{t}"
+        );
     }
 
     #[test]

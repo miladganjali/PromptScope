@@ -100,6 +100,12 @@ pub enum ContainersCmd {
     On,
     /// Turn project containers off.
     Off,
+    /// Refuse settings that give containers power over this computer, even when approved
+    /// (`--off`: allow them after approval, the default).
+    Strict {
+        #[arg(long)]
+        off: bool,
+    },
     /// Let the agent run commands in a service (`--deny` takes that away again).
     Allow {
         service: String,
@@ -594,6 +600,19 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 println!("Updated the agents in the running sandbox (start a new agent session).");
             }
         }
+        ContainersCmd::Strict { off } => {
+            pc.strict = !off;
+            settings.set_containers(pc.clone());
+            settings.save()?;
+            println!(
+                "{}",
+                if pc.strict {
+                    "Risky settings (the Docker socket, privileged mode, files outside the project…) are now refused, even when approved."
+                } else {
+                    "Risky settings are allowed once you approve the configuration."
+                }
+            );
+        }
         ContainersCmd::Allow { service, deny } => {
             pc.exec_services.retain(|s| s != &service);
             if !deny {
@@ -609,8 +628,12 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
         ContainersCmd::Check | ContainersCmd::Approve => {
             let r = crate::compose::report(&dir, &pc)?;
             println!("Project `{}`: {}", r.name, r.services.join(", "));
-            for x in &r.checked.refused {
-                println!("  ✗ never run: {x}");
+            for x in &r.checked.risky {
+                if pc.strict {
+                    println!("  ✗ refused: {x}");
+                } else {
+                    println!("  ! risky: {x}");
+                }
             }
             for w in &r.checked.warnings {
                 println!("  ! {w}");
@@ -622,8 +645,10 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 }
             }
             if matches!(action, ContainersCmd::Approve) {
-                if !r.checked.refused.is_empty() {
-                    bail!("remove the settings marked ✗ from the compose file first");
+                if pc.strict && !r.checked.risky.is_empty() {
+                    bail!(
+                        "remove the settings marked ✗ from the compose file first, or turn off strict mode (`promptscope sandbox containers strict --off`)"
+                    );
                 }
                 crate::compose::save_approved(&dir, &r.config)?;
                 pc.approved = Some(r.hash.clone());

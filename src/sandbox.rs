@@ -529,7 +529,61 @@ pub fn register_mcp(on: bool) -> Result<String> {
         &format!("python3 - {mode} {}", crate::mcp::URL),
         REGISTER_MCP.as_bytes(),
     )?;
+    install_docker_hint(on)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// What `docker` prints inside the sandbox, which has no Docker on purpose. Agents try
+/// `docker` first; this tells them what to use instead.
+pub fn docker_hint(on: bool) -> String {
+    let body = if on {
+        "This project's containers run on the user's computer, outside the sandbox.\n\
+         Use the \"promptscope\" MCP tools instead of docker / docker compose:\n\
+         \x20 containers_status, container_logs, compose_config, restart, start, stop,\n\
+         \x20 up, build, down, exec\n\
+         Services are reachable from here by their service name (e.g. http://web, db:5432).\n\
+         If you don't have these tools, ask the user to start a new agent session."
+    } else {
+        "To let you manage this project's Docker Compose containers, the user can turn on\n\
+         \"Project containers\" in PromptScope (Sandbox card), then start a new agent session.\n\
+         You then get MCP tools to see, start, rebuild and read the logs of the containers."
+    };
+    format!(
+        "#!/bin/sh\n# Written by PromptScope.\ncat >&2 <<'EOF'\ndocker is not available inside the PromptScope sandbox, by design.\n{body}\nEOF\nexit 127\n"
+    )
+}
+
+/// Put `docker` and `docker-compose` in the sandbox, printing `docker_hint`.
+fn install_docker_hint(on: bool) -> Result<()> {
+    let mut child = docker()
+        .args([
+            "exec",
+            "-i",
+            "-u",
+            "root",
+            CONTAINER,
+            "sh",
+            "-c",
+            "cat > /usr/local/bin/docker && chmod 755 /usr/local/bin/docker && ln -sf docker /usr/local/bin/docker-compose",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running docker (is the sandbox running?)")?;
+    child
+        .stdin
+        .take()
+        .context("docker exec stdin")?
+        .write_all(docker_hint(on).as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "writing the docker hint: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// After the sandbox starts: offer the project-containers tools to its agents (or take them

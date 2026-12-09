@@ -52,7 +52,7 @@
         <li><a href="#start">Turn it on</a></li>
         <li><a href="#tools">The tools</a></li>
         <li><a href="#approval">Approval</a></li>
-        <li><a href="#refused">Always refused</a></li>
+        <li><a href="#risky">Risky settings</a></li>
         <li><a href="#network">The stack's network</a></li>
         <li><a href="#agents">Agents</a></li>
         <li><a href="#limits">Known limits</a></li>
@@ -114,23 +114,26 @@ promptscope sandbox containers off</pre></div>
             <tr><td><code>up</code></td><td><code>docker compose up -d</code>, for all services or some</td><td>approval</td></tr>
             <tr><td><code>build</code></td><td>Rebuild a service's image and recreate its container</td><td>approval</td></tr>
             <tr><td><code>down</code></td><td>Remove the containers and networks. Volumes, and so your data, are kept.</td><td>nothing</td></tr>
-            <tr><td><code>exec</code></td><td>Run a shell command inside a service's container (at most 5 minutes)</td><td><strong>Allow commands</strong> for that service</td></tr>
+            <tr><td><code>exec</code></td><td>Run a shell command inside a service's container (at most an hour)</td><td><strong>Allow commands</strong> for that service</td></tr>
+            <tr><td><code>job_status</code></td><td>Whether a long call still runs, or how it ended</td><td>nothing</td></tr>
           </tbody>
         </table>
       </div>
+      <p>An agent gives up on a call after about a minute, so a call that takes longer, like pulling images, building or a long test run, answers after 40 seconds and goes on in the background. The agent then asks <code>job_status</code> how it ended. Only one call that changes the stack runs at a time, so a retry can't start a second <code>docker compose up</code> next to the first. Status and logs still work meanwhile.</p>
       <p>The agent only gives service names, never Docker options. Results are cut to their last 16,000 characters, so long builds don't fill the model's context.</p>
 
       <h2 id="approval">Approval<a class="anchor" href="#approval" aria-label="Link to Approval">#</a></h2>
       <p>The compose file is in your project folder, so the agent can edit it. That is why <code>up</code> and <code>build</code> only run a configuration you approved:</p>
       <ul>
         <li>PromptScope reads the configuration with <code>docker compose config</code>, so <code>extends</code>, <code>include</code>, override files and <code>.env</code> values are already resolved. Nothing can hide in them.</li>
+        <li>The check lists risky settings and other warnings before you approve.</li>
         <li>Approving stores a fingerprint (SHA-256) of that configuration. Any change, even in <code>.env</code>, needs a new approval. The agent is told it is waiting for you.</li>
         <li>When it changed, the <strong>Project containers</strong> section shows the changes, for example <code>+ services.db.environment.POSTGRES_DB = "shop"</code>.</li>
         <li><code>up</code> and <code>build</code> then run exactly the configuration that was checked, not the files, which could change in between.</li>
       </ul>
 
-      <h2 id="refused">Always refused<a class="anchor" href="#refused" aria-label="Link to Always refused">#</a></h2>
-      <p>These settings give a container power over your machine. PromptScope never runs them, approved or not, and approving is not possible while they are there:</p>
+      <h2 id="risky">Risky settings<a class="anchor" href="#risky" aria-label="Link to Risky settings">#</a></h2>
+      <p>These settings give a container power over your machine. The check marks them as <strong>risky</strong>, and they need your approval like any other setting. Many real stacks use some of them, for example the Docker socket for an app that starts containers of its own, so they are allowed by default:</p>
       <ul>
         <li><code>privileged</code>, <code>cap_add</code>, <code>devices</code>, <code>device_cgroup_rules</code>, and <code>security_opt</code> with <code>unconfined</code> or <code>disable</code></li>
         <li><code>network_mode</code>, <code>pid</code>, <code>ipc</code>, <code>uts</code>, <code>userns_mode</code> or <code>cgroup</code> set to <code>host</code> or to another container, and <code>cgroup_parent</code></li>
@@ -138,6 +141,11 @@ promptscope sandbox containers off</pre></div>
         <li>bind mounts, <code>env_file</code>, <code>secrets</code>, <code>configs</code>, volume <code>device</code> options and build contexts outside the project folder, for example <code>~/.ssh</code> or <code>C:\Users</code>. Links are followed, so a link inside the project can't point out of it.</li>
         <li><code>volumes_from</code> another container, the host's network as a compose network, and builds with <code>network: host</code>, <code>privileged</code>, entitlements or your SSH agent</li>
       </ul>
+      <p>Tick <strong>Refuse risky settings</strong> (or run <code>promptscope sandbox containers strict</code>) to never start or rebuild a stack that uses them, even when approved. <code>strict --off</code> allows them again.</p>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p>A container with the Docker socket controls Docker on your machine, and so does any code that runs in it. When the agent edits code in <code>/workspace</code> that such a container runs, that code has the same power. This is true whenever you run the stack, with or without PromptScope.</p>
+      </div>
       <p>Ports published on all addresses (<code>"6379:6379"</code>) work, but you get a warning: they are open to your network, not only your machine. Use <code>"127.0.0.1:6379:6379"</code> to keep them local.</p>
 
       <h2 id="network">The stack's network<a class="anchor" href="#network" aria-label="Link to The stack's network">#</a></h2>
@@ -178,6 +186,8 @@ promptscope sandbox containers off</pre></div>
       <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
       <h3>The agent doesn't have the tools</h3>
       <p>Start a new agent session: agents read their MCP servers when they start. In Claude Code, <code>claude mcp list</code> should show <code>promptscope … ✔ Connected</code>.</p>
+      <h3>The agent says <code>docker</code> is not found</h3>
+      <p>The sandbox has no Docker on purpose. Its <code>docker</code> command only prints what to use instead: the <code>promptscope</code> tools when project containers are on, or how to turn them on. If the agent still has no tools, turn on <strong>Project containers</strong> and start a new agent session.</p>
       <h3>"Waiting for approval"</h3>
       <p>The configuration changed since you approved it. Open <strong>Project containers</strong>, look at the changes and approve them.</p>
       <h3>"no compose file"</h3>
