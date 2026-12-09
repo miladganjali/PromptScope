@@ -96,6 +96,7 @@
         <li>Press <strong>Launch agent in project folder</strong>. A terminal opens in your project folder with the agent already pointed at PromptScope. You can also copy the PowerShell or bash command shown and run it yourself.</li>
         <li>Use your agent. Each model call appears in <strong>Requests</strong>. Click one to see its system prompt, tools, messages, response, token usage and headers. Captures from earlier runs in the same log folder are listed too.</li>
       </ol>
+      <p>The <strong>Sandbox</strong> card, right under Setup, runs agents and their GUIs in a Docker container instead, with your project folder inside. It has buttons to start and stop the container, open its desktop, and send your clipboard or a screenshot into it. See <a href="sandbox.html">Sandbox</a>.</p>
 
       <h2 id="cli">Use the command line<a class="anchor" href="#cli" aria-label="Link to Use the command line">#</a></h2>
       <div class="code"><div class="code-head"><span class="code-lang">powershell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope run                <span class="c-cmt"># asks which agent the first time, then remembers</span>

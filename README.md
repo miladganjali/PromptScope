@@ -6,6 +6,8 @@ PromptScope is a small local proxy with a window and a command line. You point y
 
 Works on Windows and Linux. It's a single program, `promptscope`, with no runtime to install.
 
+With Docker you can also run agents, including VS Code and other GUI apps, in a [sandbox](#sandbox-docker) whose only way to the internet is through PromptScope.
+
 **Documentation:** https://miladganjali.github.io/PromptScope/
 
 ## Download
