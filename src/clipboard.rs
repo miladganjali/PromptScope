@@ -60,22 +60,64 @@ pub fn read_host() -> Result<Option<Clip>> {
 }
 
 /// Put text or a picture on this computer's clipboard.
-pub fn write_host(clip: &Clip) -> Result<()> {
-    let mut cb = arboard::Clipboard::new().context("opening the clipboard")?;
-    match clip {
-        Clip::Text(t) => cb.set_text(t.clone()).context("setting the clipboard"),
+///
+/// On Linux a copy lasts only as long as the program that made it serves it, so a thread
+/// keeps serving it until something else is copied. The returned handle ends then; a
+/// command-line run should wait for it. Elsewhere the system keeps the copy: `None`.
+pub fn write_host(clip: &Clip) -> Result<Option<std::thread::JoinHandle<()>>> {
+    let data = match clip {
+        Clip::Text(t) => Data::Text(t.clone()),
         Clip::Image(png) => {
             let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
                 .context("reading the picture")?
                 .to_rgba8();
-            cb.set_image(arboard::ImageData {
+            Data::Image(arboard::ImageData {
                 width: img.width() as usize,
                 height: img.height() as usize,
                 bytes: Cow::Owned(img.into_raw()),
             })
-            .context("setting the clipboard")
         }
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use arboard::SetExtLinux;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let serve = std::thread::spawn(move || {
+            let mut cb = match arboard::Clipboard::new() {
+                Ok(cb) => cb,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let set = cb.set().wait();
+            let _ = tx.send(Ok(()));
+            // Blocks until something else is copied.
+            let _ = match data {
+                Data::Text(t) => set.text(t),
+                Data::Image(img) => set.image(img),
+            };
+        });
+        rx.recv()
+            .context("the clipboard thread stopped")?
+            .context("opening the clipboard")?;
+        Ok(Some(serve))
     }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        let mut cb = arboard::Clipboard::new().context("opening the clipboard")?;
+        match data {
+            Data::Text(t) => cb.set_text(t),
+            Data::Image(img) => cb.set_image(img),
+        }
+        .context("setting the clipboard")?;
+        Ok(None)
+    }
+}
+
+enum Data {
+    Text(String),
+    Image(arboard::ImageData<'static>),
 }
 
 /// A number that changes whenever this computer's clipboard does, cheap enough to poll.

@@ -36,6 +36,7 @@ async fn start_intercept(dir: &Path) -> (InterceptHandle, Events) {
     let events: Events = Arc::default();
     let e = events.clone();
     let cfg = InterceptConfig {
+        also_listen: vec![],
         log_dir: dir.join("logs"),
         ca_dir: dir.to_path_buf(),
         company_proxy: None,
@@ -143,4 +144,37 @@ async fn decrypts_https_with_the_local_ca() {
     );
     let printed = format!("{:?}", events.lock().unwrap());
     assert!(printed.contains("UpstreamError"), "{printed}");
+}
+
+#[tokio::test]
+async fn also_listens_on_extra_addresses_and_still_wants_the_token() {
+    // Stands in for Docker Engine's bridge gateway: another address on this machine.
+    let extra: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = InterceptConfig {
+        also_listen: vec![extra],
+        log_dir: dir.path().join("logs"),
+        ca_dir: dir.path().to_path_buf(),
+        company_proxy: None,
+        port: 0,
+        token: "tok123".into(),
+        passthrough: vec![],
+    };
+    let h = start(cfg, Arc::new(|_| {})).await.unwrap();
+    let at = std::net::SocketAddr::new(extra, h.addr.port());
+    let res = client(&format!("http://{at}"), None)
+        .get("http://example.invalid/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PROXY_AUTHENTICATION_REQUIRED);
+    let upstream = fake_anthropic().await;
+    let res = client(&format!("http://{PROXY_USER}:tok123@{at}"), None)
+        .post(format!("http://127.0.0.1:{upstream}/v1/messages"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    h.stop().await;
 }

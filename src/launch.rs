@@ -25,13 +25,40 @@ pub fn open_url(url: &str) -> Result<()> {
     open_target(std::ffi::OsStr::new(url))
 }
 
+/// Windows: the shell's own "open", as a double-click does. (`explorer <url>` opens the
+/// Documents folder instead when the address has a `&` in it.)
+#[cfg(windows)]
 fn open_target(target: &std::ffi::OsStr) -> Result<()> {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("explorer");
-        c.arg(target);
-        c
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open".as_ref()), wide(target));
+    // SAFETY: both strings are NUL-terminated and outlive the call; the rest may be null.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
     };
+    // Values above 32 mean success.
+    if result as usize <= 32 {
+        anyhow::bail!(
+            "opening {}: Windows error {}",
+            target.to_string_lossy(),
+            result as usize
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_target(target: &std::ffi::OsStr) -> Result<()> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");

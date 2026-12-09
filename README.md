@@ -101,7 +101,7 @@ Run agents, including GUI ones like VS Code with Copilot Chat or Cline, in a Doc
 sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept proxy (127.0.0.1:8899) ──▶ AI provider
 ```
 
-- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 5 GB of disk for the image.
+- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 5 GB of disk for the image. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
 - **Desktop:** the sandbox is a Linux desktop you open in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace`.
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.

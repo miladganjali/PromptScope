@@ -40,6 +40,7 @@ impl Status {
 }
 
 fn docker() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))] // only Windows changes it
     let mut c = Command::new("docker");
     #[cfg(windows)]
     {
@@ -135,6 +136,32 @@ pub fn status(extra: &[String]) -> Status {
     Status::Stopped
 }
 
+/// Whether this is Docker Desktop, which routes `host.docker.internal` to this machine's
+/// loopback. Docker Engine (Linux) does not: there the name has to be added, and it points
+/// at the bridge's gateway.
+fn docker_desktop() -> bool {
+    run(&["info", "--format", "{{.OperatingSystem}}"]).is_ok_and(|os| os.contains("Docker Desktop"))
+}
+
+/// On Docker Engine, the bridge gateway address where containers reach this machine; the
+/// intercept proxy listens there too. `None` on Docker Desktop.
+pub fn engine_gateway() -> Option<std::net::IpAddr> {
+    if docker_desktop() {
+        return None;
+    }
+    run(&[
+        "network",
+        "inspect",
+        "bridge",
+        "--format",
+        "{{range .IPAM.Config}}{{.Gateway}} {{end}}",
+    ])
+    .ok()?
+    .split_whitespace()
+    .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+    .find(|ip| ip.is_ipv4())
+}
+
 /// The company proxy as the build container sees it: an address on this machine is reached
 /// through `host.docker.internal`.
 fn proxy_for_container(url: &str) -> String {
@@ -160,6 +187,9 @@ pub fn build(
     let tag = image_tag(extra);
     let mut cmd = docker();
     cmd.args(["build", "--progress=plain", "-t", &tag]);
+    if !docker_desktop() {
+        cmd.args(["--add-host", "host.docker.internal:host-gateway"]);
+    }
     if let Some(p) = company_proxy {
         let p = proxy_for_container(p);
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
@@ -241,9 +271,12 @@ pub fn start(o: &StartOptions) -> Result<()> {
     let home = format!("type=volume,source={HOME_VOLUME},target=/home/agent");
     let publish = format!("127.0.0.1:{}:6080", o.desktop_port);
     let port = format!("PS_PROXY_PORT={}", o.proxy_port);
-    run(&[
-        "run",
-        "-d",
+    let mut args = vec!["run", "-d"];
+    if !docker_desktop() {
+        // Docker Engine has no host.docker.internal of its own.
+        args.extend(["--add-host", "host.docker.internal:host-gateway"]);
+    }
+    args.extend([
         "--name",
         CONTAINER,
         "--hostname",
@@ -263,7 +296,8 @@ pub fn start(o: &StartOptions) -> Result<()> {
         "-e",
         &ca,
         &tag,
-    ])?;
+    ]);
+    run(&args)?;
     // The token is handed over in a root-only file, not as a container variable: every
     // `docker exec` shell would inherit a variable.
     let mut child = docker()
@@ -485,6 +519,7 @@ pub fn intercept_config(
         port: settings.sandbox_proxy_port,
         token: token.to_string(),
         passthrough: settings.passthrough_hosts.clone(),
+        also_listen: engine_gateway().into_iter().collect(),
     }
 }
 

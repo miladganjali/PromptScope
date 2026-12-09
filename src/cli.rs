@@ -438,8 +438,15 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
         }
         SandboxCmd::Copy => {
             let clip = sb::pull_clip()?.context("the sandbox's clipboard is empty")?;
-            crate::clipboard::write_host(&clip)?;
+            let serving = crate::clipboard::write_host(&clip)?;
             println!("Copied {} from the sandbox.", clip.describe());
+            // Linux: the copy lasts only while this program serves it.
+            if let Some(serving) = serving {
+                println!(
+                    "Keeping it on the clipboard until you copy something else (Ctrl+C to stop)."
+                );
+                let _ = serving.join();
+            }
         }
         SandboxCmd::Desktop => {
             crate::launch::open_url(&sb::desktop_url(settings.sandbox_desktop_port))?;

@@ -154,6 +154,11 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       <p>The app pins its certificates or brings its own certificate store. Add its host to <code>passthrough_hosts</code>. Its traffic then still goes through PromptScope, but is not decrypted.</p>
       <h3>The desktop page does not load</h3>
       <p>Give it a few seconds after starting, then reload the page. Check that nothing else uses port 6080.</p>
+      <h3>Linux with Docker Engine: the sandbox stops right after starting</h3>
+      <p>Docker Desktop routes the sandbox to PromptScope on <code>127.0.0.1</code>. Plain Docker Engine reaches your machine through the Docker bridge address instead, usually <code>172.17.0.1</code>, so PromptScope also listens there. Other containers can reach that address too, but they still need this run's password. A host firewall such as <code>ufw</code> may block the connection. Allow it with:</p>
+      <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>sudo ufw allow in on docker0 to any port 8899 proto tcp</pre></div>
+      <h3>Linux: a copy from the sandbox disappears</h3>
+      <p>On Linux, a copy lasts only while the program that made it keeps running. PromptScope keeps it until you copy something else. <code>promptscope sandbox copy</code> therefore keeps running until then; press Ctrl+C to stop it.</p>
 
       <nav class="pager" aria-label="Pages">
         <a href="proxy.html"><small>Previous</small><strong>← Proxy &amp; captures</strong></a>

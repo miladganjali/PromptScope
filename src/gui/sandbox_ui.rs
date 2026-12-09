@@ -121,7 +121,8 @@ impl App {
                         )
                     })?;
                     *last.lock().unwrap_or_else(|e| e.into_inner()) = clip.hash();
-                    clipboard::write_host(&clip)?;
+                    // On Linux a thread keeps serving the copy; it ends on the next copy.
+                    let _serving = clipboard::write_host(&clip)?;
                     Ok(format!(
                         "Copied {} from the sandbox: paste it here.",
                         clip.describe()

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +26,7 @@ use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use crate::agents::Upstream;
 use crate::proxy::{EventSink, Shared, forward, install_crypto};
@@ -212,6 +212,9 @@ pub struct InterceptConfig {
     pub token: String,
     /// Hosts tunnelled without decryption (e.g. apps that pin certificates).
     pub passthrough: Vec<String>,
+    /// Addresses to listen on besides 127.0.0.1, on the same port: Docker Engine's bridge
+    /// gateway, where containers reach the host.
+    pub also_listen: Vec<IpAddr>,
 }
 
 struct State {
@@ -224,17 +227,17 @@ struct State {
 
 pub struct InterceptHandle {
     pub addr: SocketAddr,
-    shutdown: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
+    shutdown: watch::Sender<bool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl InterceptHandle {
-    pub async fn stop(mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
+    pub async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        for mut task in self.tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
+            task.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), &mut self.task).await;
-        self.task.abort();
     }
 }
 
@@ -247,12 +250,22 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
         true,
     )?;
     let ca = Ca::load_or_create(&cfg.ca_dir)?;
-    // Docker Desktop forwards host.docker.internal to the host's loopback, so the proxy
-    // never has to listen on the network.
-    let listener = TcpListener::bind(("127.0.0.1", cfg.port))
+    // Docker Desktop forwards host.docker.internal to the host's loopback, so there the
+    // proxy never listens on the network. Docker Engine reaches the host through the
+    // bridge's gateway instead (`also_listen`): only containers can reach that address,
+    // and they still need the token.
+    let first = TcpListener::bind(("127.0.0.1", cfg.port))
         .await
         .with_context(|| format!("port {} is busy or not allowed", cfg.port))?;
-    let addr = listener.local_addr()?;
+    let addr = first.local_addr()?;
+    let mut listeners = vec![first];
+    for ip in &cfg.also_listen {
+        listeners.push(
+            TcpListener::bind((*ip, addr.port()))
+                .await
+                .with_context(|| format!("listening on {ip}:{} for the sandbox", addr.port()))?,
+        );
+    }
     let state = Arc::new(State {
         shared,
         ca,
@@ -268,33 +281,40 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
             .collect(),
         company_proxy: cfg.company_proxy,
     });
-    let (tx, mut rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = &mut rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        let svc = service_fn(move |req| {
-                            let st = st.clone();
-                            async move { Ok::<_, Infallible>(proxy_request(st, req).await) }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .preserve_header_case(true)
-                            .serve_connection(TokioIo::new(stream), svc)
-                            .with_upgrades()
-                            .await;
-                    });
+    let (tx, rx) = watch::channel(false);
+    let tasks = listeners
+        .into_iter()
+        .map(|listener| {
+            let state = state.clone();
+            let mut rx = rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else { continue };
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let svc = service_fn(move |req| {
+                                    let st = st.clone();
+                                    async move { Ok::<_, Infallible>(proxy_request(st, req).await) }
+                                });
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .preserve_header_case(true)
+                                    .serve_connection(TokioIo::new(stream), svc)
+                                    .with_upgrades()
+                                    .await;
+                            });
+                        }
+                    }
                 }
-            }
-        }
-    });
+            })
+        })
+        .collect();
     Ok(InterceptHandle {
         addr,
-        shutdown: Some(tx),
-        task,
+        shutdown: tx,
+        tasks,
     })
 }
 
