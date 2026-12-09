@@ -1,0 +1,620 @@
+//! The Usage tab: tokens and API-equivalent cost per project and per session, and the
+//! price list in the Settings window.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{self, RichText, Stroke};
+
+use super::theme::{self, badge, pal};
+use super::{App, Row, Tab, empty_state};
+use crate::capture::Meta;
+use crate::prices::{self, PriceOverride, Prices, Rate};
+use crate::usage::{self, Call, ProjectUsage, SessionUsage, Tokens, count, money};
+
+const PERIODS: [&str; 4] = ["Today", "7 days", "30 days", "All"];
+/// While the tab is open, new captures are added up at most this often.
+const REFRESH: Duration = Duration::from_secs(5);
+
+type Done = (Vec<ProjectUsage>, HashMap<String, Tokens>);
+
+pub(super) struct UsageState {
+    period: usize,
+    result: Option<Vec<ProjectUsage>>,
+    pending: Option<Receiver<Done>>,
+    /// Tokens per capture, so old captures' responses are read only once.
+    cache: HashMap<String, Tokens>,
+    /// Captures and settings the result was made from; a change makes it stale.
+    made_from: Option<(usize, usize, String)>,
+    last: Option<Instant>,
+}
+
+impl Default for UsageState {
+    fn default() -> Self {
+        Self {
+            // All, so the tab is never empty the first time it opens.
+            period: PERIODS.len() - 1,
+            result: None,
+            pending: None,
+            cache: HashMap::new(),
+            made_from: None,
+            last: None,
+        }
+    }
+}
+
+/// Requests shows only this session's captures.
+pub(super) struct SessionFilter {
+    pub label: String,
+    pub bases: std::collections::HashSet<String>,
+}
+
+fn since(period: usize) -> Option<DateTime<Utc>> {
+    let now = Local::now();
+    let start = match period {
+        0 => now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)?
+            .and_local_timezone(Local)
+            .earliest()?,
+        1 => now - chrono::Duration::days(7),
+        2 => now - chrono::Duration::days(30),
+        _ => return None,
+    };
+    Some(start.with_timezone(&Utc))
+}
+
+fn duration(s: &SessionUsage) -> String {
+    let (Some(a), Some(b)) = (s.start, s.end) else {
+        return "–".into();
+    };
+    let m = (b - a).num_minutes();
+    match m {
+        0 => "< 1 min".into(),
+        1..60 => format!("{m} min"),
+        _ => format!("{} h {} min", m / 60, m % 60),
+    }
+}
+
+fn when(at: Option<DateTime<Utc>>) -> String {
+    at.map(|t| t.with_timezone(&Local).format("%b %d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// Without a trailing date: `claude-haiku-4-5-20251001` → `claude-haiku-4-5`.
+fn short_model(m: &str) -> String {
+    match m.rsplit_once('-') {
+        Some((head, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => {
+            head.to_string()
+        }
+        _ => m.to_string(),
+    }
+}
+
+fn agent_label(agent: &str) -> String {
+    if agent == "sandbox" {
+        "Sandbox".into()
+    } else {
+        crate::agents::find_agent(agent)
+            .map(|a| a.label.to_string())
+            .unwrap_or_else(|| agent.to_string())
+    }
+}
+
+impl App {
+    /// The Requests | Usage switch at the top of the right side.
+    pub(super) fn tabs_ui(&mut self, ui: &mut egui::Ui) {
+        let chosen = (self.tab == Tab::Usage) as usize;
+        if let Some(i) = theme::segmented(ui, &["Requests", "Usage"], chosen, 92.0) {
+            self.tab = if i == 1 { Tab::Usage } else { Tab::Requests };
+        }
+    }
+
+    /// Start adding up again when the captures, prices or period changed.
+    fn refresh_usage(&mut self) {
+        let dir = self
+            .running
+            .as_ref()
+            .map(|r| r.log_dir.clone())
+            .unwrap_or_else(|| self.log_dir());
+        let st = &mut self.usage;
+        if let Some(rx) = &st.pending {
+            match rx.try_recv() {
+                Ok((result, cache)) => {
+                    st.result = Some(result);
+                    st.cache = cache;
+                    st.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+                Err(_) => st.pending = None,
+            }
+        }
+        let metas: Vec<Meta> = self
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Capture(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        let key = (
+            metas.len(),
+            st.period,
+            serde_json::to_string(&self.settings.prices).unwrap_or_default(),
+        );
+        let stale = st.made_from.as_ref() != Some(&key);
+        let soon = st.last.is_some_and(|t| t.elapsed() < REFRESH);
+        // A new period or price applies at once; new captures wait for the next refresh.
+        let only_new_captures = st
+            .made_from
+            .as_ref()
+            .is_some_and(|(_, p, s)| *p == key.1 && *s == key.2);
+        if !stale || st.pending.is_some() {
+            return;
+        }
+        if soon && only_new_captures && st.result.is_some() {
+            self.ctx.request_repaint_after(REFRESH);
+            return;
+        }
+        let prices = Prices::new(&self.settings.prices);
+        let since = since(st.period);
+        let mut cache = std::mem::take(&mut st.cache);
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let calls: Vec<Call> = metas
+                .into_iter()
+                .map(|meta| {
+                    let tokens = *cache
+                        .entry(meta.base.clone())
+                        .or_insert_with(|| usage::capture_tokens(&dir, &meta));
+                    Call { meta, tokens }
+                })
+                .collect();
+            let _ = tx.send((usage::summarize(&calls, since, &prices), cache));
+            ctx.request_repaint();
+        });
+        st.pending = Some(rx);
+        st.made_from = Some(key);
+        st.last = Some(Instant::now());
+    }
+
+    pub(super) fn usage_ui(&mut self, ui: &mut egui::Ui) {
+        self.refresh_usage();
+        let p = pal(ui);
+        let total = self.usage.result.as_ref().map(|r| {
+            let mut t = Tokens::default();
+            let mut cost = 0.0;
+            for pu in r {
+                t.add(pu.tokens);
+                cost += pu.cost;
+            }
+            (t, cost)
+        });
+        ui.horizontal(|ui| {
+            self.tabs_ui(ui);
+            ui.add_space(10.0);
+            if let Some(i) = theme::segmented(ui, &PERIODS, self.usage.period, 64.0) {
+                self.usage.period = i;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Prices…")
+                    .on_hover_text("See and change the price of each model")
+                    .clicked()
+                {
+                    self.show_settings = true;
+                    self.show_prices = true;
+                }
+                if let Some((t, cost)) = total {
+                    badge(ui, format!("{} tokens", count(t.total())), p.muted);
+                    badge(ui, format!("{} at API price", money(cost)), p.accent)
+                        .on_hover_text("For every project in this period");
+                }
+                if self.usage.pending.is_some() {
+                    ui.spinner();
+                }
+            });
+        });
+        ui.label(
+            RichText::new(format!(
+                "Cost is what these tokens would cost at the provider's API list price ({}). A subscription such as Claude Pro is billed differently.",
+                prices::AS_OF
+            ))
+            .small()
+            .color(p.muted),
+        );
+        ui.add_space(6.0);
+
+        let icon = self.icon.clone();
+        let Some(result) = self.usage.result.clone() else {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
+        };
+        let mut open_session: Option<SessionFilter> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if result.is_empty() {
+                    let hint = if self.usage.period == 3 {
+                        "Usage appears here once an agent has made a model call."
+                    } else {
+                        "No model calls in this period. Choose All to see every one."
+                    };
+                    empty_state(ui, icon.as_ref(), "No usage yet", hint);
+                    return;
+                }
+                for pu in &result {
+                    if let Some(f) = project_ui(ui, pu) {
+                        open_session = Some(f);
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+        if let Some(f) = open_session {
+            self.session_filter = Some(f);
+            self.tab = Tab::Requests;
+            self.selected = None;
+            self.viewer = None;
+        }
+    }
+
+    /// The price list, in the Settings window.
+    pub(super) fn prices_settings_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        ui.label(
+            RichText::new(format!(
+                "US dollars per million tokens, for the cost in the Usage tab. Built-in prices are the providers' API list prices as of {}. Your prices win; a model id's start (e.g. gpt-6) covers every model that starts with it.",
+                prices::AS_OF
+            ))
+            .small()
+            .color(p.muted),
+        );
+        ui.add_space(4.0);
+        let mut changed = false;
+        let mut remove = None;
+        if !self.settings.prices.is_empty() {
+            egui::Grid::new("price-overrides")
+                .num_columns(6)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    for h in ["Model", "Input", "Cache write", "Cache read", "Output", ""] {
+                        ui.label(RichText::new(h).small().color(p.muted));
+                    }
+                    ui.end_row();
+                    for (i, o) in self.settings.prices.iter_mut().enumerate() {
+                        changed |= ui
+                            .add_sized(
+                                [170.0, 22.0],
+                                egui::TextEdit::singleline(&mut o.model)
+                                    .hint_text("model id, e.g. gpt-6"),
+                            )
+                            .lost_focus();
+                        for v in [
+                            &mut o.rate.input,
+                            &mut o.rate.cache_write,
+                            &mut o.rate.cache_read,
+                            &mut o.rate.output,
+                        ] {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(v)
+                                        .range(0.0..=10_000.0)
+                                        .speed(0.01)
+                                        .max_decimals(4)
+                                        .prefix("$"),
+                                )
+                                .changed();
+                        }
+                        if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
+        }
+        if let Some(i) = remove {
+            self.settings.prices.remove(i);
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .button("+ Add model")
+                .on_hover_text("Add a price, or change a built-in one")
+                .clicked()
+            {
+                self.settings.prices.push(PriceOverride {
+                    model: String::new(),
+                    rate: Rate {
+                        input: 1.0,
+                        cache_write: 1.0,
+                        cache_read: 0.1,
+                        output: 5.0,
+                    },
+                });
+                changed = true;
+            }
+            if !self.settings.prices.is_empty()
+                && ui
+                    .button("Reset to built-in")
+                    .on_hover_text("Remove all your prices")
+                    .clicked()
+            {
+                self.settings.prices.clear();
+                changed = true;
+            }
+        });
+        if changed {
+            self.save();
+        }
+        egui::CollapsingHeader::new(
+            RichText::new(format!(
+                "Built-in prices ({} models)",
+                prices::BUILT_IN.len()
+            ))
+            .small(),
+        )
+        .id_salt("built-in-prices")
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("built-in-prices-grid")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([12.0, 2.0])
+                        .show(ui, |ui| {
+                            for h in ["Model", "Input", "Cache write", "Cache read", "Output"] {
+                                ui.label(RichText::new(h).small().color(p.muted));
+                            }
+                            ui.end_row();
+                            for (model, price) in prices::BUILT_IN {
+                                ui.label(RichText::new(*model).monospace().small());
+                                let r = price.rate;
+                                for v in [r.input, r.cache_write, r.cache_read, r.output] {
+                                    ui.label(RichText::new(format!("${v}")).small());
+                                }
+                                ui.end_row();
+                                if let Some((over, l)) = price.long {
+                                    ui.label(
+                                        RichText::new(format!("  prompts over {}", count(over)))
+                                            .small()
+                                            .weak(),
+                                    );
+                                    for v in [l.input, l.cache_write, l.cache_read, l.output] {
+                                        ui.label(RichText::new(format!("${v}")).small().weak());
+                                    }
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+        });
+    }
+}
+
+/// One project's card: its totals, then a row per session. Returns the clicked session.
+fn project_ui(ui: &mut egui::Ui, pu: &ProjectUsage) -> Option<SessionFilter> {
+    let p = pal(ui);
+    let mut clicked = None;
+    let name = pu
+        .project
+        .clone()
+        .unwrap_or_else(|| "Project not recorded".into());
+    let id = ui.make_persistent_id(("usage-project", &name));
+    theme::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        let head = ui.horizontal(|ui| {
+            state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            let title = ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        if pu.project.is_some() { "📁 " } else { "" }.to_string() + &name,
+                    )
+                    .strong()
+                    .color(p.strong),
+                )
+                .truncate()
+                .sense(egui::Sense::click()),
+            );
+            if pu.project.is_none() {
+                title
+                    .clone()
+                    .on_hover_text("Captures made before PromptScope recorded the project folder");
+            }
+            if title.clicked() {
+                state.toggle(ui);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                badge(ui, money(pu.cost), p.accent);
+                ui.label(
+                    RichText::new(format!(
+                        "{} session{} · {} calls · {} tokens",
+                        pu.sessions.len(),
+                        if pu.sessions.len() == 1 { "" } else { "s" },
+                        pu.calls,
+                        count(pu.tokens.total())
+                    ))
+                    .color(p.muted),
+                );
+            });
+        });
+        let _ = head;
+        state.show_body_unindented(ui, |ui| {
+            ui.add_space(4.0);
+            if !pu.unpriced.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "No price for {}: their tokens are counted, not their cost. Add a price with Prices….",
+                        pu.unpriced.join(", ")
+                    ))
+                    .small()
+                    .color(p.warn),
+                );
+            }
+            clicked = sessions_table(ui, pu);
+        });
+    });
+    clicked
+}
+
+const COLS: [(&str, f32); 10] = [
+    ("STARTED", 104.0),
+    ("LENGTH", 66.0),
+    ("FROM", 76.0),
+    ("MODEL", 200.0),
+    ("CALLS", 48.0),
+    ("INPUT", 62.0),
+    ("C. WRITE", 72.0),
+    ("C. READ", 72.0),
+    ("OUTPUT", 64.0),
+    ("COST", 70.0),
+];
+
+fn sessions_table(ui: &mut egui::Ui, pu: &ProjectUsage) -> Option<SessionFilter> {
+    let p = pal(ui);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    // Narrow windows squeeze the model column first.
+    let fixed: f32 = COLS.iter().map(|(_, w)| w).sum::<f32>() - COLS[3].1 + 20.0;
+    let model_w = (ui.available_width() - fixed).clamp(110.0, 260.0);
+    let cells = |rect: egui::Rect| -> Vec<egui::Rect> {
+        let mut x = rect.left() + 10.0;
+        COLS.iter()
+            .enumerate()
+            .map(|(i, (_, w))| {
+                let w = if i == 3 { model_w } else { *w };
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(x, rect.top()),
+                    egui::pos2((x + w - 8.0).min(rect.right()), rect.bottom()),
+                );
+                x += w;
+                r
+            })
+            .collect()
+    };
+    let (head, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
+    for (cell, (name, _)) in cells(head).into_iter().zip(COLS) {
+        ui.painter_at(cell).text(
+            cell.left_center(),
+            egui::Align2::LEFT_CENTER,
+            name,
+            small.clone(),
+            p.muted,
+        );
+    }
+    ui.painter().hline(
+        head.x_range(),
+        head.bottom() + 2.0,
+        Stroke::new(1.0, p.border),
+    );
+    ui.add_space(4.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+
+    let mut clicked = None;
+    for (n, s) in pu.sessions.iter().enumerate() {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+        let fill = if resp.hovered() {
+            theme::mix(p.surface, p.accent, 0.10)
+        } else if n % 2 == 0 {
+            theme::mix(p.surface, p.raised, 0.7)
+        } else {
+            p.surface
+        };
+        ui.painter().rect_filled(rect, 5, fill);
+        let c = cells(rect);
+        let text = |cell: egui::Rect, s: String, f: &egui::FontId, color| {
+            ui.painter_at(cell).text(
+                cell.left_center(),
+                egui::Align2::LEFT_CENTER,
+                s,
+                f.clone(),
+                color,
+            );
+        };
+        let t = s.tokens;
+        text(c[0], when(s.start), &mono, p.text);
+        text(c[1], duration(s), &mono, p.muted);
+        let from_color = if s.agent == "sandbox" {
+            p.teal
+        } else {
+            p.slate
+        };
+        text(c[2], agent_label(&s.agent), &font, from_color);
+        let models = match s.models.as_slice() {
+            [one] => short_model(one),
+            [first, rest @ ..] => format!("{} +{}", short_model(first), rest.len()),
+            [] => "?".into(),
+        };
+        text(c[3], models, &font, p.accent);
+        text(c[4], s.calls.to_string(), &mono, p.text);
+        text(c[5], count(t.input), &mono, p.text);
+        text(c[6], count(t.cache_write), &mono, p.muted);
+        text(c[7], count(t.cache_read), &mono, p.muted);
+        text(c[8], count(t.output), &mono, p.text);
+        let cost = if s.unpriced.len() == s.models.len() {
+            "–".to_string()
+        } else if s.unpriced.is_empty() {
+            money(s.cost)
+        } else {
+            format!("{}+", money(s.cost))
+        };
+        text(c[9], cost, &mono, p.strong);
+        let short = if s.agent_id {
+            format!("Session {}", s.key.chars().take(8).collect::<String>())
+        } else {
+            format!("Session from {}", when(s.start))
+        };
+        let tip = format!(
+            "{}\nModels: {}\n{} input · {} cache write · {} cache read · {} output\nClick to see its requests",
+            if s.agent_id {
+                format!("Session id {}", s.key)
+            } else {
+                "No session id from the agent: calls less than 30 min apart".to_string()
+            },
+            s.models.join(", "),
+            t.input,
+            t.cache_write,
+            t.cache_read,
+            t.output,
+        );
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            clicked = Some(SessionFilter {
+                label: short,
+                bases: s.bases.iter().cloned().collect(),
+            });
+        }
+    }
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn periods_start_in_the_past() {
+        let now = Utc::now();
+        for i in 0..3 {
+            assert!(since(i).unwrap() <= now);
+        }
+        assert!(since(1).unwrap() < since(0).unwrap() || since(0).unwrap() <= now);
+        assert_eq!(since(3), None);
+        assert_eq!(short_model("claude-haiku-4-5-20251001"), "claude-haiku-4-5");
+        assert_eq!(short_model("gpt-5-mini"), "gpt-5-mini");
+    }
+}

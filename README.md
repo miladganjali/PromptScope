@@ -42,7 +42,17 @@ Run `promptscope` with no arguments, or double-click it.
 1. Under **Where does the agent run?** (top left), choose **In the sandbox** (see [Sandbox](#sandbox-docker)) or **On this computer**. Numbered steps follow.
 2. **On this computer:** in step 1, choose your agent, how you sign in, and a **project folder**. In step 2, press **Start logging**. In step 3, press **Launch agent in project folder**, or copy the PowerShell or bash command shown and run it yourself.
 3. Use your agent. Each model call appears in **Requests** on the right. Click a row, or use ↑ and ↓, to see its system prompt, tools, messages, response, token usage and headers. The **From** column says whether it came from the sandbox or this computer. Captures from earlier runs in the same log folder are listed too.
-4. Things you set once are under **⚙ Settings** in the header: port, log folder (default: your app-data folder), **company proxy** (*Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file, *Manual* takes a URL such as `http://user:password@proxy:8080`, *Off* connects directly) and **Reset sandbox**.
+4. Things you set once are under **⚙ Settings** in the header: port, log folder (default: your app-data folder), **company proxy** (*Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file, *Manual* takes a URL such as `http://user:password@proxy:8080`, *Off* connects directly), **Prices** and **Reset sandbox**.
+
+### Usage and cost
+
+The **Usage** tab, next to **Requests**, adds up the tokens of every captured call, per project and per session, for **Today**, **7 days**, **30 days** or **All**:
+
+- **Project** is the project folder the sandbox or the logging was started with. Captures made before PromptScope recorded it are listed under *Project not recorded*.
+- **Session** is the agent's own session id when it sends one (Claude Code does). For other agents, calls less than 30 minutes apart count as one session.
+- Each session shows its input, cache write, cache read and output tokens, and the **cost**. Click a session to see its requests; the ✕ on the session button in Requests shows every request again.
+
+> **The cost is an estimate at the provider's API list price**, built in from the Anthropic, OpenAI and Google price pages on 2026-12-10. If you sign in with a subscription such as Claude Pro or ChatGPT Plus, you are not billed per token, so the figure shows what the same work would cost on the API. Prices change: to set your own, or add a model PromptScope does not know, open **Prices…** in the Usage tab (or **⚙ Settings → Prices**). Your prices are saved as `prices` in the settings file and win over the built-in ones. A model with no price has its tokens counted, and its cost shown as "–".
 
 ## Use the command line
 
@@ -54,6 +64,7 @@ promptscope run --company-proxy off
 promptscope run --force                            # ask the setup questions again
 promptscope agents                                 # list agents and provider ids
 promptscope render path\to\capture.md              # print a capture's Markdown again
+promptscope usage --days 7 --sessions              # tokens and API-price cost per project and session
 ```
 
 `promptscope run` prints the command to start your agent, then one line per call:

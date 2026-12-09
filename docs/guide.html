@@ -51,6 +51,7 @@
         <li><a href="#build">Build from source</a></li>
         <li><a href="#linux">Linux libraries</a></li>
         <li><a href="#window">Use the window</a></li>
+        <li><a href="#usage">Usage and cost</a></li>
         <li><a href="#cli">Use the command line</a></li>
         <li><a href="#options">Options</a></li>
         <li><a href="#releasing">Releasing</a></li>
@@ -102,9 +103,19 @@
       <ul>
         <li><strong>Port</strong> and <strong>log folder</strong>. The default log folder is your app-data folder.</li>
         <li><strong>Company proxy</strong>: <em>Auto</em> uses <code>HTTPS_PROXY</code> / <code>HTTP_PROXY</code> / <code>NO_PROXY</code> from your environment or a <code>.env</code> file. <em>Manual</em> takes a URL such as <code>http://user:password@proxy:8080</code>. <em>Off</em> always connects directly.</li>
+        <li><strong>Prices</strong> for the Usage tab (below).</li>
         <li><strong>Reset sandbox</strong>, and a link to the settings file.</li>
       </ul>
       <p>The header shows what is running: logging, the sandbox, or nothing.</p>
+
+      <h2 id="usage">Usage and cost<a class="anchor" href="#usage" aria-label="Link to Usage and cost">#</a></h2>
+      <p>The <strong>Usage</strong> tab, next to <strong>Requests</strong>, adds up the tokens of every captured call, per project and per session, for <strong>Today</strong>, <strong>7 days</strong>, <strong>30 days</strong> or <strong>All</strong>.</p>
+      <ul>
+        <li><strong>Project</strong> is the project folder the sandbox or the logging was started with. Older captures, made before it was recorded, are under <em>Project not recorded</em>.</li>
+        <li><strong>Session</strong> is the agent's own session id when it sends one (Claude Code does). For other agents, calls less than 30 minutes apart count as one session.</li>
+        <li>Each session shows its input, cache write, cache read and output tokens and its <strong>cost</strong>. Click a session to see only its requests; the <strong>✕</strong> on the session button shows every request again.</li>
+      </ul>
+      <div class="callout warn"><p><strong>The cost is an estimate at the provider's API list price</strong>, taken from the Anthropic, OpenAI and Google price pages on 2026-12-10. With a subscription such as Claude Pro or ChatGPT Plus you are not billed per token, so the figure shows what the same work would cost on the API. To set your own prices, or add a model PromptScope does not know, open <strong>Prices…</strong> in the Usage tab. Your prices are saved as <code>prices</code> in the settings file and win over the built-in ones. A model with no price has its tokens counted and its cost shown as "–".</p></div>
 
       <h2 id="cli">Use the command line<a class="anchor" href="#cli" aria-label="Link to Use the command line">#</a></h2>
       <div class="code"><div class="code-head"><span class="code-lang">powershell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope run                <span class="c-cmt"># asks which agent the first time, then remembers</span>
@@ -113,7 +124,8 @@ promptscope run --company-proxy http://proxy.mycompany.com:8080
 promptscope run --company-proxy off
 promptscope run --force        <span class="c-cmt"># ask the setup questions again</span>
 promptscope agents             <span class="c-cmt"># list agents and provider ids</span>
-promptscope render path\to\capture.md   <span class="c-cmt"># print a capture's Markdown again</span></pre></div>
+promptscope render path\to\capture.md   <span class="c-cmt"># print a capture's Markdown again</span>
+promptscope usage --days 7 --sessions   <span class="c-cmt"># tokens and API-price cost per project and session</span></pre></div>
       <p><code>promptscope run</code> prints the command to start your agent, then one line per call:</p>
       <div class="code"><div class="code-head"><span class="code-lang">output</span><button class="copy-btn" type="button">Copy</button></div><pre>● POST /v1/messages → 200 (3140 ms)  45708 in / 4 out  D:\logs\2026-12-06T21-11-14-587_claude-code.md</pre></div>
       <p>Press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop. The window and the command line share the same saved settings.</p>

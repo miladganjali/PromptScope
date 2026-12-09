@@ -19,6 +19,7 @@ pub struct Plan {
     pub proxy_base: String,
     pub log_dir: PathBuf,
     pub port: u16,
+    pub project: Option<PathBuf>,
 }
 
 impl Plan {
@@ -29,6 +30,7 @@ impl Plan {
             log_dir: self.log_dir.clone(),
             company_proxy: self.company_proxy.clone(),
             port: self.port,
+            project: self.project.clone(),
         }
     }
 
@@ -68,5 +70,6 @@ pub fn plan(settings: &Settings, env: &EnvMap) -> Result<Plan> {
         proxy_base,
         log_dir: settings.log_dir(),
         port: settings.port,
+        project: settings.project_dir.clone(),
     })
 }

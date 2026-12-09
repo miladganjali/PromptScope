@@ -38,6 +38,8 @@ pub struct Settings {
     /// The window shows the sandbox steps (the default) or those for an agent on this
     /// computer.
     pub run_in_sandbox: bool,
+    /// Prices that win over the built-in ones, for the usage totals.
+    pub prices: Vec<crate::prices::PriceOverride>,
 }
 
 impl Default for Settings {
@@ -58,6 +60,7 @@ impl Default for Settings {
             clipboard_auto_sync: false,
             containers: Default::default(),
             run_in_sandbox: true,
+            prices: vec![],
         }
     }
 }

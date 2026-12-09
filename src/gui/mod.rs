@@ -4,6 +4,7 @@
 mod containers_ui;
 mod sandbox_ui;
 mod theme;
+mod usage_ui;
 mod viewer;
 
 use std::path::PathBuf;
@@ -73,6 +74,13 @@ const LINUX_HINT: &str = "\n\nThe window needs these system libraries:\n  \
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 const LINUX_HINT: &str = "";
 
+/// What the right side shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Requests,
+    Usage,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProxyMode {
     Auto,
@@ -80,6 +88,8 @@ enum ProxyMode {
     Off,
 }
 
+// Almost every row is a capture, so boxing them would only add indirection.
+#[allow(clippy::large_enum_variant)]
 enum Row {
     Capture(Meta),
     Note {
@@ -140,6 +150,11 @@ struct App {
     icon: Option<egui::TextureHandle>,
     sandbox: sandbox_ui::SandboxState,
     show_settings: bool,
+    /// Open the Prices section the next time the Settings window opens.
+    show_prices: bool,
+    tab: Tab,
+    usage: usage_ui::UsageState,
+    session_filter: Option<usage_ui::SessionFilter>,
 }
 
 impl App {
@@ -175,6 +190,10 @@ impl App {
             message: None,
             sandbox: Default::default(),
             show_settings: false,
+            show_prices: false,
+            tab: Tab::Requests,
+            usage: Default::default(),
+            session_filter: None,
             icon: eframe::icon_data::from_png_bytes(ICON_PNG).ok().map(|i| {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [i.width as usize, i.height as usize],
@@ -669,6 +688,18 @@ impl App {
                 self.sandbox_settings_ui(ui);
 
                 ui.add_space(10.0);
+                let prices = egui::CollapsingHeader::new(
+                    RichText::new("PRICES").small().strong().color(p.muted),
+                )
+                .id_salt("settings-prices");
+                let prices = if std::mem::take(&mut self.show_prices) {
+                    prices.open(Some(true))
+                } else {
+                    prices
+                };
+                prices.show(ui, |ui| self.prices_settings_ui(ui));
+
+                ui.add_space(10.0);
                 section_title(ui, "Settings file");
                 ui.label(
                     RichText::new("Extra sandbox packages (extra_packages) and hosts the sandbox reaches without decryption (passthrough_hosts) are set in the settings file.")
@@ -846,11 +877,26 @@ impl App {
         let p = pal(ui);
         ui.horizontal(|ui| {
             let n = self.capture_count();
-            section_title(ui, "Requests");
-            badge(ui, format!("{n} captured"), p.accent);
+            self.tabs_ui(ui);
             ui.add_space(6.0);
-            ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping")
-                .on_hover_text("Token counts and other calls that are not logged");
+            match &self.session_filter {
+                Some(f) => {
+                    badge(ui, format!("{} of {n}", f.bases.len()), p.accent);
+                    if ui
+                        .button(format!("{}  ✕", f.label))
+                        .on_hover_text("Show every request again")
+                        .clicked()
+                    {
+                        self.session_filter = None;
+                    }
+                }
+                None => {
+                    badge(ui, format!("{n} captured"), p.accent);
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping")
+                        .on_hover_text("Token counts and other calls that are not logged");
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Open log folder").clicked() {
                     let _ = std::fs::create_dir_all(&dir);
@@ -935,7 +981,11 @@ impl App {
                 .rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| matches!(r, Row::Capture(_)))
+                .filter(|(_, r)| match (r, &self.session_filter) {
+                    (Row::Capture(m), Some(f)) => f.bases.contains(&m.base),
+                    (Row::Capture(_), None) => true,
+                    _ => false,
+                })
                 .map(|(i, _)| i)
                 .collect();
             let next = match self
@@ -967,7 +1017,14 @@ impl App {
                 }
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let mut stripe = false;
+                let filter = self.session_filter.as_ref();
                 for (i, row) in self.rows.iter().enumerate() {
+                    if let Some(f) = filter {
+                        match row {
+                            Row::Capture(m) if f.bases.contains(&m.base) => {}
+                            _ => continue,
+                        }
+                    }
                     if let Row::Note {
                         kind: NoteKind::Housekeeping,
                         ..
@@ -1172,6 +1229,13 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(12))
             .show(ui, |ui| {
+                if self.tab == Tab::Usage {
+                    theme::card(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.usage_ui(ui);
+                    });
+                    return;
+                }
                 let h = ui.available_height();
                 egui::Panel::top("requests")
                     .resizable(true)

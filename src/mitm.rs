@@ -217,6 +217,8 @@ pub struct InterceptConfig {
     pub also_listen: Vec<IpAddr>,
     /// The project-containers MCP server's project, when there is a project folder.
     pub containers: Option<crate::mcp::Setup>,
+    /// The project folder mounted as /workspace, recorded with each capture.
+    pub project: Option<PathBuf>,
 }
 
 struct State {
@@ -252,6 +254,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
     let shared = Shared::new(
         "sandbox",
         cfg.log_dir.clone(),
+        cfg.project.clone(),
         cfg.company_proxy.as_deref(),
         sink,
         true,

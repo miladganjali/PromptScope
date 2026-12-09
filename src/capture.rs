@@ -34,6 +34,13 @@ pub struct Meta {
     pub request_bytes: usize,
     /// Redacted.
     pub request_headers: Vec<(String, String)>,
+    /// The project folder the run was started with (none in captures made before it was
+    /// recorded).
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The response's usage object as the provider sent it: token counts only.
+    #[serde(default)]
+    pub usage: Option<serde_json::Value>,
 }
 
 impl Meta {
@@ -66,7 +73,12 @@ fn claim_base(dir: &Path, agent: &str, at: DateTime<Utc>) -> Result<(String, std
 }
 
 /// Write the four files for one call. Headers (and so API keys) never go into the .txt files.
-pub fn write_capture(dir: &Path, c: &Capture, format: WireFormat) -> Result<Meta> {
+pub fn write_capture(
+    dir: &Path,
+    c: &Capture,
+    format: WireFormat,
+    project: Option<&Path>,
+) -> Result<Meta> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let n = render::normalise_capture(c, format);
     let md = render::markdown::render_normalised(c, format, &n);
@@ -105,6 +117,8 @@ pub fn write_capture(dir: &Path, c: &Capture, format: WireFormat) -> Result<Meta
             .into_iter()
             .filter(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"))
             .collect(),
+        project: project.map(|p| p.display().to_string()),
+        usage: n.response.usage.clone(),
     };
     std::fs::write(
         dir.join(format!("{base}.meta.json")),

@@ -771,6 +771,7 @@ pub fn intercept_config(
         token: token.to_string(),
         passthrough: settings.passthrough_hosts.clone(),
         also_listen: engine_gateway().into_iter().collect(),
+        project: settings.project_dir.clone(),
         containers: settings.project_dir.clone().map(|dir| {
             let project = dir.clone();
             crate::mcp::Setup {

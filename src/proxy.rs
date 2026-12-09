@@ -50,6 +50,8 @@ pub struct ProxyConfig {
     pub company_proxy: Option<String>,
     /// Port to listen on, on 127.0.0.1. 0 picks a free port.
     pub port: u16,
+    /// The project folder, recorded with each capture for the usage totals.
+    pub project: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +127,7 @@ impl BurstGuard {
 pub(crate) struct Shared {
     agent: String,
     log_dir: PathBuf,
+    project: Option<PathBuf>,
     client: reqwest::Client,
     sink: EventSink,
     guard: Mutex<BurstGuard>,
@@ -136,6 +139,7 @@ impl Shared {
     pub(crate) fn new(
         agent: &str,
         log_dir: PathBuf,
+        project: Option<PathBuf>,
         company_proxy: Option<&str>,
         sink: EventSink,
         full_url: bool,
@@ -146,6 +150,7 @@ impl Shared {
         Ok(Arc::new(Self {
             agent: agent.to_string(),
             log_dir,
+            project,
             client,
             sink,
             guard: Mutex::new(BurstGuard::new(BURST_THRESHOLD, BURST_WINDOW)),
@@ -201,6 +206,7 @@ pub async fn start(cfg: ProxyConfig, sink: EventSink) -> Result<ProxyHandle> {
     let shared = Shared::new(
         &cfg.agent,
         cfg.log_dir.clone(),
+        cfg.project.clone(),
         cfg.company_proxy.as_deref(),
         sink,
         false,
@@ -432,7 +438,7 @@ fn on_complete(st: &Shared, c: Capture) {
         Burst::Suppress => return,
     }
 
-    match write_capture(&st.log_dir, &c, format) {
+    match write_capture(&st.log_dir, &c, format, st.project.as_deref()) {
         Ok(meta) => (st.sink)(ProxyEvent::Captured(meta)),
         Err(e) => (st.sink)(ProxyEvent::WriteError {
             at: Utc::now(),

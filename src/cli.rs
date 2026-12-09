@@ -37,6 +37,8 @@ pub enum Cmd {
     Agents,
     /// Print the Markdown for a capture again (give any of its files).
     Render { file: PathBuf },
+    /// Tokens and API-equivalent cost per project (and per session with --sessions).
+    Usage(UsageArgs),
     /// Run agents in a Docker sandbox whose traffic all goes through PromptScope.
     Sandbox {
         #[command(subcommand)]
@@ -179,6 +181,111 @@ pub fn list_agents() {
             }
         }
     }
+}
+
+#[derive(Args)]
+pub struct UsageArgs {
+    /// Only the last N days (default: every capture).
+    #[arg(long)]
+    pub days: Option<i64>,
+    /// Only projects whose folder contains this text.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// List each session too.
+    #[arg(long)]
+    pub sessions: bool,
+    /// Read captures from this folder instead of the configured log folder.
+    #[arg(long)]
+    pub logs: Option<PathBuf>,
+}
+
+pub fn usage(args: UsageArgs) -> Result<()> {
+    use crate::usage::{count, load_calls, money, summarize};
+    let settings = Settings::load();
+    let dir = args.logs.unwrap_or_else(|| settings.log_dir());
+    let since = args
+        .days
+        .map(|d| chrono::Utc::now() - chrono::Duration::days(d));
+    let prices = crate::prices::Prices::new(&settings.prices);
+    let mut projects = summarize(&load_calls(&dir), since, &prices);
+    if let Some(f) = &args.project {
+        let f = f.to_lowercase();
+        projects.retain(|p| {
+            p.project
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains(&f))
+        });
+    }
+    if projects.is_empty() {
+        println!("No model calls in {}.", dir.display());
+        return Ok(());
+    }
+    let row = |name: &str, calls: String, t: &crate::usage::Tokens, cost: String| {
+        println!(
+            "{name:<44} {calls:>6} {:>9} {:>9} {:>9} {:>9} {cost:>10}",
+            count(t.input),
+            count(t.cache_write),
+            count(t.cache_read),
+            count(t.output),
+        );
+    };
+    println!(
+        "{:<44} {:>6} {:>9} {:>9} {:>9} {:>9} {:>10}",
+        "PROJECT / SESSION", "CALLS", "INPUT", "C.WRITE", "C.READ", "OUTPUT", "COST"
+    );
+    let mut total = crate::usage::Tokens::default();
+    let mut total_cost = 0.0;
+    for p in &projects {
+        let name = p
+            .project
+            .clone()
+            .unwrap_or_else(|| "(project not recorded)".into());
+        row(&name, p.calls.to_string(), &p.tokens, money(p.cost));
+        if args.sessions {
+            for s in &p.sessions {
+                let start = s
+                    .start
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let id: String = if s.agent_id {
+                    s.key.chars().take(8).collect()
+                } else {
+                    "no id".into()
+                };
+                row(
+                    &format!("  {start}  {id}  {}", s.agent),
+                    s.calls.to_string(),
+                    &s.tokens,
+                    money(s.cost),
+                );
+            }
+        }
+        total.add(p.tokens);
+        total_cost += p.cost;
+        if !p.unpriced.is_empty() {
+            println!(
+                "  no price for {} (tokens counted, cost not)",
+                p.unpriced.join(", ")
+            );
+        }
+    }
+    row(
+        "TOTAL",
+        projects.iter().map(|p| p.calls).sum::<usize>().to_string(),
+        &total,
+        money(total_cost),
+    );
+    println!(
+        "
+Cost is what these tokens would cost at the provider's API list price ({}).
+A subscription such as Claude Pro is billed differently. Change prices in the settings file (prices).",
+        crate::prices::AS_OF
+    );
+    Ok(())
 }
 
 pub fn render_file(file: PathBuf) -> Result<()> {
