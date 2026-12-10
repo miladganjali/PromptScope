@@ -373,7 +373,7 @@ impl App {
         )
     }
 
-    /// The sandbox's three steps: project folder, start, use the desktop.
+    /// The sandbox's four steps: project folder, kind of sandbox, start, work in it.
     pub(super) fn sandbox_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let busy = self.sandbox.busy.is_some();
@@ -406,43 +406,90 @@ impl App {
             );
         }
 
-        // Which sandbox
+        // 2. Which sandbox
         ui.add_space(10.0);
         let kind = self.settings.image_spec().kind;
+        theme::step(ui, 2, "Choose the sandbox", true);
+        let can_switch = !running && !busy;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Sandbox").small().strong().color(p.muted));
-            ui.add_enabled_ui(!running && !busy, |ui| {
-                for k in [sb::SandboxKind::Terminal, sb::SandboxKind::Desktop] {
-                    let hint = match k {
-                        sb::SandboxKind::Terminal => "bash and the CLI agents (Claude Code, Codex, Gemini, Copilot, opencode). Smaller and quicker to set up. Copy and paste of text and screenshots still works.",
-                        sb::SandboxKind::Desktop => "A Linux desktop in your browser with Firefox and VS Code, plus everything in Terminal only.",
-                    };
-                    if ui
-                        .selectable_label(kind == k, k.label())
-                        .on_hover_text(hint)
-                        .on_disabled_hover_text("Stop the sandbox to switch. Nothing is deleted.")
-                        .clicked()
-                        && kind != k
-                    {
-                        self.settings.sandbox_kind = Some(k);
-                        self.save();
-                        self.sandbox.checked = None; // the other kind may need setting up
-                        self.sandbox.message = Some((
-                            false,
-                            format!(
-                                "Switched to {}. Your project, sign-ins and the other image are kept.",
-                                k.label()
-                            ),
-                        ));
-                    }
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let w = (ui.available_width() - 8.0) / 2.0;
+            for k in [sb::SandboxKind::Terminal, sb::SandboxKind::Desktop] {
+                let (icon, line, hint) = match k {
+                    sb::SandboxKind::Terminal => (
+                        "⌨",
+                        "CLI agents in a terminal · smaller",
+                        "bash and the CLI agents (Claude Code, Codex, Gemini, Copilot, opencode). Smaller and quicker to set up. Copy and paste of text and screenshots still works.",
+                    ),
+                    sb::SandboxKind::Desktop => (
+                        "🖥",
+                        "Linux desktop with VS Code, Firefox",
+                        "A Linux desktop in your browser with Firefox and VS Code, plus everything in Terminal only.",
+                    ),
+                };
+                let chosen = kind == k;
+                let mut text = egui::text::LayoutJob::default();
+                let (title_color, line_color) = if chosen {
+                    (p.on_accent, p.on_accent)
+                } else {
+                    (p.strong, p.muted)
+                };
+                text.append(
+                    &format!("{icon}  {}\n", k.label()),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(14.0),
+                        color: title_color,
+                        ..Default::default()
+                    },
+                );
+                text.append(
+                    line,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::proportional(11.0),
+                        color: line_color,
+                        ..Default::default()
+                    },
+                );
+                let button = egui::Button::new(text)
+                    .min_size(egui::vec2(w, 50.0))
+                    .corner_radius(8);
+                let button = if chosen {
+                    button.fill(p.accent).stroke(egui::Stroke::NONE)
+                } else {
+                    button.stroke(egui::Stroke::new(1.0, p.accent))
+                };
+                let resp = ui
+                    .add_enabled(can_switch, button)
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("Stop the sandbox to switch. Nothing is deleted.");
+                if resp.clicked() && !chosen {
+                    self.settings.sandbox_kind = Some(k);
+                    self.save();
+                    self.sandbox.checked = None; // the other kind may need setting up
+                    self.sandbox.message = Some((
+                        false,
+                        format!(
+                            "Switched to {}. Your project, sign-ins and the other image are kept.",
+                            k.label()
+                        ),
+                    ));
                 }
-            });
+            }
         });
+        if running {
+            ui.label(
+                RichText::new("Stop the sandbox to switch. Nothing is deleted.")
+                    .small()
+                    .weak(),
+            );
+        }
 
-        // 2. Start
-        ui.add_space(6.0);
+        // 3. Start
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            theme::step(ui, 2, "Start the sandbox", running);
+            theme::step(ui, 3, "Start the sandbox", running);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (text, color) = self.sandbox_badge(&p);
                 badge(ui, text, color);
@@ -554,7 +601,7 @@ impl App {
 
         // 3. Use it
         ui.add_space(10.0);
-        theme::step(ui, 3, "Work in the sandbox", false);
+        theme::step(ui, 4, "Work in the sandbox", false);
         if !running {
             let text = match kind {
                 sb::SandboxKind::Terminal => {

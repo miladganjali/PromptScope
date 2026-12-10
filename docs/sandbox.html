@@ -85,7 +85,7 @@
       <p>If your project runs as a Docker Compose stack, agents in the sandbox can manage it too, without Docker inside the sandbox. See <a href="containers.html">Project containers</a>.</p>
 
       <h2 id="kinds">Terminal or desktop<a class="anchor" href="#kinds" aria-label="Link to Terminal or desktop">#</a></h2>
-      <p>Choose the kind with <strong>Sandbox: Terminal only · Full desktop</strong> in the card, or with <code>promptscope sandbox kind terminal</code> / <code>desktop</code>.</p>
+      <p>Choose the kind in step 2 of the sandbox card, <strong>Choose the sandbox</strong>, or with <code>promptscope sandbox kind terminal</code> / <code>desktop</code>.</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Kind</th><th>What you get</th><th>Image</th></tr></thead>
@@ -104,11 +104,12 @@
       <h2 id="start">Start it<a class="anchor" href="#start" aria-label="Link to Start it">#</a></h2>
       <p>You need <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>, or Docker Engine on Linux, and about 3 GB of disk space for the terminal image, 5 GB for the desktop.</p>
       <ol>
-        <li>In the window, under <strong>Where does the agent run?</strong>, choose <strong>In the sandbox</strong>. Three steps follow.</li>
-        <li><strong>Step 1:</strong> choose a <strong>project folder</strong>, and the kind of sandbox.</li>
-        <li><strong>Step 2:</strong> the first time, click <strong>Set up sandbox image</strong>. PromptScope downloads the base and the open-source agents from GitHub, then installs Claude Code and Copilot (and VS Code for the desktop) from their vendors, then runs your <a href="#build-script">build script</a> if you have one. You only need to do this again after an update, or after changing the script.</li>
+        <li>In the window, under <strong>Where does the agent run?</strong>, choose <strong>In the sandbox</strong>. Four steps follow.</li>
+        <li><strong>Step 1:</strong> choose a <strong>project folder</strong>.</li>
+        <li><strong>Step 2:</strong> choose <strong>Terminal only</strong> or <strong>Full desktop</strong>.</li>
+        <li><strong>Step 3:</strong> the first time, click <strong>Set up sandbox image</strong>. PromptScope downloads the base and the open-source agents from GitHub, then installs Claude Code and Copilot (and VS Code for the desktop) from their vendors, then runs your <a href="#build-script">build script</a> if you have one. You only need to do this again after an update, or after changing the script.</li>
         <li>Click <strong>Start sandbox</strong>. The desktop kind opens in your browser.</li>
-        <li><strong>Step 3:</strong> click <strong>Open terminal</strong> to get a shell in the sandbox (or, in the desktop, open <strong>Agent terminal</strong> there). Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
+        <li><strong>Step 4:</strong> click <strong>Open terminal</strong> to get a shell in the sandbox (or, in the desktop, open <strong>Agent terminal</strong> there). Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
       </ol>
       <p>From the command line:</p>
       <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox kind terminal   # or desktop; nothing is deleted
@@ -129,7 +130,7 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       <p>If the download fails, PromptScope builds the base on your machine instead. <strong>Build it all here instead</strong> (or <code>sandbox build --local</code>) skips the download.</p>
 
       <h2 id="clipboard">Copy and paste<a class="anchor" href="#clipboard" aria-label="Link to Copy and paste">#</a></h2>
-      <p>A terminal can't receive pictures, and the desktop in the browser can't either and mangles text outside Latin-1. Use the <strong>Clipboard</strong> buttons in step 3 instead, in either kind:</p>
+      <p>A terminal can't receive pictures, and the desktop in the browser can't either and mangles text outside Latin-1. Use the <strong>Clipboard</strong> buttons in step 4 instead, in either kind:</p>
       <ul>
         <li><strong>Send clipboard</strong> puts the text or screenshot you copied (for example with Win+Shift+S) on the sandbox's clipboard. Press Ctrl+V in the sandbox. Claude Code pastes pictures with Ctrl+V too. Pictures are also saved in <code>~/Pictures/Clipboard</code>, so you can give an agent the file's path.</li>
         <li><strong>Get clipboard</strong> copies what is on the sandbox's clipboard to your machine.</li>
