@@ -1,0 +1,890 @@
+//! The MCP server that lets agents in the sandbox manage the project's Docker Compose
+//! containers, without Docker inside the sandbox and without the Docker socket.
+//!
+//! Agents reach it at `http://127.0.0.1:3128/mcp` inside the sandbox: the relay there adds
+//! the token and passes the request to the intercept proxy (`mitm.rs`), which hands it here.
+//! It speaks MCP's Streamable HTTP transport with plain JSON responses. Every tool works on
+//! the one compose project of the project folder, never on Docker in general; `compose.rs`
+//! checks and approves what `up` and `build` run.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, Request, Response, StatusCode, header};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::compose::{self, Config, Project, ProjectContainers};
+use crate::proxy::{EventSink, ProxyEvent};
+
+/// The address agents in the sandbox use.
+pub const URL: &str = "http://127.0.0.1:3128/mcp";
+const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Where tool calls are kept, in the log folder, so the list shows them after a restart.
+pub const CALLS_FILE: &str = "container-calls.jsonl";
+
+const INSTRUCTIONS: &str = "These tools manage this project's Docker Compose containers, which run on the \
+user's computer, outside this sandbox. Use containers_status first. Calls that \
+take longer than about 40 seconds (pulling images, building, long commands) go on in the background: \
+then call job_status to see how they ended, and never start them again meanwhile. Services are reached from the sandbox \
+by their service name (for example http://web:80 or db:5432). `up` and `build` need the user's approval in \
+PromptScope whenever the compose configuration changed; if a call says it is waiting for approval, ask the \
+user to approve it and try again. The user may also have PromptScope refuse settings that give containers \
+power over the host (privileged mode, host networking, the Docker socket, files outside the project).";
+
+/// Where the server finds the project and its current settings (read on every call, so a
+/// change in PromptScope applies at once).
+#[derive(Clone)]
+pub struct Setup {
+    pub project_dir: PathBuf,
+    pub load: Arc<dyn Fn() -> ProjectContainers + Send + Sync>,
+}
+
+pub struct Server {
+    setup: Setup,
+    sink: EventSink,
+    log_dir: PathBuf,
+    /// The call that changes the stack, while it runs: only one at a time, so a retry
+    /// cannot run `docker compose up` twice at once.
+    running: std::sync::Mutex<Option<Running>>,
+    /// How the last call that went on in the background ended, for `job_status`.
+    finished: std::sync::Mutex<Option<Finished>>,
+}
+
+struct Running {
+    tool: String,
+    args: String,
+    started: std::time::Instant,
+}
+
+struct Finished {
+    tool: String,
+    args: String,
+    result: ToolResult,
+    at: std::time::Instant,
+}
+
+/// MCP clients give up on a call after about a minute, so a call answers within this
+/// time and keeps going in the background if it needs longer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(40);
+
+/// Tools that only read, so they run even while another call changes the stack.
+fn reads_only(tool: &str) -> bool {
+    matches!(
+        tool,
+        "containers_status" | "container_logs" | "compose_config" | "job_status"
+    )
+}
+
+fn ago(t: std::time::Instant) -> String {
+    let s = t.elapsed().as_secs();
+    if s < 90 {
+        format!("{s} seconds")
+    } else {
+        format!("{} minutes", s / 60)
+    }
+}
+
+/// One tool call, as the list shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Call {
+    pub at: DateTime<Utc>,
+    pub tool: String,
+    pub args: String,
+    pub ok: bool,
+    /// The first line of the result.
+    pub result: String,
+}
+
+impl Call {
+    pub fn text(&self) -> String {
+        let args = if self.args.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", self.args)
+        };
+        format!(
+            "agent → containers: {}{args} → {}{}",
+            self.tool,
+            if self.ok { "" } else { "refused/failed: " },
+            self.result
+        )
+    }
+}
+
+/// The tool calls saved in `log_dir`, oldest first.
+pub fn list_calls(log_dir: &Path) -> Vec<Call> {
+    std::fs::read_to_string(log_dir.join(CALLS_FILE))
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a request that reached the intercept proxy is for this server: `/mcp` in origin
+/// form (from the relay) or addressed to the relay itself.
+pub fn is_mcp_request<B>(req: &Request<B>) -> bool {
+    let path = req.uri().path();
+    if path != "/mcp" {
+        return false;
+    }
+    match req.uri().authority() {
+        None => true,
+        Some(a) => matches!(a.host(), "127.0.0.1" | "localhost") && a.port_u16() == Some(3128),
+    }
+}
+
+fn tools() -> Value {
+    let service = json!({"type": "string", "description": "A service name from the compose file"});
+    let optional_service =
+        json!({"type": "string", "description": "A service name; leave out for all services"});
+    json!([
+        {"name": "containers_status",
+         "description": "List the project's compose services and their containers: state, health and ports.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "container_logs",
+         "description": "The latest log lines of a service.",
+         "inputSchema": {"type": "object", "properties": {
+             "service": service,
+             "tail": {"type": "integer", "description": "How many lines (default 200, at most 1000)"},
+             "since": {"type": "string", "description": "Only lines since then, e.g. 10m or 2026-01-02T15:04:05"}},
+           "required": ["service"]}},
+        {"name": "compose_config",
+         "description": "The project's resolved compose configuration (read-only).",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "restart", "description": "Restart a service's containers (or all).",
+         "inputSchema": {"type": "object", "properties": {"service": optional_service}}},
+        {"name": "stop", "description": "Stop a service's containers (or all), keeping them.",
+         "inputSchema": {"type": "object", "properties": {"service": optional_service}}},
+        {"name": "start", "description": "Start stopped containers of a service (or all).",
+         "inputSchema": {"type": "object", "properties": {"service": optional_service}}},
+        {"name": "up",
+         "description": "Create and start the stack (docker compose up -d), or only some services. Needs the user's approval when the compose configuration changed.",
+         "inputSchema": {"type": "object", "properties": {
+             "services": {"type": "array", "items": {"type": "string"}, "description": "Leave out for all services"}}}},
+        {"name": "build",
+         "description": "Rebuild a service's image and recreate its container. Needs the user's approval when the compose configuration changed.",
+         "inputSchema": {"type": "object", "properties": {"service": service}, "required": ["service"]}},
+        {"name": "down",
+         "description": "Stop and remove the stack's containers and networks. Volumes (data) are kept.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "job_status",
+         "description": "How the last long call ended (up, build, exec…), or that it is still running. Calls that take longer than about 40 seconds go on in the background.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "exec",
+         "description": "Run a shell command inside a running service container (sh -c). Only for services the user allowed in PromptScope.",
+         "inputSchema": {"type": "object", "properties": {
+             "service": service,
+             "command": {"type": "string", "description": "The command, run with sh -c"},
+             "timeout_seconds": {"type": "integer", "description": "Stop it after this long (default 600, at most 3600)"}},
+           "required": ["service", "command"]}}
+    ])
+}
+
+type ToolResult = Result<String, String>;
+
+impl Server {
+    pub fn new(setup: Setup, sink: EventSink, log_dir: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            setup,
+            sink,
+            log_dir,
+            running: std::sync::Mutex::new(None),
+            finished: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Answer one HTTP request.
+    pub async fn handle<B>(self: Arc<Self>, req: Request<B>) -> Response<Body>
+    where
+        B: axum::body::HttpBody<Data = axum::body::Bytes> + Send + 'static,
+        B::Error: Into<axum::BoxError>,
+    {
+        if req.method() != Method::POST {
+            let mut r = Response::new(Body::from("PromptScope MCP: POST JSON-RPC messages here"));
+            *r.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+            r.headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+            return r;
+        }
+        let bytes = match axum::body::to_bytes(Body::new(req.into_body()), 4 * 1024 * 1024).await {
+            Ok(b) => b,
+            Err(_) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &rpc_error(Value::Null, -32700, "could not read the request"),
+                );
+            }
+        };
+        let msg: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &rpc_error(Value::Null, -32700, "not JSON"),
+                );
+            }
+        };
+        let reply = match msg {
+            Value::Array(items) => {
+                let mut out = vec![];
+                for m in items {
+                    if let Some(r) = self.clone().message(m).await {
+                        out.push(r);
+                    }
+                }
+                (!out.is_empty()).then_some(Value::Array(out))
+            }
+            m => self.clone().message(m).await,
+        };
+        match reply {
+            Some(r) => json_response(StatusCode::OK, &r),
+            None => {
+                let mut r = Response::new(Body::empty());
+                *r.status_mut() = StatusCode::ACCEPTED;
+                r
+            }
+        }
+    }
+
+    /// Answer one JSON-RPC message; `None` for notifications and responses.
+    pub async fn message(self: Arc<Self>, m: Value) -> Option<Value> {
+        let id = m.get("id").cloned()?;
+        let method = m["method"].as_str().unwrap_or("").to_string();
+        let params = m.get("params").cloned().unwrap_or(Value::Null);
+        Some(match method.as_str() {
+            "initialize" => {
+                let asked = params["protocolVersion"].as_str().unwrap_or("");
+                let version = if PROTOCOLS.contains(&asked) {
+                    asked
+                } else {
+                    PROTOCOLS[1]
+                };
+                rpc_result(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": {"tools": {"listChanged": false}},
+                        "serverInfo": {"name": "promptscope-containers", "title": "PromptScope project containers", "version": env!("CARGO_PKG_VERSION")},
+                        "instructions": INSTRUCTIONS,
+                    }),
+                )
+            }
+            "ping" => rpc_result(id, json!({})),
+            "tools/list" => rpc_result(id, json!({"tools": tools()})),
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or("").to_string();
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let result = self.clone().call_in_time(name, args).await;
+                let (text, is_error) = match result {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                };
+                rpc_result(
+                    id,
+                    json!({"content": [{"type": "text", "text": text}], "isError": is_error}),
+                )
+            }
+            "" => rpc_error(id, -32600, "not a JSON-RPC request"),
+            other => rpc_error(id, -32601, &format!("unknown method {other}")),
+        })
+    }
+
+    /// Run a tool, answering within `ANSWER_WITHIN`: a call that takes longer goes on in
+    /// the background, and `job_status` tells how it ended.
+    async fn call_in_time(self: Arc<Self>, name: String, args: Value) -> ToolResult {
+        if name == "job_status" {
+            let r = self.job_status();
+            self.record(&name, &args, &r);
+            return r;
+        }
+        let exclusive = !reads_only(&name);
+        if exclusive {
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = running.as_ref() {
+                let e = Err(format!(
+                    "`{}` is still running (for {}). Only one call that changes the stack runs at a time: wait, then call job_status to see how it ended. Do not start it again.",
+                    r.tool,
+                    ago(r.started)
+                ));
+                drop(running);
+                self.record(&name, &args, &e);
+                return e;
+            }
+            *running = Some(Running {
+                tool: name.clone(),
+                args: describe_args(&args),
+                started: std::time::Instant::now(),
+            });
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let me = self.clone();
+        let (n, a) = (name.clone(), args.clone());
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.call(&n, &a)))
+                .unwrap_or_else(|_| Err("the tool crashed".into()));
+            me.record(&n, &a, &r);
+            let _ = tx.send(r.clone());
+            if exclusive {
+                *me.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *me.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished {
+                    tool: n,
+                    args: describe_args(&a),
+                    result: r,
+                    at: std::time::Instant::now(),
+                });
+            }
+        });
+        match tokio::time::timeout(ANSWER_WITHIN, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("the tool crashed".into()),
+            Err(_) => Ok(format!(
+                "`{name}` is still running ({} seconds so far; pulling images or building can take minutes). It goes on in the background. Call job_status in a minute to see how it ended. Do not start it again.",
+                ANSWER_WITHIN.as_secs()
+            )),
+        }
+    }
+
+    /// What runs now, or how the last call that went on in the background ended.
+    fn job_status(&self) -> ToolResult {
+        if let Some(r) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let args = if r.args.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", r.args)
+            };
+            return Ok(format!(
+                "`{}`{args} is still running, for {} now. Check again in a minute.",
+                r.tool,
+                ago(r.started)
+            ));
+        }
+        let finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+        match finished.as_ref() {
+            None => Ok("Nothing is running, and nothing ran in the background yet.".into()),
+            Some(f) => {
+                let args = if f.args.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", f.args)
+                };
+                let head = format!("`{}`{args} finished {} ago", f.tool, ago(f.at));
+                match &f.result {
+                    Ok(t) => Ok(format!("{head}:\n{t}")),
+                    Err(e) => Err(format!("{head} and failed:\n{e}")),
+                }
+            }
+        }
+    }
+
+    /// Show the call in PromptScope and keep it in the log folder.
+    fn record(&self, tool: &str, args: &Value, result: &ToolResult) {
+        let (ok, text) = match result {
+            Ok(t) => (true, t),
+            Err(e) => (false, e),
+        };
+        let first = text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        let call = Call {
+            at: Utc::now(),
+            tool: tool.to_string(),
+            args: describe_args(args),
+            ok,
+            result: first.chars().take(200).collect(),
+        };
+        if let Ok(line) = serde_json::to_string(&call) {
+            use std::io::Write;
+            let _ = std::fs::create_dir_all(&self.log_dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.log_dir.join(CALLS_FILE))
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+        (self.sink)(ProxyEvent::ToolCall(call));
+    }
+
+    /// Run a tool. `Err` is shown to the agent as a failed call.
+    pub fn call(&self, name: &str, args: &Value) -> ToolResult {
+        let pc = (self.setup.load)();
+        if !pc.enabled {
+            return Err(
+                "Project containers are turned off in PromptScope (Sandbox → Project containers)."
+                    .into(),
+            );
+        }
+        let dir = &self.setup.project_dir;
+        let project = Project::new(dir, &pc).map_err(|e| format!("{e:#}"))?;
+        let config = || project.config().map_err(|e| format!("{e:#}"));
+        let service_arg = |cfg: &Config, required: bool| -> Result<Option<String>, String> {
+            match args["service"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) if compose::has_service(cfg, s) => Ok(Some(s.to_string())),
+                Some(s) => Err(format!(
+                    "There is no service `{s}`. Services: {}",
+                    cfg.services().join(", ")
+                )),
+                None if required => Err(format!(
+                    "Say which service. Services: {}",
+                    cfg.services().join(", ")
+                )),
+                None => Ok(None),
+            }
+        };
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        match name {
+            "containers_status" => {
+                let cfg = config()?;
+                let out = run(
+                    &project,
+                    &[
+                        "ps",
+                        "--all",
+                        "--format",
+                        "table {{.Service}}\t{{.State}}\t{{.Status}}\t{{.Ports}}",
+                    ],
+                    minutes(1),
+                )?;
+                let joined = self.join(&pc, &cfg);
+                let mut text = format!(
+                    "Project `{}`, services: {}.\n\n",
+                    cfg.name(),
+                    cfg.services().join(", ")
+                );
+                if out.lines().count() <= 1 {
+                    text.push_str("No containers yet: use `up` to start the stack.\n");
+                } else {
+                    text.push_str(&out);
+                    text.push('\n');
+                }
+                text.push_str(&joined);
+                Ok(text)
+            }
+            "container_logs" => {
+                let cfg = config()?;
+                let service = service_arg(&cfg, true)?.unwrap_or_default();
+                let tail = args["tail"]
+                    .as_u64()
+                    .unwrap_or(200)
+                    .clamp(1, 1000)
+                    .to_string();
+                let mut a = vec!["logs", "--no-color", "--tail", &tail];
+                let since = args["since"].as_str().unwrap_or("").trim().to_string();
+                if !since.is_empty() {
+                    if !since
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || ":.-+".contains(c))
+                    {
+                        return Err("`since` must look like 10m or 2026-01-02T15:04:05".into());
+                    }
+                    a.extend(["--since", &since]);
+                }
+                a.push(&service);
+                let out = run(&project, &a, minutes(1))?;
+                Ok(if out.trim().is_empty() {
+                    format!("No log lines from `{service}`.")
+                } else {
+                    out
+                })
+            }
+            "compose_config" => run(&project, &["config", "--no-env-resolution"], minutes(1)),
+            "restart" | "stop" | "start" => {
+                let cfg = config()?;
+                let service = service_arg(&cfg, false)?;
+                let mut a = vec![name];
+                if let Some(s) = &service {
+                    a.push(s);
+                }
+                let out = run(&project, &a, minutes(10))?;
+                let joined = if name == "stop" {
+                    String::new()
+                } else {
+                    self.join(&pc, &cfg)
+                };
+                Ok(format!("{}\n{out}{joined}", done(name, service.as_deref())))
+            }
+            "up" | "build" => {
+                let cfg = config()?;
+                let mut services: Vec<String> = vec![];
+                if name == "build" {
+                    services.extend(service_arg(&cfg, true)?);
+                } else if let Some(list) = args["services"].as_array() {
+                    for s in list.iter().filter_map(Value::as_str) {
+                        if !compose::has_service(&cfg, s) {
+                            return Err(format!(
+                                "There is no service `{s}`. Services: {}",
+                                cfg.services().join(", ")
+                            ));
+                        }
+                        services.push(s.to_string());
+                    }
+                }
+                let checked = compose::check(&cfg, dir);
+                if pc.strict && !checked.risky.is_empty() {
+                    return Err(format!(
+                        "PromptScope will not run this compose configuration: it gives containers power over this computer, and the user has PromptScope refuse that.\n- {}\nRemove these settings from the compose file, or ask the user to turn off \"Refuse risky settings\".",
+                        checked.risky.join("\n- ")
+                    ));
+                }
+                if pc.approved.as_deref() != Some(cfg.hash().as_str()) {
+                    return Err("Waiting for approval: the compose configuration is new or changed since the user approved it. Ask the user to review and approve it in PromptScope (Sandbox → Project containers), then try again.".into());
+                }
+                // Run exactly what was checked: the resolved configuration, not the files,
+                // which may change in between.
+                let resolved = resolved_file(dir, &cfg).map_err(|e| format!("{e:#}"))?;
+                let pinned = Project {
+                    dir: dir.clone(),
+                    files: vec![resolved],
+                };
+                let mut out = String::new();
+                let refs: Vec<&str> = services.iter().map(String::as_str).collect();
+                if name == "build" {
+                    let mut a = vec!["--progress", "quiet", "build"];
+                    a.extend(&refs);
+                    out.push_str(&run(&pinned, &a, minutes(60))?);
+                    out.push('\n');
+                }
+                let mut a = vec!["up", "-d", "--quiet-pull"];
+                a.extend(&refs);
+                out.push_str(&run(&pinned, &a, minutes(60))?);
+                let joined = self.join(&pc, &cfg);
+                Ok(format!(
+                    "{}\n{out}\n{joined}",
+                    done(
+                        name,
+                        services
+                            .first()
+                            .map(String::as_str)
+                            .filter(|_| services.len() == 1)
+                    )
+                ))
+            }
+            "down" => {
+                if let Ok(cfg) = project.config() {
+                    compose::leave_networks(&cfg);
+                }
+                let out = run(&project, &["down"], minutes(10))?;
+                Ok(format!("The stack is down (volumes kept).\n{out}"))
+            }
+            "exec" => {
+                let cfg = config()?;
+                let service = service_arg(&cfg, true)?.unwrap_or_default();
+                if !pc.exec_services.iter().any(|s| s == &service) {
+                    return Err(format!(
+                        "Running commands in `{service}` is not allowed. The user can allow it in PromptScope (Sandbox → Project containers → Allow commands)."
+                    ));
+                }
+                let command = args["command"].as_str().unwrap_or("").to_string();
+                if command.trim().is_empty() {
+                    return Err("Give a command to run.".into());
+                }
+                let secs = args["timeout_seconds"]
+                    .as_u64()
+                    .unwrap_or(600)
+                    .clamp(1, 3600);
+                let (ok, out) = project
+                    .run(
+                        &["exec", "-T", &service, "sh", "-c", &command],
+                        Duration::from_secs(secs),
+                    )
+                    .map_err(|e| format!("{e:#}"))?;
+                if ok {
+                    Ok(if out.trim().is_empty() {
+                        "(no output)".into()
+                    } else {
+                        out
+                    })
+                } else {
+                    Err(format!("The command failed:\n{out}"))
+                }
+            }
+            other => Err(format!("unknown tool {other}")),
+        }
+    }
+
+    /// Join the stack's networks when the user allows it; a line for the agent.
+    fn join(&self, pc: &ProjectContainers, cfg: &Config) -> String {
+        if !pc.join_network {
+            return "The sandbox is not on the stack's network (off in PromptScope): services are not reachable from here.".into();
+        }
+        match compose::join_networks(cfg) {
+            Ok(nets) if nets.is_empty() => String::new(),
+            Ok(_) => {
+                let names = cfg.services();
+                let example = names.first().map(String::as_str).unwrap_or("web");
+                format!(
+                    "The sandbox is on the stack's network: reach services by name, e.g. `{example}`."
+                )
+            }
+            Err(e) => format!("Could not put the sandbox on the stack's network: {e:#}"),
+        }
+    }
+}
+
+fn done(tool: &str, service: Option<&str>) -> String {
+    let what = match service {
+        Some(s) => format!("`{s}`"),
+        None => "the stack".to_string(),
+    };
+    match tool {
+        "restart" => format!("Restarted {what}."),
+        "stop" => format!("Stopped {what}."),
+        "start" => format!("Started {what}."),
+        "build" => format!("Rebuilt and recreated {what}."),
+        _ => format!("Started {what}."),
+    }
+}
+
+fn run(project: &Project, args: &[&str], timeout: Duration) -> ToolResult {
+    let (ok, out) = project.run(args, timeout).map_err(|e| format!("{e:#}"))?;
+    if ok {
+        Ok(out)
+    } else {
+        Err(format!("docker compose {} failed:\n{out}", args[0]))
+    }
+}
+
+/// Write the checked configuration to a file that `up` and `build` then use.
+fn resolved_file(dir: &Path, cfg: &Config) -> anyhow::Result<PathBuf> {
+    let key = crate::sandbox::fnv(&compose::key(dir));
+    let f = crate::settings::data_dir()
+        .join("approved-compose")
+        .join(format!("{key:016x}.run.json"));
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&f, serde_json::to_string_pretty(&cfg.value)?)?;
+    Ok(f)
+}
+
+fn describe_args(args: &Value) -> String {
+    let Some(m) = args.as_object() else {
+        return String::new();
+    };
+    m.iter()
+        .map(|(k, v)| {
+            let v = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let v: String = v.chars().take(80).collect();
+            format!("{k}={v}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn rpc_result(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
+    let mut r = Response::new(Body::from(v.to_string()));
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn server(
+        pc: ProjectContainers,
+        dir: PathBuf,
+    ) -> (Arc<Server>, Arc<Mutex<Vec<ProxyEvent>>>, tempfile::TempDir) {
+        let events = Arc::new(Mutex::new(vec![]));
+        let e = events.clone();
+        let logs = tempfile::tempdir().unwrap();
+        let s = Server::new(
+            Setup {
+                project_dir: dir,
+                load: Arc::new(move || pc.clone()),
+            },
+            Arc::new(move |ev| e.lock().unwrap().push(ev)),
+            logs.path().to_path_buf(),
+        );
+        (s, events, logs)
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn initialize_and_list_tools() {
+        let (s, _, _) = server(ProjectContainers::default(), PathBuf::from("."));
+        let rt = rt();
+        let r = rt.block_on(s.clone().message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}))).unwrap();
+        assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+        let r = rt.block_on(s.clone().message(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}}))).unwrap();
+        assert_eq!(r["result"]["protocolVersion"], PROTOCOLS[1]);
+        assert!(
+            rt.block_on(
+                s.clone()
+                    .message(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            )
+            .is_none()
+        );
+        let r = rt
+            .block_on(
+                s.clone()
+                    .message(json!({"jsonrpc": "2.0", "id": "a", "method": "tools/list"})),
+            )
+            .unwrap();
+        let names: Vec<&str> = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"containers_status")
+                && names.contains(&"exec")
+                && names.contains(&"up")
+        );
+        let r = rt
+            .block_on(s.message(json!({"jsonrpc": "2.0", "id": 2, "method": "nope"})))
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn calls_are_refused_while_turned_off_and_are_logged() {
+        let (s, events, logs) = server(ProjectContainers::default(), PathBuf::from("."));
+        let r = rt().block_on(s.message(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "containers_status", "arguments": {}}}))).unwrap();
+        assert_eq!(r["result"]["isError"], true);
+        assert!(
+            r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("turned off")
+        );
+        assert!(
+            matches!(&events.lock().unwrap()[0], ProxyEvent::ToolCall(c) if !c.ok && c.tool == "containers_status")
+        );
+        assert_eq!(list_calls(logs.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_missing_compose_file_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let pc = ProjectContainers {
+            enabled: true,
+            ..Default::default()
+        };
+        let (s, _, _) = server(pc, dir.path().to_path_buf());
+        let e = s.call("containers_status", &json!({})).unwrap_err();
+        assert!(e.contains("no compose file"), "{e}");
+    }
+
+    #[test]
+    fn one_change_at_a_time_and_job_status_reports() {
+        let (s, _, _) = server(ProjectContainers::default(), PathBuf::from("."));
+        *s.running.lock().unwrap() = Some(Running {
+            tool: "up".into(),
+            args: String::new(),
+            started: std::time::Instant::now(),
+        });
+        let rt = rt();
+        let e = rt
+            .block_on(s.clone().call_in_time("up".into(), json!({})))
+            .unwrap_err();
+        assert!(
+            e.contains("still running") && e.contains("Do not start it again"),
+            "{e}"
+        );
+        // Reading still works (here it fails only because the feature is off).
+        let r = rt.block_on(
+            s.clone()
+                .call_in_time("containers_status".into(), json!({})),
+        );
+        assert!(r.unwrap_err().contains("turned off"));
+        assert!(s.job_status().unwrap().contains("`up` is still running"));
+        *s.running.lock().unwrap() = None;
+        *s.finished.lock().unwrap() = Some(Finished {
+            tool: "up".into(),
+            args: String::new(),
+            result: Ok("Started the stack.".into()),
+            at: std::time::Instant::now(),
+        });
+        let t = s.job_status().unwrap();
+        assert!(
+            t.contains("`up` finished") && t.contains("Started the stack."),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn only_mcp_paths_are_taken() {
+        let r = |uri: &str| Request::builder().uri(uri).body(()).unwrap();
+        assert!(is_mcp_request(&r("/mcp")));
+        assert!(is_mcp_request(&r("http://127.0.0.1:3128/mcp")));
+        assert!(!is_mcp_request(&r("/mcpx")));
+        assert!(!is_mcp_request(&r("http://example.com/mcp")));
+        assert!(!is_mcp_request(&r("http://127.0.0.1:8080/mcp")));
+    }
+
+    #[test]
+    fn http_answers_json_and_accepts_notifications() {
+        let (s, _, _) = server(ProjectContainers::default(), PathBuf::from("."));
+        let rt = rt();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        let r = rt.block_on(s.clone().handle(req));
+        assert_eq!(r.status(), StatusCode::OK);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            rt.block_on(s.clone().handle(req)).status(),
+            StatusCode::ACCEPTED
+        );
+        let req = Request::builder()
+            .method("GET")
+            .uri("/mcp")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            rt.block_on(s.handle(req)).status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+}

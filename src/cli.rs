@@ -37,6 +37,8 @@ pub enum Cmd {
     Agents,
     /// Print the Markdown for a capture again (give any of its files).
     Render { file: PathBuf },
+    /// Tokens and API-equivalent cost per project (and per session with --sessions).
+    Usage(UsageArgs),
     /// Run agents in a Docker sandbox whose traffic all goes through PromptScope.
     Sandbox {
         #[command(subcommand)]
@@ -83,6 +85,35 @@ pub enum SandboxCmd {
     /// Run only the intercept proxy, for a container or VM of your own. Prints the proxy
     /// URL with this run's token and the certificate to trust.
     Proxy,
+    /// Let sandbox agents manage the project's Docker Compose containers.
+    Containers {
+        #[command(subcommand)]
+        action: ContainersCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ContainersCmd {
+    /// Check the project's compose configuration and show whether it is approved.
+    Check,
+    /// Approve the current compose configuration, so the agent can start and rebuild it.
+    Approve,
+    /// Turn project containers on for the saved project folder.
+    On,
+    /// Turn project containers off.
+    Off,
+    /// Refuse settings that give containers power over this computer, even when approved
+    /// (`--off`: allow them after approval, the default).
+    Strict {
+        #[arg(long)]
+        off: bool,
+    },
+    /// Let the agent run commands in a service (`--deny` takes that away again).
+    Allow {
+        service: String,
+        #[arg(long)]
+        deny: bool,
+    },
 }
 
 #[derive(Args, Default)]
@@ -150,6 +181,112 @@ pub fn list_agents() {
             }
         }
     }
+}
+
+#[derive(Args)]
+pub struct UsageArgs {
+    /// Only the last N days (default: every capture).
+    #[arg(long)]
+    pub days: Option<i64>,
+    /// Only projects whose folder contains this text.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// List each session too.
+    #[arg(long)]
+    pub sessions: bool,
+    /// Read captures from this folder instead of the configured log folder.
+    #[arg(long)]
+    pub logs: Option<PathBuf>,
+}
+
+pub fn usage(args: UsageArgs) -> Result<()> {
+    use crate::usage::{count, money, summarize};
+    let settings = Settings::load();
+    let dir = args.logs.unwrap_or_else(|| settings.log_dir());
+    let since = args
+        .days
+        .map(|d| chrono::Utc::now() - chrono::Duration::days(d));
+    let prices = crate::prices::Prices::new(&settings.prices);
+    let calls = crate::usage_index::calls(&dir, since)?;
+    let mut projects = summarize(&calls, None, &prices);
+    if let Some(f) = &args.project {
+        let f = f.to_lowercase();
+        projects.retain(|p| {
+            p.project
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains(&f))
+        });
+    }
+    if projects.is_empty() {
+        println!("No model calls in {}.", dir.display());
+        return Ok(());
+    }
+    let row = |name: &str, calls: String, t: &crate::usage::Tokens, cost: String| {
+        println!(
+            "{name:<44} {calls:>6} {:>9} {:>9} {:>9} {:>9} {cost:>10}",
+            count(t.input),
+            count(t.cache_write),
+            count(t.cache_read),
+            count(t.output),
+        );
+    };
+    println!(
+        "{:<44} {:>6} {:>9} {:>9} {:>9} {:>9} {:>10}",
+        "PROJECT / SESSION", "CALLS", "INPUT", "C.WRITE", "C.READ", "OUTPUT", "COST"
+    );
+    let mut total = crate::usage::Tokens::default();
+    let mut total_cost = 0.0;
+    for p in &projects {
+        let name = p
+            .project
+            .clone()
+            .unwrap_or_else(|| "(project not recorded)".into());
+        row(&name, p.calls.to_string(), &p.tokens, money(p.cost));
+        if args.sessions {
+            for s in &p.sessions {
+                let start = s
+                    .start
+                    .map(|t| {
+                        t.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let id: String = if s.agent_id {
+                    s.key.chars().take(8).collect()
+                } else {
+                    "no id".into()
+                };
+                row(
+                    &format!("  {start}  {id}  {}", s.agent),
+                    s.calls.to_string(),
+                    &s.tokens,
+                    money(s.cost),
+                );
+            }
+        }
+        total.add(p.tokens);
+        total_cost += p.cost;
+        if !p.unpriced.is_empty() {
+            println!(
+                "  no price for {} (tokens counted, cost not)",
+                p.unpriced.join(", ")
+            );
+        }
+    }
+    row(
+        "TOTAL",
+        projects.iter().map(|p| p.calls).sum::<usize>().to_string(),
+        &total,
+        money(total_cost),
+    );
+    println!(
+        "
+Cost is what these tokens would cost at the provider's API list price ({}).
+A subscription such as Claude Pro is billed differently. Change prices in the settings file (prices).",
+        crate::prices::AS_OF
+    );
+    Ok(())
 }
 
 pub fn render_file(file: PathBuf) -> Result<()> {
@@ -290,6 +427,7 @@ fn print_event(ev: ProxyEvent, log_dir: &std::path::Path) {
             "! {key} repeated more than {BURST_THRESHOLD} times in 2s; not writing captures until it calms down."
         ),
         ProxyEvent::WriteError { message, .. } => println!("✗ could not write capture: {message}"),
+        ProxyEvent::ToolCall(c) => println!("{} {}", if c.ok { "⚙" } else { "✗" }, c.text()),
     }
 }
 
@@ -488,6 +626,7 @@ Press Ctrl+C to stop.
             });
             rt.block_on(handle.stop());
         }
+        SandboxCmd::Containers { action } => containers(action, &mut settings)?,
         SandboxCmd::Start { project, open } => {
             load_dotenv();
             let env = process_env();
@@ -500,6 +639,7 @@ Press Ctrl+C to stop.
                 .clone()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
+            settings.project_dir = Some(project_dir.clone());
             let token = crate::mitm::new_token();
             let cfg = sb::intercept_config(&settings, &env, &token);
             let ca_cert = crate::mitm::Ca::cert_path(&cfg.ca_dir);
@@ -520,6 +660,9 @@ Press Ctrl+C to stop.
                 rt.block_on(handle.stop());
                 return Err(e);
             }
+            for note in sb::prepare_containers(&project_dir, &settings.containers()) {
+                println!("{note}");
+            }
             let url = sb::desktop_url(settings.sandbox_desktop_port);
             println!(
                 "\nSandbox running.\n  desktop:   {url}\n  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
@@ -538,6 +681,100 @@ Press Ctrl+C to stop.
             println!("\nStopping the sandbox…");
             let _ = sb::stop();
             rt.block_on(handle.stop());
+        }
+    }
+    Ok(())
+}
+
+fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
+    let dir = settings.project_dir.clone().context(
+        "choose a project folder first (`promptscope sandbox start --project <folder>`)",
+    )?;
+    let mut pc = settings.containers();
+    let running =
+        crate::sandbox::status(&settings.extra_packages) == crate::sandbox::Status::Running;
+    match action {
+        ContainersCmd::On | ContainersCmd::Off => {
+            pc.enabled = matches!(action, ContainersCmd::On);
+            settings.set_containers(pc.clone());
+            settings.save()?;
+            println!(
+                "Project containers are {} for {}.",
+                if pc.enabled { "on" } else { "off" },
+                dir.display()
+            );
+            if running {
+                crate::sandbox::register_mcp(pc.enabled)?;
+                println!("Updated the agents in the running sandbox (start a new agent session).");
+            }
+        }
+        ContainersCmd::Strict { off } => {
+            pc.strict = !off;
+            settings.set_containers(pc.clone());
+            settings.save()?;
+            println!(
+                "{}",
+                if pc.strict {
+                    "Risky settings (the Docker socket, privileged mode, files outside the project…) are now refused, even when approved."
+                } else {
+                    "Risky settings are allowed once you approve the configuration."
+                }
+            );
+        }
+        ContainersCmd::Allow { service, deny } => {
+            pc.exec_services.retain(|s| s != &service);
+            if !deny {
+                pc.exec_services.push(service.clone());
+            }
+            settings.set_containers(pc);
+            settings.save()?;
+            println!(
+                "The agent {} run commands in `{service}`.",
+                if deny { "may no longer" } else { "may now" }
+            );
+        }
+        ContainersCmd::Check | ContainersCmd::Approve => {
+            let r = crate::compose::report(&dir, &pc)?;
+            println!("Project `{}`: {}", r.name, r.services.join(", "));
+            for x in &r.checked.risky {
+                if pc.strict {
+                    println!("  ✗ refused: {x}");
+                } else {
+                    println!("  ! risky: {x}");
+                }
+            }
+            for w in &r.checked.warnings {
+                println!("  ! {w}");
+            }
+            if !r.changes.is_empty() {
+                println!("Changes since you approved it:");
+                for c in &r.changes {
+                    println!("  {c}");
+                }
+            }
+            if matches!(action, ContainersCmd::Approve) {
+                if pc.strict && !r.checked.risky.is_empty() {
+                    bail!(
+                        "remove the settings marked ✗ from the compose file first, or turn off strict mode (`promptscope sandbox containers strict --off`)"
+                    );
+                }
+                crate::compose::save_approved(&dir, &r.config)?;
+                pc.approved = Some(r.hash.clone());
+                settings.set_containers(pc.clone());
+                settings.save()?;
+                println!(
+                    "Approved: the agent can start and rebuild the stack with this configuration."
+                );
+            } else if r.approved {
+                println!("Approved.");
+            } else {
+                println!(
+                    "Not approved: run `promptscope sandbox containers approve` after reviewing it."
+                );
+            }
+            if !pc.enabled {
+                println!("(Project containers are off: `promptscope sandbox containers on`.)");
+            }
         }
     }
     Ok(())

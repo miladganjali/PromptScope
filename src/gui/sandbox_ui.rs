@@ -1,4 +1,4 @@
-//! The Sandbox card: build, start and stop the Docker sandbox and open its desktop.
+//! The sandbox steps: build, start and stop the Docker sandbox and open its desktop.
 //! Docker commands can take minutes, so they run on threads and report back on a channel.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
-use super::theme::{self, badge, pal, primary_button, section_title};
+use super::theme::{self, badge, pal, primary_button};
 use super::{App, code_box};
 use crate::clipboard;
 use crate::launch::{launch_agent, open_url};
@@ -48,6 +48,7 @@ pub(super) struct SandboxState {
     clip_last: Arc<Mutex<u64>>,
     /// Stops the automatic clipboard sync thread, while one runs.
     clip_sync: Option<Arc<AtomicBool>>,
+    pub(super) containers: super::containers_ui::ContainersState,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -69,6 +70,7 @@ impl Default for SandboxState {
             clip_busy: false,
             clip_last: Arc::new(Mutex::new(0)),
             clip_sync: None,
+            containers: Default::default(),
             tx,
             rx,
         }
@@ -170,6 +172,7 @@ impl App {
 
     pub(super) fn drain_sandbox(&mut self) {
         self.sandbox_clip_sync();
+        self.drain_containers();
         let s = &mut self.sandbox;
         if !s.checking && s.busy.is_none() && s.checked.is_none_or(|t| t.elapsed() >= STATUS_EVERY)
         {
@@ -288,7 +291,8 @@ impl App {
         self.sandbox.intercept = Some(handle);
         let extra = self.settings.extra_packages.clone();
         let desktop_port = self.settings.sandbox_desktop_port;
-        self.sandbox_job("Starting", move |_| {
+        let containers = self.settings.containers();
+        self.sandbox_job("Starting", move |tx| {
             sb::start(&sb::StartOptions {
                 extra: &extra,
                 project_dir: &project,
@@ -296,7 +300,11 @@ impl App {
                 proxy_port,
                 desktop_port,
                 token: &token,
-            })
+            })?;
+            for line in sb::prepare_containers(&project, &containers) {
+                let _ = tx.send(Msg::Line(line));
+            }
+            Ok(())
         });
     }
 
@@ -314,36 +322,70 @@ impl App {
         }
     }
 
+    /// The sandbox status as a short label and its colour, for the header and step 2.
+    pub(super) fn sandbox_badge(&self, p: &theme::Palette) -> (String, egui::Color32) {
+        match (&self.sandbox.busy, &self.sandbox.status) {
+            (Some(what), _) => (format!("{what}…"), p.accent),
+            (None, None) => ("Checking…".into(), p.muted),
+            (None, Some(Status::Running)) if self.sandbox.running() => {
+                ("● Running".into(), p.success)
+            }
+            (None, Some(Status::Running)) => ("Running (old run)".into(), p.warn),
+            (None, Some(Status::Stopped)) => ("○ Not running".into(), p.muted),
+            (None, Some(st)) => (st.label().to_string(), p.warn),
+        }
+    }
+
+    /// Whether the project-containers card makes sense now.
+    pub(super) fn sandbox_ready(&self) -> bool {
+        matches!(
+            self.sandbox.status,
+            Some(Status::Stopped) | Some(Status::Running)
+        )
+    }
+
+    /// The sandbox's three steps: project folder, start, use the desktop.
     pub(super) fn sandbox_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
+        let busy = self.sandbox.busy.is_some();
+        let running = self.sandbox.running();
+        let size = egui::vec2(ui.available_width(), 34.0);
+
+        // 1. Project folder
+        theme::step(ui, 1, "Project folder", self.settings.project_dir.is_some());
+        ui.label(
+            RichText::new("Your code, shared with the sandbox as /workspace.")
+                .small()
+                .color(p.muted),
+        );
+        let mut project = self.settings.project_dir.clone();
+        if ui
+            .add_enabled_ui(!running && !busy, |ui| {
+                super::folder_row(ui, &mut project, "not set", "sb-project")
+            })
+            .inner
+        {
+            self.settings.project_dir = project;
+            self.sandbox.containers.report = None;
+            self.save();
+        }
+        if running {
+            ui.label(
+                RichText::new("Stop the sandbox to change it.")
+                    .small()
+                    .weak(),
+            );
+        }
+
+        // 2. Start
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            section_title(ui, "Sandbox (Docker)");
+            theme::step(ui, 2, "Start the sandbox", running);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (text, color) = match (&self.sandbox.busy, &self.sandbox.status) {
-                    (Some(what), _) => (format!("{what}…"), p.accent),
-                    (None, None) => ("Checking…".into(), p.muted),
-                    (None, Some(Status::Running)) if self.sandbox.running() => {
-                        ("● Running".into(), p.success)
-                    }
-                    (None, Some(Status::Running)) => ("Running (old run)".into(), p.warn),
-                    (None, Some(Status::Stopped)) => ("○ Ready".into(), p.muted),
-                    (None, Some(st)) => (st.label().to_string(), p.warn),
-                };
+                let (text, color) = self.sandbox_badge(&p);
                 badge(ui, text, color);
             });
         });
-        ui.label(
-            RichText::new(
-                "Run agents and their GUIs in a Linux desktop whose only way out is PromptScope. \
-                 HTTPS is decrypted with a local certificate that only the sandbox trusts.",
-            )
-            .small()
-            .color(p.muted),
-        );
-        ui.add_space(6.0);
-
-        let busy = self.sandbox.busy.is_some();
-        let size = egui::vec2(ui.available_width(), 34.0);
         match self.sandbox.status.clone() {
             Some(Status::NoDocker) => theme::note(
                 ui,
@@ -358,6 +400,11 @@ impl App {
                 p.text,
             ),
             Some(Status::NoImage) => {
+                ui.label(
+                    RichText::new("First, set up the sandbox image once (about 1.5 GB).")
+                        .small()
+                        .color(p.muted),
+                );
                 let download = ui
                     .add_enabled(!busy, primary_button(&p, "⬇  Set up sandbox image").min_size(size))
                     .on_hover_text("Downloads the desktop and the open-source agents from GitHub (about 1.5 GB), then installs VS Code, Claude Code and Copilot from their vendors.")
@@ -380,72 +427,7 @@ impl App {
                 }
             }
             Some(Status::Stopped) | Some(Status::Running) | None => {
-                if self.sandbox.running() {
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 8.0) / 2.0;
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                primary_button(&p, "🖥  Open desktop").min_size(egui::vec2(w, 34.0)),
-                            )
-                            .clicked()
-                            && let Err(e) =
-                                open_url(&sb::desktop_url(self.settings.sandbox_desktop_port))
-                        {
-                            self.sandbox.message = Some((true, format!("{e:#}")));
-                        }
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                egui::Button::new("⌨  Open terminal").min_size(egui::vec2(w, 34.0)),
-                            )
-                            .on_hover_text("A shell inside the sandbox, in /workspace")
-                            .clicked()
-                        {
-                            let dir = std::env::temp_dir();
-                            self.sandbox.message =
-                                match launch_agent(&dir, &[], Some(&sb::shell_command())) {
-                                    Ok(_) => None,
-                                    Err(e) => Some((true, format!("{e:#}"))),
-                                };
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 8.0) / 2.0;
-                        let free = !busy && !self.sandbox.clip_busy;
-                        if ui
-                            .add_enabled(free, egui::Button::new("📋  Send clipboard").min_size(egui::vec2(w, 30.0)))
-                            .on_hover_text("Put the text or screenshot you copied here on the sandbox's clipboard, then press Ctrl+V in the sandbox. Pictures are also saved in ~/Pictures/Clipboard there.")
-                            .clicked()
-                        {
-                            self.sandbox_clip(true);
-                        }
-                        if ui
-                            .add_enabled(free, egui::Button::new("📥  Get clipboard").min_size(egui::vec2(w, 30.0)))
-                            .on_hover_text("Copy what is on the sandbox's clipboard (text or a picture) to this computer.")
-                            .clicked()
-                        {
-                            self.sandbox_clip(false);
-                        }
-                    });
-                    let mut auto = self.settings.clipboard_auto_sync;
-                    if ui
-                        .checkbox(&mut auto, "Send every copy automatically")
-                        .on_hover_text("Everything you copy on this computer, passwords included, goes to the sandbox, where its agents can read it. Off: only the button sends.")
-                        .changed()
-                    {
-                        self.settings.clipboard_auto_sync = auto;
-                        self.save();
-                    }
-                    if let Some((is_err, msg)) = &self.sandbox.clip_note {
-                        if *is_err {
-                            theme::note(ui, msg, p.error, p.error);
-                        } else {
-                            theme::note(ui, msg, p.accent, p.text);
-                        }
-                    }
-                    ui.add_space(4.0);
+                if running {
                     if ui
                         .add_enabled(
                             !busy,
@@ -456,74 +438,154 @@ impl App {
                         self.sandbox_stop();
                     }
                 } else {
-                    let resp = ui.add_enabled(
-                        !busy && self.sandbox.status.is_some(),
-                        primary_button(&p, "▶  Start sandbox").min_size(size),
-                    );
-                    if resp
-                        .on_hover_text("Mounts the project folder as /workspace and opens the desktop in your browser.")
-                        .clicked()
-                    {
+                    let can = !busy
+                        && self.sandbox.status.is_some()
+                        && self.settings.project_dir.is_some();
+                    let resp =
+                        ui.add_enabled(can, primary_button(&p, "▶  Start sandbox").min_size(size));
+                    let resp = if self.settings.project_dir.is_none() {
+                        resp.on_disabled_hover_text("Choose a project folder first")
+                    } else {
+                        resp.on_hover_text("Shares the project folder as /workspace and opens the desktop in your browser.")
+                    };
+                    if resp.clicked() {
                         self.sandbox_start();
                     }
                 }
             }
         }
-
         if let Some((is_err, msg)) = &self.sandbox.message {
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             if *is_err {
                 theme::note(ui, msg, p.error, p.error);
             } else {
                 theme::note(ui, msg, p.accent, p.text);
             }
         }
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if !self.sandbox.log.is_empty() {
-                let label = if self.sandbox.show_log {
-                    "Hide build log"
-                } else {
-                    "Show build log"
-                };
-                if ui.small_button(label).clicked() {
-                    self.sandbox.show_log = !self.sandbox.show_log;
-                }
+        if !self.sandbox.log.is_empty() {
+            let label = if self.sandbox.show_log {
+                "Hide build log"
+            } else {
+                "Show build log"
+            };
+            if ui.small_button(label).clicked() {
+                self.sandbox.show_log = !self.sandbox.show_log;
             }
-            let can_reset = !busy
-                && !self.sandbox.running()
-                && matches!(self.sandbox.status, Some(Status::Stopped));
-            if can_reset
-                && !self.sandbox.confirm_reset
-                && ui
-                    .small_button("Reset sandbox…")
-                    .on_hover_text("Remove its home folder: sign-ins and VS Code state")
-                    .clicked()
+            if self.sandbox.show_log {
+                let start = self.sandbox.log.len().saturating_sub(12);
+                code_box(ui, &self.sandbox.log[start..].join("\n"), "sandbox-log");
+            }
+        }
+
+        // 3. Use it
+        ui.add_space(10.0);
+        theme::step(ui, 3, "Work in the sandbox", false);
+        if !running {
+            ui.label(
+                RichText::new("Once it runs, open its desktop: Claude Code, Codex, Gemini, VS Code and Firefox are ready inside. Every model call they make appears on the right.")
+                    .small()
+                    .color(p.muted),
+            );
+            return;
+        }
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 8.0) / 2.0;
+            if ui
+                .add_enabled(
+                    !busy,
+                    primary_button(&p, "🖥  Open desktop").min_size(egui::vec2(w, 34.0)),
+                )
+                .on_hover_text(sb::desktop_url(self.settings.sandbox_desktop_port))
+                .clicked()
+                && let Err(e) = open_url(&sb::desktop_url(self.settings.sandbox_desktop_port))
             {
-                self.sandbox.confirm_reset = true;
+                self.sandbox.message = Some((true, format!("{e:#}")));
+            }
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new("⌨  Open terminal").min_size(egui::vec2(w, 34.0)),
+                )
+                .on_hover_text("A shell inside the sandbox, in /workspace")
+                .clicked()
+            {
+                let dir = std::env::temp_dir();
+                self.sandbox.message = match launch_agent(&dir, &[], Some(&sb::shell_command())) {
+                    Ok(_) => None,
+                    Err(e) => Some((true, format!("{e:#}"))),
+                };
             }
         });
-        if self.sandbox.confirm_reset {
-            theme::note(
-                ui,
-                "Remove the sandbox's home folder? Sign-ins inside it are lost. Your project folder is not touched.",
-                p.warn,
-                p.text,
-            );
-            ui.horizontal(|ui| {
-                if ui.add(theme::danger_button(&p, "Remove")).clicked() {
-                    self.sandbox.confirm_reset = false;
-                    self.sandbox_job("Resetting", |_| sb::reset());
-                }
-                if ui.button("Cancel").clicked() {
-                    self.sandbox.confirm_reset = false;
-                }
-            });
+        ui.add_space(4.0);
+        ui.label(RichText::new("Clipboard").small().strong().color(p.muted));
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 8.0) / 2.0;
+            let free = !busy && !self.sandbox.clip_busy;
+            if ui
+                .add_enabled(free, egui::Button::new("📋  Send clipboard").min_size(egui::vec2(w, 30.0)))
+                .on_hover_text("Put the text or screenshot you copied here on the sandbox's clipboard, then press Ctrl+V in the sandbox. Pictures are also saved in ~/Pictures/Clipboard there.")
+                .clicked()
+            {
+                self.sandbox_clip(true);
+            }
+            if ui
+                .add_enabled(free, egui::Button::new("📥  Get clipboard").min_size(egui::vec2(w, 30.0)))
+                .on_hover_text("Copy what is on the sandbox's clipboard (text or a picture) to this computer.")
+                .clicked()
+            {
+                self.sandbox_clip(false);
+            }
+        });
+        let mut auto = self.settings.clipboard_auto_sync;
+        if ui
+            .checkbox(&mut auto, "Send every copy automatically")
+            .on_hover_text("Everything you copy on this computer, passwords included, goes to the sandbox, where its agents can read it. Off: only the button sends.")
+            .changed()
+        {
+            self.settings.clipboard_auto_sync = auto;
+            self.save();
         }
-        if self.sandbox.show_log && !self.sandbox.log.is_empty() {
-            let start = self.sandbox.log.len().saturating_sub(12);
-            code_box(ui, &self.sandbox.log[start..].join("\n"), "sandbox-log");
+        if let Some((is_err, msg)) = &self.sandbox.clip_note {
+            if *is_err {
+                theme::note(ui, msg, p.error, p.error);
+            } else {
+                theme::note(ui, msg, p.accent, p.text);
+            }
         }
+    }
+
+    /// The sandbox part of the Settings window: reset its home folder.
+    pub(super) fn sandbox_settings_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let can_reset = self.sandbox.busy.is_none()
+            && !self.sandbox.running()
+            && matches!(self.sandbox.status, Some(Status::Stopped));
+        ui.label(
+            RichText::new("Reset removes the sandbox's home folder: sign-ins, agent settings and VS Code state. Your project folder is not touched.")
+                .small()
+                .color(p.muted),
+        );
+        if !self.sandbox.confirm_reset {
+            let r = ui.add_enabled(can_reset, theme::danger_button(&p, "Reset sandbox…"));
+            if r.on_disabled_hover_text("Stop the sandbox first").clicked() {
+                self.sandbox.confirm_reset = true;
+            }
+            return;
+        }
+        theme::note(
+            ui,
+            "Remove the sandbox's home folder? Sign-ins inside it are lost. This cannot be undone.",
+            p.warn,
+            p.text,
+        );
+        ui.horizontal(|ui| {
+            if ui.add(theme::danger_button(&p, "Remove")).clicked() {
+                self.sandbox.confirm_reset = false;
+                self.sandbox_job("Resetting", |_| sb::reset());
+            }
+            if ui.button("Cancel").clicked() {
+                self.sandbox.confirm_reset = false;
+            }
+        });
     }
 }

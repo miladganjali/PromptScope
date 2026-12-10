@@ -215,6 +215,10 @@ pub struct InterceptConfig {
     /// Addresses to listen on besides 127.0.0.1, on the same port: Docker Engine's bridge
     /// gateway, where containers reach the host.
     pub also_listen: Vec<IpAddr>,
+    /// The project-containers MCP server's project, when there is a project folder.
+    pub containers: Option<crate::mcp::Setup>,
+    /// The project folder mounted as /workspace, recorded with each capture.
+    pub project: Option<PathBuf>,
 }
 
 struct State {
@@ -223,6 +227,7 @@ struct State {
     expected_auth: String,
     passthrough: Vec<String>,
     company_proxy: Option<String>,
+    mcp: Option<Arc<crate::mcp::Server>>,
 }
 
 pub struct InterceptHandle {
@@ -242,9 +247,14 @@ impl InterceptHandle {
 }
 
 pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHandle> {
+    let mcp = cfg
+        .containers
+        .clone()
+        .map(|setup| crate::mcp::Server::new(setup, sink.clone(), cfg.log_dir.clone()));
     let shared = Shared::new(
         "sandbox",
         cfg.log_dir.clone(),
+        cfg.project.clone(),
         cfg.company_proxy.as_deref(),
         sink,
         true,
@@ -280,6 +290,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
             .filter(|h| !h.is_empty())
             .collect(),
         company_proxy: cfg.company_proxy,
+        mcp,
     });
     let (tx, rx) = watch::channel(false);
     let tasks = listeners
@@ -356,6 +367,18 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
             header::HeaderValue::from_static("Basic realm=\"PromptScope sandbox\""),
         );
         return r;
+    }
+
+    if crate::mcp::is_mcp_request(&req) {
+        let mut req = req;
+        req.headers_mut().remove(header::PROXY_AUTHORIZATION);
+        return match &st.mcp {
+            Some(m) => m.clone().handle(req).await,
+            None => simple(
+                StatusCode::NOT_FOUND,
+                "PromptScope: no project folder, so no project containers",
+            ),
+        };
     }
 
     if req.method() == Method::CONNECT {

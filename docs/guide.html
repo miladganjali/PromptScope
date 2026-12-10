@@ -26,6 +26,7 @@
         <a href="agents.html">Agents</a>
         <a href="proxy.html">Proxy &amp; captures</a>
         <a href="sandbox.html">Sandbox</a>
+        <a href="containers.html">Containers</a>
       </nav>
       <div class="topbar-actions">
         <a class="icon-btn" href="https://github.com/miladganjali/PromptScope" aria-label="GitHub repository">
@@ -50,9 +51,9 @@
         <li><a href="#build">Build from source</a></li>
         <li><a href="#linux">Linux libraries</a></li>
         <li><a href="#window">Use the window</a></li>
+        <li><a href="#usage">Usage and cost</a></li>
         <li><a href="#cli">Use the command line</a></li>
         <li><a href="#options">Options</a></li>
-        <li><a href="#releasing">Releasing</a></li>
       </ul>
       <h4>More</h4>
       <ul>
@@ -91,13 +92,31 @@
       <h2 id="window">Use the window<a class="anchor" href="#window" aria-label="Link to Use the window">#</a></h2>
       <p>Run <code>promptscope</code> with no arguments, or double-click it.</p>
       <ol class="walk">
-        <li><strong>Setup</strong> (left): choose your agent and how you sign in. Pick a <strong>project folder</strong>, the folder your agent should work in, and a <strong>log folder</strong> for the captures. The default log folder is your app-data folder.</li>
-        <li><strong>Company proxy</strong>: <em>Auto</em> uses <code>HTTPS_PROXY</code> / <code>HTTP_PROXY</code> / <code>NO_PROXY</code> from your environment or a <code>.env</code> file. <em>Manual</em> takes a URL such as <code>http://user:password@proxy:8080</code>. <em>Off</em> always connects directly.</li>
-        <li>Press <strong>Start</strong>.</li>
-        <li>Press <strong>Launch agent in project folder</strong>. A terminal opens in your project folder with the agent already pointed at PromptScope. You can also copy the PowerShell or bash command shown and run it yourself.</li>
-        <li>Use your agent. Each model call appears in <strong>Requests</strong>. Click one to see its system prompt, tools, messages, response, token usage and headers. Captures from earlier runs in the same log folder are listed too.</li>
+        <li>Under <strong>Where does the agent run?</strong> (top left), choose <strong>On this computer</strong>. <strong>In the sandbox</strong> runs agents in a Docker desktop instead: see <a href="sandbox.html">Sandbox</a>.</li>
+        <li><strong>Step 1, Agent and project:</strong> choose your agent and how you sign in, and pick a <strong>project folder</strong>, the folder your agent should work in.</li>
+        <li><strong>Step 2:</strong> press <strong>Start logging</strong>.</li>
+        <li><strong>Step 3:</strong> press <strong>Launch agent in project folder</strong>. A terminal opens in your project folder with the agent already pointed at PromptScope. You can also copy the PowerShell or bash command shown and run it yourself.</li>
+        <li>Use your agent. Each model call appears in <strong>Requests</strong> on the right. Click a row, or use ↑ and ↓, to see its system prompt, tools, messages, response, token usage and headers. The <strong>From</strong> column says whether a call came from the sandbox or an agent on this computer. Captures from earlier runs in the same log folder are listed too.</li>
       </ol>
-      <p>The <strong>Sandbox</strong> card, right under Setup, runs agents and their GUIs in a Docker container instead, with your project folder inside. It has buttons to start and stop the container, open its desktop, and send your clipboard or a screenshot into it. See <a href="sandbox.html">Sandbox</a>.</p>
+      <p>Things you set once are under <strong>⚙ Settings</strong> in the header:</p>
+      <ul>
+        <li><strong>Port</strong> and <strong>log folder</strong>. The default log folder is your app-data folder.</li>
+        <li><strong>Company proxy</strong>: <em>Auto</em> uses <code>HTTPS_PROXY</code> / <code>HTTP_PROXY</code> / <code>NO_PROXY</code> from your environment or a <code>.env</code> file. <em>Manual</em> takes a URL such as <code>http://user:password@proxy:8080</code>. <em>Off</em> always connects directly.</li>
+        <li><strong>Prices</strong> for the Usage tab (below).</li>
+        <li><strong>Reset sandbox</strong>, and a link to the settings file.</li>
+      </ul>
+      <p>The header shows what is running: logging, the sandbox, or nothing.</p>
+
+      <h2 id="usage">Usage and cost<a class="anchor" href="#usage" aria-label="Link to Usage and cost">#</a></h2>
+      <p>The <strong>Usage</strong> tab, next to <strong>Requests</strong>, adds up the tokens of every captured call, per project and per session, for <strong>Today</strong>, <strong>7 days</strong>, <strong>30 days</strong> or <strong>All</strong>.</p>
+      <ul>
+        <li><strong>Charts</strong> at the top show cost (or tokens, with the Cost / Tokens switch) per hour, day or week, stacked by project, and the total per model. The four biggest projects get their own colour, the same one their card below shows; the rest are grouped as <em>Other</em>. Point at a bar to see its numbers.</li>
+        <li><strong>Project</strong> is the project folder the sandbox or the logging was started with. Older captures, made before it was recorded, are under <em>Project not recorded</em>.</li>
+        <li><strong>Session</strong> is the agent's own session id when it sends one (Claude Code does). For other agents, calls less than 30 minutes apart count as one session.</li>
+        <li>Each session shows its input, cache write, cache read and output tokens and its <strong>cost</strong>. Click a session to see only its requests; the <strong>✕</strong> on the session button shows every request again.</li>
+        <li>The totals come from <code>usage.db</code>, a small SQLite index in the log folder that each call is added to as it is captured, so they stay quick with thousands of captures. The capture files remain the record: captures copied into the folder are added, deleted ones drop out, and a deleted <code>usage.db</code> is rebuilt from the files.</li>
+      </ul>
+      <div class="callout warn"><p><strong>The cost is an estimate at the provider's API list price</strong>, taken from the Anthropic, OpenAI and Google price pages on 2026-12-10. With a subscription such as Claude Pro or ChatGPT Plus you are not billed per token, so the figure shows what the same work would cost on the API. To set your own prices, or add a model PromptScope does not know, open <strong>Prices…</strong> in the Usage tab. Your prices are saved as <code>prices</code> in the settings file and win over the built-in ones. A model with no price has its tokens counted and its cost shown as "–".</p></div>
 
       <h2 id="cli">Use the command line<a class="anchor" href="#cli" aria-label="Link to Use the command line">#</a></h2>
       <div class="code"><div class="code-head"><span class="code-lang">powershell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope run                <span class="c-cmt"># asks which agent the first time, then remembers</span>
@@ -106,7 +125,8 @@ promptscope run --company-proxy http://proxy.mycompany.com:8080
 promptscope run --company-proxy off
 promptscope run --force        <span class="c-cmt"># ask the setup questions again</span>
 promptscope agents             <span class="c-cmt"># list agents and provider ids</span>
-promptscope render path\to\capture.md   <span class="c-cmt"># print a capture's Markdown again</span></pre></div>
+promptscope render path\to\capture.md   <span class="c-cmt"># print a capture's Markdown again</span>
+promptscope usage --days 7 --sessions   <span class="c-cmt"># tokens and API-price cost per project and session</span></pre></div>
       <p><code>promptscope run</code> prints the command to start your agent, then one line per call:</p>
       <div class="code"><div class="code-head"><span class="code-lang">output</span><button class="copy-btn" type="button">Copy</button></div><pre>● POST /v1/messages → 200 (3140 ms)  45708 in / 4 out  D:\logs\2026-12-06T21-11-14-587_claude-code.md</pre></div>
       <p>Press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop. The window and the command line share the same saved settings.</p>
@@ -129,13 +149,6 @@ promptscope render path\to\capture.md   <span class="c-cmt"># print a capture's 
         </table>
       </div>
 
-      <h2 id="releasing">Releasing<a class="anchor" href="#releasing" aria-label="Link to Releasing">#</a></h2>
-      <p>Releases are built by GitHub Actions (<code>.github/workflows/release.yml</code>). Bump <code>version</code> in <code>Cargo.toml</code>, run <code>cargo build</code> so <code>Cargo.lock</code> updates, commit, then push a matching tag:</p>
-      <div class="code"><div class="code-head"><span class="code-lang">powershell</span><button class="copy-btn" type="button">Copy</button></div><pre>git tag v0.1.0
-git push origin v0.1.0</pre></div>
-      <p>The workflow checks that the tag matches <code>Cargo.toml</code>, runs the tests, builds Windows and Linux binaries and publishes a release with them and auto-generated notes.</p>
-      <p>The same tag starts <code>.github/workflows/sandbox-image.yml</code>, which publishes the sandbox base image to <code>ghcr.io/miladganjali/promptscope-sandbox-base</code>. It also runs when <code>sandbox/base.Dockerfile</code> changes on <code>main</code>. Make the package public once (<strong>Packages → promptscope-sandbox-base → Package settings → Change visibility</strong>), or users can't download it and PromptScope builds the base on their machine instead.</p>
-
       <nav class="pager" aria-label="Pages">
         <a href="index.html"><small>Previous</small><strong>← Home</strong></a>
         <a class="next" href="agents.html"><small>Next</small><strong>Agents →</strong></a>
@@ -146,7 +159,7 @@ git push origin v0.1.0</pre></div>
   <footer class="footer">
     <div class="footer-inner">
       <span>PromptScope · © 2026 Milad GanjAli</span>
-      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="sandbox.html">Sandbox</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a> · <a href="https://github.com/miladganjali/PromptScope/blob/main/LICENSE.md">License</a></span>
+      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="sandbox.html">Sandbox</a> · <a href="containers.html">Containers</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a> · <a href="https://github.com/miladganjali/PromptScope/blob/main/LICENSE.md">License</a></span>
     </div>
   </footer>
 

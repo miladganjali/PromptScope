@@ -14,6 +14,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Render { file }) => render_file(file),
+        Some(Cmd::Usage(args)) => promptscope::cli::usage(args),
         Some(Cmd::Sandbox { action }) => sandbox(action),
     }
 }

@@ -33,6 +33,13 @@ pub struct Settings {
     pub extra_packages: Vec<String>,
     /// Send everything copied on this computer to the sandbox's clipboard (off: only on a click).
     pub clipboard_auto_sync: bool,
+    /// Project containers (Docker Compose) that sandbox agents may manage, per project folder.
+    pub containers: crate::compose::PerProject,
+    /// The window shows the sandbox steps (the default) or those for an agent on this
+    /// computer.
+    pub run_in_sandbox: bool,
+    /// Prices that win over the built-in ones, for the usage totals.
+    pub prices: Vec<crate::prices::PriceOverride>,
 }
 
 impl Default for Settings {
@@ -51,6 +58,9 @@ impl Default for Settings {
             passthrough_hosts: vec![],
             extra_packages: vec![],
             clipboard_auto_sync: false,
+            containers: Default::default(),
+            run_in_sandbox: true,
+            prices: vec![],
         }
     }
 }
@@ -100,6 +110,22 @@ impl Settings {
         }
         std::fs::write(path, serde_json::to_string_pretty(&copy)? + "\n")?;
         Ok(())
+    }
+
+    /// The containers settings of the current project folder.
+    pub fn containers(&self) -> crate::compose::ProjectContainers {
+        self.project_dir
+            .as_deref()
+            .and_then(|d| self.containers.get(&crate::compose::key(d)))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Change the containers settings of the current project folder.
+    pub fn set_containers(&mut self, pc: crate::compose::ProjectContainers) {
+        if let Some(d) = &self.project_dir {
+            self.containers.insert(crate::compose::key(d), pc);
+        }
     }
 
     pub fn log_dir(&self) -> PathBuf {

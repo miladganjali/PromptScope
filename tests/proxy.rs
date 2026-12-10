@@ -26,8 +26,10 @@ async fn fake_upstream(seen: Seen) -> u16 {
             seen.0.lock().unwrap().push((uri.clone(), headers, body));
             if uri.starts_with("/v1/messages") && !uri.contains("count_tokens") {
                 let sse = concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":2000,\"output_tokens\":1}}}\n\n",
                     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\n"
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":42}}\n\n"
                 );
                 Response::builder().header("content-type", "text/event-stream").body(Body::from(sse)).unwrap()
             } else {
@@ -56,6 +58,7 @@ async fn start_proxy(
         log_dir: dir.to_path_buf(),
         company_proxy,
         port: 0,
+        project: Some(dir.join("my-project")),
     };
     let h = start(cfg, Arc::new(move |ev| e.lock().unwrap().push(ev)))
         .await
@@ -82,6 +85,8 @@ async fn wait_for_files(dir: &Path, n: usize) -> Vec<String> {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
+            // The usage index lives next to the captures.
+            .filter(|f| !f.starts_with(promptscope::usage_index::FILE))
             .collect();
         if files.len() >= n {
             let mut files = files;
@@ -149,6 +154,24 @@ async fn writes_capture_files_without_secrets() {
             .iter()
             .any(|e| matches!(e, ProxyEvent::Captured(m) if m.model.as_deref() == Some("m")))
     );
+    // The project and the usage go into the meta, for the usage totals.
+    let meta_file = files.iter().find(|f| f.ends_with(".meta.json")).unwrap();
+    let meta: promptscope::capture::Meta =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join(meta_file)).unwrap())
+            .unwrap();
+    assert_eq!(
+        meta.project,
+        Some(dir.path().join("my-project").display().to_string())
+    );
+    let t = promptscope::usage::tokens(meta.usage.as_ref().unwrap());
+    assert_eq!(
+        (t.input, t.cache_write, t.cache_read, t.output),
+        (7, 100, 2000, 42)
+    );
+    // And the call is in the usage index with the same tokens.
+    let calls = promptscope::usage_index::calls(dir.path(), None).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tokens, t);
 }
 
 #[tokio::test]

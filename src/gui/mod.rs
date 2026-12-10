@@ -1,7 +1,11 @@
-//! The window: setup + start/stop on the left, live request list on top, viewer below.
+//! The window: where the agent runs and its steps on the left, the live request list on
+//! the right with the request viewer below it, and a Settings window for what is set once.
 
+mod chart_ui;
+mod containers_ui;
 mod sandbox_ui;
 mod theme;
+mod usage_ui;
 mod viewer;
 
 use std::path::PathBuf;
@@ -71,6 +75,13 @@ const LINUX_HINT: &str = "\n\nThe window needs these system libraries:\n  \
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 const LINUX_HINT: &str = "";
 
+/// What the right side shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Requests,
+    Usage,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProxyMode {
     Auto,
@@ -78,6 +89,8 @@ enum ProxyMode {
     Off,
 }
 
+// Almost every row is a capture, so boxing them would only add indirection.
+#[allow(clippy::large_enum_variant)]
 enum Row {
     Capture(Meta),
     Note {
@@ -92,6 +105,18 @@ enum NoteKind {
     Housekeeping,
     Warning,
     Error,
+    /// An agent used a project-containers tool.
+    Tool {
+        ok: bool,
+    },
+}
+
+fn call_row(c: &crate::mcp::Call) -> Row {
+    Row::Note {
+        at: c.at,
+        text: c.text(),
+        kind: NoteKind::Tool { ok: c.ok },
+    }
 }
 
 struct Running {
@@ -125,6 +150,12 @@ struct App {
     message: Option<(bool, String)>,
     icon: Option<egui::TextureHandle>,
     sandbox: sandbox_ui::SandboxState,
+    show_settings: bool,
+    /// Open the Prices section the next time the Settings window opens.
+    show_prices: bool,
+    tab: Tab,
+    usage: usage_ui::UsageState,
+    session_filter: Option<usage_ui::SessionFilter>,
 }
 
 impl App {
@@ -159,6 +190,11 @@ impl App {
             hide_housekeeping: true,
             message: None,
             sandbox: Default::default(),
+            show_settings: false,
+            show_prices: false,
+            tab: Tab::Requests,
+            usage: Default::default(),
+            session_filter: None,
             icon: eframe::icon_data::from_png_bytes(ICON_PNG).ok().map(|i| {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [i.width as usize, i.height as usize],
@@ -222,19 +258,32 @@ impl App {
                     theme::apply(ui.ctx(), self.settings.dark);
                     self.save();
                 }
-                ui.add_space(6.0);
-                if self.sandbox.running() {
-                    badge(ui, "● Sandbox", p.teal)
-                        .on_hover_text("The Docker sandbox is running; its calls are captured too");
+                if ui
+                    .add(egui::Button::new("⚙  Settings").min_size(egui::vec2(0.0, 26.0)))
+                    .on_hover_text("Port, log folder, company proxy, reset the sandbox")
+                    .clicked()
+                {
+                    self.show_settings = !self.show_settings;
                 }
-                match &self.running {
-                    Some(r) => {
-                        badge(ui, format!("● Listening  ·  {}", r.handle.addr), p.success)
-                            .on_hover_text(format!("Sending traffic to {}", r.route));
-                    }
-                    None => {
-                        badge(ui, "○ Stopped", p.muted);
-                    }
+                ui.add_space(10.0);
+                // One status for everything that runs.
+                let mut any = false;
+                if self.sandbox.running() {
+                    badge(ui, "● Sandbox running", p.success)
+                        .on_hover_text("Its model calls appear in the list");
+                    any = true;
+                }
+                if let Some(r) = &self.running {
+                    badge(ui, format!("● Logging on {}", r.handle.addr), p.success).on_hover_text(
+                        format!(
+                            "For an agent on this computer. Sending traffic to {}",
+                            r.route
+                        ),
+                    );
+                    any = true;
+                }
+                if !any {
+                    badge(ui, "○ Nothing running", p.muted);
                 }
             });
         });
@@ -242,7 +291,17 @@ impl App {
 
     fn reload_rows(&mut self) {
         let dir = self.log_dir();
-        self.rows = list_captures(&dir).into_iter().map(Row::Capture).collect();
+        let mut rows: Vec<(DateTime<Utc>, Row)> = list_captures(&dir)
+            .into_iter()
+            .map(|m| (m.started_at, Row::Capture(m)))
+            .collect();
+        rows.extend(
+            crate::mcp::list_calls(&dir)
+                .iter()
+                .map(|c| (c.at, call_row(c))),
+        );
+        rows.sort_by_key(|(at, _)| *at);
+        self.rows = rows.into_iter().map(|(_, r)| r).collect();
         self.loaded_dir = Some(dir);
         self.selected = None;
         self.viewer = None;
@@ -340,6 +399,10 @@ impl App {
                     text: format!("could not write capture: {message}"),
                     kind: NoteKind::Error,
                 },
+                ProxyEvent::ToolCall(c) => {
+                    self.sandbox_tool_called(&c.tool);
+                    call_row(&c)
+                }
             };
             self.rows.push(row);
         }
@@ -349,53 +412,142 @@ impl App {
 
     fn setup_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
-        let running = self.running.is_some();
+        let sandbox = self.settings.run_in_sandbox;
         card(ui, |ui| {
-            section_title(ui, "Setup");
-            ui.add_space(2.0);
-            ui.add_enabled_ui(!running, |ui| self.settings_ui(ui));
-
-            ui.add_space(10.0);
-            let size = egui::vec2(ui.available_width(), 34.0);
-            if running {
-                if ui
-                    .add(theme::danger_button(&p, "■  Stop logging").min_size(size))
-                    .clicked()
-                {
-                    self.stop();
-                }
-            } else if ui
-                .add(primary_button(&p, "▶  Start logging").min_size(size))
-                .clicked()
-            {
-                self.start();
+            section_title(ui, "Where does the agent run?");
+            ui.add_space(4.0);
+            let w = (ui.available_width() - 4.0) / 2.0;
+            if let Some(i) = theme::segmented(
+                ui,
+                &["🖥  In the sandbox", "💻  On this computer"],
+                if sandbox { 0 } else { 1 },
+                w,
+            ) {
+                self.settings.run_in_sandbox = i == 0;
+                self.save();
             }
-            if let Some((is_err, msg)) = &self.message {
-                ui.add_space(2.0);
-                if *is_err {
-                    theme::note(ui, msg, p.error, p.error);
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(if sandbox {
+                    "Recommended. Agents run in a Linux desktop in Docker, and PromptScope sees every call they make, HTTPS included."
                 } else {
-                    theme::note(ui, msg, p.accent, p.text);
-                }
+                    "The agent runs here as usual, pointed at PromptScope with a base URL. Works for agents that let you change it."
+                })
+                .small()
+                .color(p.muted),
+            );
+            // What runs in the other mode keeps running: say so, with a way back.
+            let other = if sandbox {
+                self.running
+                    .is_some()
+                    .then_some("Logging for an agent on this computer is running.")
+            } else {
+                self.sandbox.running().then_some("The sandbox is running.")
+            };
+            if let Some(text) = other {
+                ui.add_space(4.0);
+                theme::note(
+                    ui,
+                    &format!("{text} Switch back to stop it."),
+                    p.accent,
+                    p.text,
+                );
             }
         });
-
         ui.add_space(10.0);
-        card(ui, |ui| self.sandbox_ui(ui));
-
-        ui.add_space(10.0);
-        card(ui, |ui| {
-            section_title(ui, "Start your agent");
-            ui.add_space(2.0);
-            self.sync_proxy_setting();
-            match plan(&self.settings, &self.env) {
-                Ok(plan) => self.agent_ui(ui, &plan),
-                Err(e) => theme::note(ui, &format!("{e:#}"), p.warn, p.text),
+        if sandbox {
+            card(ui, |ui| self.sandbox_ui(ui));
+            if self.sandbox_ready() {
+                ui.add_space(10.0);
+                card(ui, |ui| self.containers_ui(ui));
             }
-        });
+        } else {
+            card(ui, |ui| self.local_ui(ui));
+        }
     }
 
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+    /// The steps for an agent on this computer: agent and project, start logging, start
+    /// the agent.
+    fn local_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let running = self.running.is_some();
+        let agent_chosen = self
+            .settings
+            .agent_id
+            .as_deref()
+            .and_then(find_agent)
+            .is_some();
+
+        theme::step(
+            ui,
+            1,
+            "Agent and project",
+            agent_chosen && self.settings.project_dir.is_some(),
+        );
+        ui.add_enabled_ui(!running, |ui| self.agent_fields_ui(ui));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Project folder")
+                .small()
+                .strong()
+                .color(p.muted),
+        )
+        .on_hover_text("Where \"Launch agent\" opens a terminal");
+        let mut project = self.settings.project_dir.clone();
+        if folder_row(ui, &mut project, "not set", "project") {
+            self.settings.project_dir = project;
+            self.sandbox.containers.report = None;
+            self.save();
+        }
+
+        ui.add_space(10.0);
+        theme::step(ui, 2, "Start logging", running);
+        let size = egui::vec2(ui.available_width(), 34.0);
+        if running {
+            if ui
+                .add(theme::danger_button(&p, "■  Stop logging").min_size(size))
+                .clicked()
+            {
+                self.stop();
+            }
+        } else if ui
+            .add_enabled(
+                agent_chosen,
+                primary_button(&p, "▶  Start logging").min_size(size),
+            )
+            .on_disabled_hover_text("Choose an agent first")
+            .clicked()
+        {
+            self.start();
+        }
+        if let Some((is_err, msg)) = &self.message {
+            ui.add_space(2.0);
+            if *is_err {
+                theme::note(ui, msg, p.error, p.error);
+            } else {
+                theme::note(ui, msg, p.accent, p.text);
+            }
+        }
+
+        ui.add_space(10.0);
+        theme::step(ui, 3, "Start your agent", false);
+        if !agent_chosen {
+            ui.label(
+                RichText::new("Choose an agent in step 1 to see how to start it.")
+                    .small()
+                    .color(p.muted),
+            );
+            return;
+        }
+        self.sync_proxy_setting();
+        match plan(&self.settings, &self.env) {
+            Ok(plan) => self.agent_ui(ui, &plan),
+            Err(e) => theme::note(ui, &format!("{e:#}"), p.warn, p.text),
+        }
+    }
+
+    /// Agent, sign-in and the sign-in's own fields.
+    fn agent_fields_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let field = |s: &str| RichText::new(s.to_owned()).color(p.muted);
         let agent = self.settings.agent_id.as_deref().and_then(find_agent);
@@ -473,52 +625,110 @@ impl App {
                         }
                     }
                 }
-
-                ui.label(field("Port"));
-                ui.add(egui::DragValue::new(&mut self.settings.port).range(1..=65535));
-                ui.end_row();
             });
+    }
 
-        ui.add_space(8.0);
-        ui.label(RichText::new("Project folder").strong())
-            .on_hover_text("Where \"Launch agent\" opens a terminal");
-        let mut project = self.settings.project_dir.clone();
-        if folder_row(ui, &mut project, "not set", "project") {
-            self.settings.project_dir = project;
-            self.save();
-        }
-        ui.label(RichText::new("Log folder").strong())
-            .on_hover_text("Where captures are written");
-        let mut logs = self.settings.log_dir.clone();
-        let default = default_log_dir().display().to_string();
-        if folder_row(ui, &mut logs, &format!("default: {default}"), "logs") {
-            self.settings.log_dir = logs;
-            self.save();
-            self.reload_rows();
-        }
-
-        ui.add_space(8.0);
-        ui.label(RichText::new("Company proxy").strong());
-        // A segmented control: one row of buttons, the chosen one filled.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (mode, label) in [
-                (ProxyMode::Auto, "Auto"),
-                (ProxyMode::Manual, "Manual"),
-                (ProxyMode::Off, "Off"),
-            ] {
-                let on = self.mode == mode;
-                let text = RichText::new(label).strong();
-                let b = if on {
-                    primary_button(&p, label)
-                } else {
-                    egui::Button::new(text)
-                };
-                if ui.add(b.min_size(egui::vec2(72.0, 26.0))).clicked() {
-                    self.mode = mode;
+    /// Settings that are set once: a window opened from the header.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_settings;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                let busy = self.running.is_some() || self.sandbox.running();
+                section_title(ui, "Logging");
+                ui.add_enabled_ui(self.running.is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Port").color(p.muted))
+                            .on_hover_text("Where an agent on this computer sends its calls");
+                        if ui
+                            .add(egui::DragValue::new(&mut self.settings.port).range(1..=65535))
+                            .changed()
+                        {
+                            self.save();
+                        }
+                    });
+                });
+                ui.label(RichText::new("Log folder").small().strong().color(p.muted))
+                    .on_hover_text("Where captures are written");
+                let mut logs = self.settings.log_dir.clone();
+                let default = default_log_dir().display().to_string();
+                if ui
+                    .add_enabled_ui(!busy, |ui| {
+                        folder_row(ui, &mut logs, &format!("default: {default}"), "logs")
+                    })
+                    .inner
+                {
+                    self.settings.log_dir = logs;
+                    self.save();
+                    self.reload_rows();
                 }
-            }
-        });
+
+                ui.add_space(10.0);
+                section_title(ui, "Company proxy");
+                ui.label(
+                    RichText::new("How PromptScope itself reaches the provider, for both ways of running an agent.")
+                        .small()
+                        .color(p.muted),
+                );
+                ui.add_enabled_ui(!busy, |ui| self.proxy_ui(ui));
+                if busy {
+                    ui.label(
+                        RichText::new("Stop logging and the sandbox to change the log folder or the proxy.")
+                            .small()
+                            .weak(),
+                    );
+                }
+
+                ui.add_space(10.0);
+                section_title(ui, "Sandbox");
+                self.sandbox_settings_ui(ui);
+
+                ui.add_space(10.0);
+                let prices = egui::CollapsingHeader::new(
+                    RichText::new("PRICES").small().strong().color(p.muted),
+                )
+                .id_salt("settings-prices");
+                let prices = if std::mem::take(&mut self.show_prices) {
+                    prices.open(Some(true))
+                } else {
+                    prices
+                };
+                prices.show(ui, |ui| self.prices_settings_ui(ui));
+
+                ui.add_space(10.0);
+                section_title(ui, "Settings file");
+                ui.label(
+                    RichText::new("Extra sandbox packages (extra_packages) and hosts the sandbox reaches without decryption (passthrough_hosts) are set in the settings file.")
+                        .small()
+                        .color(p.muted),
+                );
+                if let Some(path) = crate::settings::settings_path()
+                    && ui.button("Open settings folder").on_hover_text(path.display().to_string()).clicked()
+                    && let Some(dir) = path.parent()
+                {
+                    let _ = std::fs::create_dir_all(dir);
+                    if let Err(e) = open_path(dir) {
+                        self.message = Some((true, format!("{e:#}")));
+                    }
+                }
+            });
+        self.show_settings = open;
+    }
+
+    /// Auto / Manual / Off for the company proxy, with what it means.
+    fn proxy_ui(&mut self, ui: &mut egui::Ui) {
+        let modes = [ProxyMode::Auto, ProxyMode::Manual, ProxyMode::Off];
+        let chosen = modes.iter().position(|m| *m == self.mode).unwrap_or(0);
+        if let Some(i) = theme::segmented(ui, &["Auto", "Manual", "Off"], chosen, 72.0) {
+            self.mode = modes[i];
+            self.sync_proxy_setting();
+            self.save();
+        }
         match self.mode {
             ProxyMode::Auto => {
                 let upstream = self
@@ -562,11 +772,15 @@ impl App {
                 }
             }
             ProxyMode::Manual => {
-                ui.add(
+                let r = ui.add(
                     egui::TextEdit::singleline(&mut self.manual_proxy)
                         .hint_text("http://user:password@proxy.company.com:8080")
                         .desired_width(f32::INFINITY),
                 );
+                if r.lost_focus() {
+                    self.sync_proxy_setting();
+                    self.save();
+                }
                 if strip_password(&self.manual_proxy) != self.manual_proxy {
                     ui.label(
                         RichText::new(
@@ -642,6 +856,19 @@ impl App {
 
     // ------------------------------------------------------------ request list
 
+    /// Open the capture at `i` in the viewer.
+    fn select(&mut self, i: usize, dir: &std::path::Path) {
+        self.selected = Some(i);
+        if let Some(Row::Capture(m)) = self.rows.get(i) {
+            let data = load_normalised(dir, m).map_err(|e| format!("{e:#}"));
+            self.viewer = Some(Viewer {
+                meta: m.clone(),
+                log_dir: dir.to_path_buf(),
+                data,
+            });
+        }
+    }
+
     fn requests_ui(&mut self, ui: &mut egui::Ui) {
         let dir = self
             .running
@@ -651,132 +878,318 @@ impl App {
         let p = pal(ui);
         ui.horizontal(|ui| {
             let n = self.capture_count();
-            section_title(ui, "Requests");
-            badge(ui, format!("{n} captured"), p.accent);
+            self.tabs_ui(ui);
             ui.add_space(6.0);
-            ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping");
-            if ui
-                .button("Reload folder")
-                .on_hover_text("Re-read captures from the log folder")
-                .clicked()
-            {
-                self.reload_rows();
-            }
-            if ui.button("Open log folder").clicked() {
-                let _ = std::fs::create_dir_all(&dir);
-                if let Err(e) = open_path(&dir) {
-                    self.message = Some((true, format!("{e:#}")));
+            match &self.session_filter {
+                Some(f) => {
+                    badge(ui, format!("{} of {n}", f.bases.len()), p.accent);
+                    if ui
+                        .button(format!("{}  ✕", f.label))
+                        .on_hover_text("Show every request again")
+                        .clicked()
+                    {
+                        self.session_filter = None;
+                    }
+                }
+                None => {
+                    badge(ui, format!("{n} captured"), p.accent);
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping")
+                        .on_hover_text("Token counts and other calls that are not logged");
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Open log folder").clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = open_path(&dir) {
+                        self.message = Some((true, format!("{e:#}")));
+                    }
+                }
+                if ui
+                    .button("⟳  Reload")
+                    .on_hover_text("Read the captures in the log folder again")
+                    .clicked()
+                {
+                    self.reload_rows();
+                }
+            });
         });
+        ui.add_space(6.0);
+
+        // Fixed columns; the path takes the rest. The heading stays put above the list.
+        const COLS: [(&str, f32); 6] = [
+            ("TIME", 78.0),
+            ("FROM", 112.0),
+            ("MODEL", 220.0),
+            ("STATUS", 62.0),
+            ("DURATION", 84.0),
+            ("TOKENS IN → OUT", 150.0),
+        ];
+        let row_h = 26.0;
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let mono = egui::TextStyle::Monospace.resolve(ui.style());
+        let small = egui::TextStyle::Small.resolve(ui.style());
+        let cells = |rect: egui::Rect| -> Vec<egui::Rect> {
+            let mut x = rect.left() + 10.0;
+            let mut out = vec![];
+            for (_, w) in COLS {
+                out.push(egui::Rect::from_min_max(
+                    egui::pos2(x, rect.top()),
+                    egui::pos2((x + w - 8.0).min(rect.right()), rect.bottom()),
+                ));
+                x += w;
+            }
+            out.push(egui::Rect::from_min_max(
+                egui::pos2(x.min(rect.right()), rect.top()),
+                egui::pos2(rect.right() - 6.0, rect.bottom()),
+            ));
+            out
+        };
+        let (head, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
+        let names: Vec<&str> = COLS.iter().map(|(n, _)| *n).chain(["PATH"]).collect();
+        for (cell, name) in cells(head).into_iter().zip(names) {
+            ui.painter_at(cell).text(
+                cell.left_center(),
+                egui::Align2::LEFT_CENTER,
+                name,
+                small.clone(),
+                p.muted,
+            );
+        }
+        ui.painter().hline(
+            head.x_range(),
+            head.bottom() + 2.0,
+            Stroke::new(1.0, p.border),
+        );
         ui.add_space(4.0);
 
+        // ↑ / ↓ move the selection when no text field has the keyboard.
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        let step = if typing {
+            0
+        } else {
+            ui.input(|i| {
+                i.key_pressed(egui::Key::ArrowDown) as i32
+                    - i.key_pressed(egui::Key::ArrowUp) as i32
+            })
+        };
+
         let mut clicked: Option<usize> = None;
+        let mut scroll_to: Option<usize> = None;
+        if step != 0 {
+            let captures: Vec<usize> = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| match (r, &self.session_filter) {
+                    (Row::Capture(m), Some(f)) => f.bases.contains(&m.base),
+                    (Row::Capture(_), None) => true,
+                    _ => false,
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let next = match self
+                .selected
+                .and_then(|s| captures.iter().position(|&c| c == s))
+            {
+                Some(pos) => captures.get((pos as i32 + step).max(0) as usize).copied(),
+                None => captures.last().copied(),
+            };
+            if let Some(n) = next {
+                clicked = Some(n);
+                scroll_to = Some(n);
+            }
+        }
+
         let icon = self.icon.clone();
+        let empty_hint = if self.settings.run_in_sandbox {
+            "Start the sandbox on the left, then use an agent in its desktop."
+        } else {
+            "Start logging on the left, then start your agent with the command shown there."
+        };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 if self.rows.is_empty() {
-                    empty_state(
-                        ui,
-                        icon.as_ref(),
-                        "No calls yet",
-                        "Start the logger, then start your agent with the command on the left.",
-                    );
+                    empty_state(ui, icon.as_ref(), "No calls yet", empty_hint);
                     return;
                 }
-                egui::Grid::new("requests")
-                    .striped(true)
-                    .num_columns(6)
-                    .spacing([16.0, 6.0])
-                    .min_col_width(40.0)
-                    .show(ui, |ui| {
-                        for h in [
-                            "TIME",
-                            "MODEL",
-                            "STATUS",
-                            "DURATION",
-                            "TOKENS IN → OUT",
-                            "PATH",
-                        ] {
-                            ui.label(RichText::new(h).small().strong().color(p.muted));
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let mut stripe = false;
+                let filter = self.session_filter.as_ref();
+                for (i, row) in self.rows.iter().enumerate() {
+                    if let Some(f) = filter {
+                        match row {
+                            Row::Capture(m) if f.bases.contains(&m.base) => {}
+                            _ => continue,
                         }
-                        ui.end_row();
-                        for (i, row) in self.rows.iter().enumerate() {
-                            match row {
-                                Row::Capture(m) => {
-                                    let time = RichText::new(local_time(m.started_at)).monospace();
-                                    if ui
-                                        .selectable_label(self.selected == Some(i), time)
-                                        .clicked()
-                                    {
-                                        clicked = Some(i);
-                                    }
-                                    ui.label(
-                                        RichText::new(m.model.as_deref().unwrap_or("?"))
-                                            .color(p.accent),
-                                    );
-                                    badge(
-                                        ui,
-                                        m.status.to_string(),
-                                        theme::status_color(&p, m.status),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{} ms", m.duration_ms)).monospace(),
-                                    );
-                                    ui.label(
-                                        RichText::new(match (m.input_tokens, m.output_tokens) {
-                                            (Some(a), Some(b)) => format!("{a} → {b}"),
-                                            _ => "–".into(),
-                                        })
-                                        .monospace()
-                                        .color(p.muted),
-                                    );
-                                    ui.label(
-                                        RichText::new(m.url.split('?').next().unwrap_or(""))
-                                            .monospace()
-                                            .small()
-                                            .color(p.muted),
-                                    );
-                                    ui.end_row();
-                                }
-                                Row::Note { at, text, kind } => {
-                                    if *kind == NoteKind::Housekeeping && self.hide_housekeeping {
-                                        continue;
-                                    }
-                                    let (color, tag) = match kind {
-                                        NoteKind::Housekeeping => (p.muted, None),
-                                        NoteKind::Warning => (p.warn, Some("warning")),
-                                        NoteKind::Error => (p.error, Some("error")),
-                                    };
-                                    ui.label(
-                                        RichText::new(local_time(*at)).monospace().color(color),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        if let Some(tag) = tag {
-                                            badge(ui, tag, color);
-                                        }
-                                        ui.label(RichText::new(text).color(color).small());
-                                    });
-                                    ui.end_row();
-                                }
+                    }
+                    if let Row::Note {
+                        kind: NoteKind::Housekeeping,
+                        ..
+                    } = row
+                        && self.hide_housekeeping
+                    {
+                        continue;
+                    }
+                    stripe = !stripe;
+                    let w = ui.available_width();
+                    match row {
+                        Row::Capture(m) => {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::click());
+                            let selected = self.selected == Some(i);
+                            let fill = if selected {
+                                theme::mix(p.surface, p.accent, 0.20)
+                            } else if resp.hovered() {
+                                theme::mix(p.surface, p.accent, 0.08)
+                            } else if stripe {
+                                p.surface
+                            } else {
+                                theme::mix(p.surface, p.raised, 0.7)
+                            };
+                            ui.painter().rect_filled(rect, 5, fill);
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    5,
+                                    Stroke::new(1.0, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let c = cells(rect);
+                            let text = |cell: egui::Rect, s: String, f: &egui::FontId, color| {
+                                ui.painter_at(cell).text(
+                                    cell.left_center(),
+                                    egui::Align2::LEFT_CENTER,
+                                    s,
+                                    f.clone(),
+                                    color,
+                                );
+                            };
+                            text(c[0], local_time(m.started_at), &mono, p.text);
+                            let (from, from_color) = if m.agent == "sandbox" {
+                                ("Sandbox".to_string(), p.teal)
+                            } else {
+                                (
+                                    find_agent(&m.agent)
+                                        .map(|a| a.label.to_string())
+                                        .unwrap_or_else(|| m.agent.clone()),
+                                    p.slate,
+                                )
+                            };
+                            text(c[1], from, &font, from_color);
+                            text(
+                                c[2],
+                                m.model.clone().unwrap_or_else(|| "?".into()),
+                                &font,
+                                p.accent,
+                            );
+                            // Status as a small pill.
+                            let color = theme::status_color(&p, m.status);
+                            let g = ui.painter().layout_no_wrap(
+                                m.status.to_string(),
+                                small.clone(),
+                                color,
+                            );
+                            let pill = egui::Rect::from_min_size(
+                                egui::pos2(c[3].left(), rect.center().y - g.size().y / 2.0 - 2.0),
+                                g.size() + egui::vec2(14.0, 4.0),
+                            );
+                            ui.painter()
+                                .rect_filled(pill, 8, theme::mix(fill, color, 0.18));
+                            ui.painter()
+                                .galley(pill.min + egui::vec2(7.0, 2.0), g, color);
+                            text(c[4], format!("{} ms", m.duration_ms), &mono, p.text);
+                            text(
+                                c[5],
+                                match (m.input_tokens, m.output_tokens) {
+                                    (Some(a), Some(b)) => format!("{a} → {b}"),
+                                    _ => "–".into(),
+                                },
+                                &mono,
+                                p.muted,
+                            );
+                            text(c[6], url_path(&m.url).to_string(), &mono, p.muted);
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "{} {}",
+                                    m.method,
+                                    m.url.split('?').next().unwrap_or("")
+                                ));
+                            if resp.clicked() {
+                                clicked = Some(i);
+                            }
+                            if scroll_to == Some(i) {
+                                ui.scroll_to_rect(rect, None);
                             }
                         }
-                    });
+                        Row::Note { at, text, kind } => {
+                            let (color, tag) = match kind {
+                                NoteKind::Housekeeping => (p.muted, None),
+                                NoteKind::Warning => (p.warn, Some("warning")),
+                                NoteKind::Error => (p.error, Some("error")),
+                                NoteKind::Tool { ok: true } => (p.accent, Some("containers")),
+                                NoteKind::Tool { ok: false } => (p.warn, Some("containers")),
+                            };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());
+                            let c = cells(rect);
+                            ui.painter_at(c[0]).text(
+                                c[0].left_center(),
+                                egui::Align2::LEFT_CENTER,
+                                local_time(*at),
+                                mono.clone(),
+                                color,
+                            );
+                            let rest = egui::Rect::from_min_max(
+                                c[1].min,
+                                egui::pos2(rect.right() - 6.0, rect.bottom()),
+                            );
+                            let painter = ui.painter_at(rest);
+                            let mut x = rest.left();
+                            if let Some(tag) = tag {
+                                let g =
+                                    painter.layout_no_wrap(tag.to_string(), small.clone(), color);
+                                let pill = egui::Rect::from_min_size(
+                                    egui::pos2(x, rect.center().y - g.size().y / 2.0 - 2.0),
+                                    g.size() + egui::vec2(14.0, 4.0),
+                                );
+                                painter.rect_filled(pill, 8, theme::mix(p.surface, color, 0.16));
+                                painter.galley(pill.min + egui::vec2(7.0, 2.0), g, color);
+                                x = pill.right() + 8.0;
+                            }
+                            painter.text(
+                                egui::pos2(x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                text,
+                                small.clone(),
+                                color,
+                            );
+                            resp.on_hover_text(text.as_str());
+                        }
+                    }
+                }
             });
 
         if let Some(i) = clicked {
-            self.selected = Some(i);
-            if let Row::Capture(m) = &self.rows[i] {
-                let data = load_normalised(&dir, m).map_err(|e| format!("{e:#}"));
-                self.viewer = Some(Viewer {
-                    meta: m.clone(),
-                    log_dir: dir,
-                    data,
-                });
-            }
+            self.select(i, &dir);
         }
+    }
+}
+
+/// The path of a URL, without the host and query: `/v1/messages`.
+fn url_path(url: &str) -> &str {
+    let u = url.split('?').next().unwrap_or("");
+    match u.find("://") {
+        Some(i) => {
+            let rest = &u[i + 3..];
+            rest.find('/').map(|j| &rest[j..]).unwrap_or("/")
+        }
+        None => u,
     }
 }
 
@@ -817,10 +1230,19 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(12))
             .show(ui, |ui| {
+                if self.tab == Tab::Usage {
+                    theme::card(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.usage_ui(ui);
+                    });
+                    return;
+                }
+                let h = ui.available_height();
                 egui::Panel::top("requests")
                     .resizable(true)
-                    .default_size(280.0)
-                    .show_separator_line(false)
+                    .default_size((h * 0.42).max(220.0))
+                    .min_size(140.0)
+                    .show_separator_line(true)
                     .frame(theme::card_frame(&p).outer_margin(Margin { bottom: 10, ..Margin::ZERO }))
                     .show(ui, |ui| self.requests_ui(ui));
                 egui::CentralPanel::default()
@@ -835,10 +1257,12 @@ impl eframe::App for App {
                             ui,
                             icon.as_ref(),
                             "Nothing selected",
-                            "Select a request to see what the agent sent and what the model replied.",
+                            "Click a request above (or use ↑ ↓) to see what the agent sent and what the model replied.",
                         ),
                     });
             });
+        let ctx = ui.ctx().clone();
+        self.settings_window(&ctx);
     }
 }
 

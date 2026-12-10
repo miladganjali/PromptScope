@@ -39,11 +39,23 @@ The command line (`promptscope run`) needs none of them. On WSL, the window need
 
 Run `promptscope` with no arguments, or double-click it.
 
-1. **Setup** (left): choose your agent and how you sign in. Pick a **project folder**, the folder your agent should work in, and a **log folder** for the captures. The default log folder is your app-data folder.
-2. **Company proxy**: *Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file. *Manual* takes a URL such as `http://user:password@proxy:8080`. *Off* always connects directly.
-3. Press **Start**.
-4. Press **Launch agent in project folder**. A terminal opens in your project folder with the agent already pointed at the logger. You can also copy the PowerShell or bash command shown and run it yourself.
-5. Use your agent. Each model call appears in **Requests**. Click one to see its system prompt, tools, messages, response, token usage and headers. Captures from earlier runs in the same log folder are listed too.
+1. Under **Where does the agent run?** (top left), choose **In the sandbox** (see [Sandbox](#sandbox-docker)) or **On this computer**. Numbered steps follow.
+2. **On this computer:** in step 1, choose your agent, how you sign in, and a **project folder**. In step 2, press **Start logging**. In step 3, press **Launch agent in project folder**, or copy the PowerShell or bash command shown and run it yourself.
+3. Use your agent. Each model call appears in **Requests** on the right. Click a row, or use ↑ and ↓, to see its system prompt, tools, messages, response, token usage and headers. The **From** column says whether it came from the sandbox or this computer. Captures from earlier runs in the same log folder are listed too.
+4. Things you set once are under **⚙ Settings** in the header: port, log folder (default: your app-data folder), **company proxy** (*Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file, *Manual* takes a URL such as `http://user:password@proxy:8080`, *Off* connects directly), **Prices** and **Reset sandbox**.
+
+### Usage and cost
+
+The **Usage** tab, next to **Requests**, adds up the tokens of every captured call, per project and per session, for **Today**, **7 days**, **30 days** or **All**:
+
+- **Charts** at the top: cost (or tokens, with the Cost / Tokens switch) per hour, day or week, stacked by project, and the total per model. The four biggest projects get their own colour, the same one their card below shows; the rest are grouped as *Other*. Point at a bar to see its numbers.
+
+- **Project** is the project folder the sandbox or the logging was started with. Captures made before PromptScope recorded it are listed under *Project not recorded*.
+- **Session** is the agent's own session id when it sends one (Claude Code does). For other agents, calls less than 30 minutes apart count as one session.
+- Each session shows its input, cache write, cache read and output tokens, and the **cost**. Click a session to see its requests; the ✕ on the session button in Requests shows every request again.
+- The totals come from `usage.db`, a small SQLite index in the log folder that each call is added to as it is captured, so they stay quick with thousands of captures. The capture files remain the record: captures copied into the folder are added, deleted ones drop out, and a deleted `usage.db` is rebuilt from the files.
+
+> **The cost is an estimate at the provider's API list price**, built in from the Anthropic, OpenAI and Google price pages on 2026-12-10. If you sign in with a subscription such as Claude Pro or ChatGPT Plus, you are not billed per token, so the figure shows what the same work would cost on the API. Prices change: to set your own, or add a model PromptScope does not know, open **Prices…** in the Usage tab (or **⚙ Settings → Prices**). Your prices are saved as `prices` in the settings file and win over the built-in ones. A model with no price has its tokens counted, and its cost shown as "–".
 
 ## Use the command line
 
@@ -55,6 +67,7 @@ promptscope run --company-proxy off
 promptscope run --force                            # ask the setup questions again
 promptscope agents                                 # list agents and provider ids
 promptscope render path\to\capture.md              # print a capture's Markdown again
+promptscope usage --days 7 --sessions              # tokens and API-price cost per project and session
 ```
 
 `promptscope run` prints the command to start your agent, then one line per call:
@@ -107,7 +120,7 @@ sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept p
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
 - **Password:** the relay adds a random password, new for each start, that the apps inside never see.
-- **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** removes them.
+- **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** (under ⚙ Settings) removes them.
 - **Included:**
   - CLI agents: Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and Mistral Vibe.
   - VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code.
@@ -127,7 +140,37 @@ promptscope sandbox stop
 promptscope sandbox proxy                     # only the intercept proxy, for your own container or VM
 ```
 
+**Install software as root.** The sandbox has no `sudo` on purpose, so agents can't change the system. While it runs, open a root shell from your machine and install without `sudo`:
+
+```bash
+docker exec -it -u root promptscope-sandbox bash -l   # -l loads the proxy settings; without it downloads fail
+apt-get update && apt-get install -y curl gnupg
+```
+
+> [!WARNING]
+> It lasts only until the next start: each start creates a new container, and only `/home/agent` is kept. Root can also change the firewall and certificates that keep traffic going through PromptScope, so run only commands you understand, and never give an agent a root shell. For Debian packages, `extra_packages` builds them into the image instead.
+
 See [the sandbox page](https://miladganjali.github.io/PromptScope/sandbox.html) for details and troubleshooting.
+
+### Project containers (Docker Compose)
+
+If your project runs as a compose stack, agents in the sandbox can manage it without Docker inside the sandbox and without the Docker socket. Turn it on under **Sandbox → Project containers**. PromptScope then adds a `promptscope` MCP server to the agents in the sandbox, with tools for your project's stack only:
+- status, logs, restart, stop and start;
+- `up` and `build`, which run only a configuration you approved;
+- `exec`, off for each service until you allow it.
+
+- **Safety check:** the configuration is read with `docker compose config`, so includes, overrides and `.env` are resolved first. Settings that give a container power over your machine (privileged mode, host namespaces, the Docker socket, files outside the project folder) are marked risky and need your approval. **Refuse risky settings** (`sandbox containers strict`) refuses them even when approved.
+- **Approval:** any change to the configuration needs a new approval, and the window shows what changed.
+- **Network:** the sandbox joins the stack's network, so the agent reaches services by name (`http://web`, `db:5432`). Its internet still goes only through PromptScope.
+- **Activity:** every call is listed in PromptScope next to the model calls.
+
+```bash
+promptscope sandbox containers on | check | approve | off
+promptscope sandbox containers strict          # refuse risky settings even when approved (--off: allow)
+promptscope sandbox containers allow web      # let the agent run commands in `web` (--deny: take it back)
+```
+
+See [the project containers page](https://miladganjali.github.io/PromptScope/containers.html).
 
 ## Company proxy
 
