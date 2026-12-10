@@ -1,6 +1,7 @@
 //! The window: where the agent runs and its steps on the left, the live request list on
 //! the right with the request viewer below it, and a Settings window for what is set once.
 
+mod chart_ui;
 mod containers_ui;
 mod sandbox_ui;
 mod theme;

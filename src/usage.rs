@@ -117,25 +117,50 @@ pub fn session_id(m: &Meta) -> Option<String> {
     })
 }
 
-/// One call, ready to add up.
+/// One call, as the usage index keeps it.
 #[derive(Debug, Clone)]
 pub struct Call {
-    pub meta: Meta,
+    pub base: String,
+    pub started_at: DateTime<Utc>,
+    pub agent: String,
+    pub project: Option<String>,
+    pub model: Option<String>,
+    /// The session id the agent sent, if any.
+    pub session_id: Option<String>,
     pub tokens: Tokens,
+}
+
+impl Call {
+    /// From a capture's meta; reads its response only for captures older than the usage field.
+    pub fn from_meta(dir: &Path, m: &Meta) -> Self {
+        Self::with_tokens(m, capture_tokens(dir, m))
+    }
+
+    pub fn with_tokens(m: &Meta, tokens: Tokens) -> Self {
+        Self {
+            base: m.base.clone(),
+            started_at: m.started_at,
+            agent: m.agent.clone(),
+            project: m.project.clone(),
+            model: m.model.clone(),
+            session_id: session_id(m),
+            tokens,
+        }
+    }
 }
 
 /// The session key of each call, in the same order: the agent's session id, or, without
 /// one, the agent, project and start of a run of calls less than `SESSION_GAP` apart.
 pub fn session_keys(calls: &[Call]) -> Vec<String> {
     let mut order: Vec<usize> = (0..calls.len()).collect();
-    order.sort_by_key(|&i| calls[i].meta.started_at);
+    order.sort_by_key(|&i| calls[i].started_at);
     let mut keys = vec![String::new(); calls.len()];
     // (agent, project) → (key, last call) of the current run without an id.
     let mut runs: BTreeMap<(String, Option<String>), (String, DateTime<Utc>)> = BTreeMap::new();
     for i in order {
-        let m = &calls[i].meta;
-        if let Some(id) = session_id(m) {
-            keys[i] = id;
+        let m = &calls[i];
+        if let Some(id) = &m.session_id {
+            keys[i] = id.clone();
             continue;
         }
         let group = (m.agent.clone(), m.project.clone());
@@ -210,7 +235,7 @@ pub fn summarize(
     let mut projects: BTreeMap<Option<String>, BTreeMap<String, SessionUsage>> = BTreeMap::new();
     let mut model_calls: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (c, key) in calls.iter().zip(keys) {
-        let m = &c.meta;
+        let m = c;
         if since.is_some_and(|s| m.started_at < s) {
             continue;
         }
@@ -219,7 +244,7 @@ pub fn summarize(
             .or_default()
             .entry(key.clone())
             .or_insert_with(|| SessionUsage {
-                agent_id: session_id(m).is_some(),
+                agent_id: m.session_id.is_some(),
                 key,
                 agent: m.agent.clone(),
                 ..Default::default()
@@ -279,21 +304,151 @@ pub fn summarize(
     out
 }
 
-/// Read every capture in `dir` with its tokens.
-pub fn load_calls(dir: &Path) -> Vec<Call> {
-    crate::capture::list_captures(dir)
-        .into_iter()
-        .map(|meta| Call {
-            tokens: capture_tokens(dir, &meta),
-            meta,
+/// How many projects get their own colour in the chart; the rest are "Other".
+pub const CHART_SERIES: usize = 4;
+
+/// The width of one bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Hour,
+    Day,
+    Week,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bucket {
+    /// Local time the bar starts.
+    pub start: chrono::NaiveDateTime,
+    /// Per series, in `Chart::series` order.
+    pub cost: Vec<f64>,
+    pub tokens: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelUsage {
+    pub model: String,
+    pub calls: usize,
+    pub tokens: u64,
+    /// None when the model has no price.
+    pub cost: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chart {
+    pub step: Step,
+    /// The projects with their own colour (None: project not recorded), then "Other" when
+    /// there are more.
+    pub series: Vec<Option<String>>,
+    pub other: bool,
+    pub buckets: Vec<Bucket>,
+    /// Most expensive first.
+    pub models: Vec<ModelUsage>,
+}
+
+/// Bars over time per project, and totals per model, for calls since `since` up to `now`
+/// (local time). `projects` is the order of `summarize`'s result, so colours follow it.
+pub fn chart(
+    calls: &[Call],
+    since: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    projects: &[Option<String>],
+    prices: &Prices,
+) -> Chart {
+    use chrono::{Datelike, Duration, Local, NaiveDateTime, Timelike};
+    let local = |t: DateTime<Utc>| t.with_timezone(&Local).naive_local();
+    let calls: Vec<&Call> = calls
+        .iter()
+        .filter(|c| since.is_none_or(|s| c.started_at >= s))
+        .collect();
+    let first = since
+        .or_else(|| calls.iter().map(|c| c.started_at).min())
+        .unwrap_or(now);
+    let (from, to) = (local(first), local(now.max(first)));
+    let days = (to.date() - from.date()).num_days();
+    let step = if days < 1 && since.is_some() {
+        Step::Hour
+    } else if days <= 92 {
+        Step::Day
+    } else {
+        Step::Week
+    };
+    let floor = |t: NaiveDateTime| -> NaiveDateTime {
+        match step {
+            Step::Hour => t.date().and_hms_opt(t.hour(), 0, 0).unwrap_or(t),
+            Step::Day => t.date().and_hms_opt(0, 0, 0).unwrap_or(t),
+            Step::Week => {
+                let d = t.date() - Duration::days(t.date().weekday().num_days_from_monday() as i64);
+                d.and_hms_opt(0, 0, 0).unwrap_or(t)
+            }
+        }
+    };
+    let width = match step {
+        Step::Hour => Duration::hours(1),
+        Step::Day => Duration::days(1),
+        Step::Week => Duration::days(7),
+    };
+    let start = floor(from);
+    let n = (((floor(to) - start).num_minutes() / width.num_minutes()) + 1).clamp(1, 2000) as usize;
+
+    let series: Vec<Option<String>> = projects.iter().take(CHART_SERIES).cloned().collect();
+    let other = projects.len() > CHART_SERIES;
+    let lanes = series.len() + other as usize;
+    let mut buckets: Vec<Bucket> = (0..n)
+        .map(|i| Bucket {
+            start: start + width * i as i32,
+            cost: vec![0.0; lanes],
+            tokens: vec![0; lanes],
         })
-        .collect()
+        .collect();
+    let mut models: BTreeMap<String, ModelUsage> = BTreeMap::new();
+    for c in calls {
+        let i = ((floor(local(c.started_at)) - start).num_minutes() / width.num_minutes())
+            .clamp(0, n as i64 - 1) as usize;
+        let lane = series
+            .iter()
+            .position(|p| *p == c.project)
+            .unwrap_or(lanes.saturating_sub(1));
+        let cost = call_cost(prices, c.model.as_deref(), c.tokens);
+        if lanes > 0 {
+            buckets[i].cost[lane] += cost.unwrap_or(0.0);
+            buckets[i].tokens[lane] += c.tokens.total();
+        }
+        let name = c.model.clone().unwrap_or_else(|| "?".into());
+        let m = models.entry(name.clone()).or_insert(ModelUsage {
+            model: name,
+            calls: 0,
+            tokens: 0,
+            cost: Some(0.0),
+        });
+        m.calls += 1;
+        m.tokens += c.tokens.total();
+        m.cost = match (m.cost, cost) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
+        };
+    }
+    let mut models: Vec<ModelUsage> = models.into_values().collect();
+    models.sort_by(|a, b| {
+        b.cost
+            .unwrap_or(-1.0)
+            .total_cmp(&a.cost.unwrap_or(-1.0))
+            .then(b.tokens.cmp(&a.tokens))
+    });
+    Chart {
+        step,
+        series,
+        other,
+        buckets,
+        models,
+    }
 }
 
 /// `$0.0123`, `$1.23`, `$123`.
 pub fn money(v: f64) -> String {
     if v == 0.0 {
         "$0".into()
+    } else if v < 0.0001 {
+        "< $0.0001".into()
     } else if v < 0.01 {
         format!("${v:.4}")
     } else if v < 100.0 {
@@ -393,7 +548,7 @@ mod tests {
     }
 
     fn call(m: Meta, t: Tokens) -> Call {
-        Call { meta: m, tokens: t }
+        Call::with_tokens(&m, t)
     }
 
     #[test]
@@ -531,6 +686,108 @@ mod tests {
     }
 
     #[test]
+    fn chart_puts_calls_in_days_and_projects() {
+        let t = Tokens {
+            input: 1_000_000,
+            ..Default::default()
+        };
+        let calls = vec![
+            call(
+                meta(
+                    "2026-12-08T12:00:00Z",
+                    "sandbox",
+                    Some("s1"),
+                    Some("a"),
+                    "claude-opus-5-5",
+                ),
+                t,
+            ),
+            call(
+                meta(
+                    "2026-12-10T12:00:00Z",
+                    "sandbox",
+                    Some("s2"),
+                    Some("b"),
+                    "claude-opus-5-5",
+                ),
+                t,
+            ),
+            call(
+                meta(
+                    "2026-12-10T13:00:00Z",
+                    "sandbox",
+                    Some("s2"),
+                    Some("b"),
+                    "mystery-1",
+                ),
+                t,
+            ),
+        ];
+        let now: DateTime<Utc> = "2026-12-10T18:00:00Z".parse().unwrap();
+        let projects = [Some("a".to_string()), Some("b".to_string())];
+        let c = chart(&calls, None, now, &projects, &Prices::default());
+        assert_eq!(c.step, Step::Day);
+        assert_eq!(
+            c.buckets.len(),
+            3,
+            "Dec 8, 9 and 10, the empty day included"
+        );
+        assert_eq!(c.buckets[0].cost, vec![4.0, 0.0]);
+        assert_eq!(c.buckets[1].cost, vec![0.0, 0.0]);
+        assert_eq!(c.buckets[2].cost, vec![0.0, 4.0]);
+        assert_eq!(c.buckets[2].tokens, vec![0, 2_000_000]);
+        assert_eq!(c.models[0].model, "claude-opus-5-5");
+        assert_eq!(c.models[0].cost, Some(8.0));
+        assert_eq!(c.models[1].cost, None, "no price");
+
+        let today = chart(
+            &calls,
+            Some("2026-12-10T00:00:00Z".parse().unwrap()),
+            now,
+            &projects,
+            &Prices::default(),
+        );
+        assert_eq!(today.step, Step::Hour);
+        assert_eq!(
+            today
+                .buckets
+                .iter()
+                .map(|b| b.tokens.iter().sum::<u64>())
+                .sum::<u64>(),
+            2_000_000
+        );
+    }
+
+    #[test]
+    fn chart_folds_extra_projects_into_other() {
+        let t = Tokens {
+            output: 10,
+            ..Default::default()
+        };
+        let names = ["p1", "p2", "p3", "p4", "p5", "p6"];
+        let calls: Vec<Call> = names
+            .iter()
+            .map(|p| {
+                call(
+                    meta("2026-12-10T12:00:00Z", "sandbox", Some(p), Some(p), "m"),
+                    t,
+                )
+            })
+            .collect();
+        let projects: Vec<Option<String>> = names.iter().map(|p| Some(p.to_string())).collect();
+        let c = chart(
+            &calls,
+            None,
+            "2026-12-10T18:00:00Z".parse().unwrap(),
+            &projects,
+            &Prices::default(),
+        );
+        assert_eq!(c.series.len(), CHART_SERIES);
+        assert!(c.other);
+        assert_eq!(c.buckets[0].tokens, vec![10, 10, 10, 10, 20]);
+    }
+
+    #[test]
     fn old_meta_files_still_load() {
         let old = r#"{"base":"b","agent":"sandbox","method":"POST","url":"/v1/messages","status":200,
             "duration_ms":5,"started_at":"2026-12-09T20:24:53Z","format":"anthropic","model":"m",
@@ -546,6 +803,7 @@ mod tests {
     #[test]
     fn numbers_read_well() {
         assert_eq!(money(0.004), "$0.0040");
+        assert_eq!(money(0.00004), "< $0.0001");
         assert_eq!(money(6.2), "$6.20");
         assert_eq!(money(1234.0), "$1234");
         assert_eq!(count(950), "950");

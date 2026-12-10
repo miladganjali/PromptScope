@@ -124,6 +124,14 @@ pub fn write_capture(
         dir.join(format!("{base}.meta.json")),
         serde_json::to_string_pretty(&meta)?,
     )?;
+    // The usage index. If it is busy or broken the capture still counts: the next usage
+    // read adds it from the files.
+    let tokens = meta
+        .usage
+        .as_ref()
+        .map(crate::usage::tokens)
+        .unwrap_or_default();
+    let _ = crate::usage_index::record(dir, &crate::usage::Call::with_tokens(&meta, tokens));
     Ok(meta)
 }
 

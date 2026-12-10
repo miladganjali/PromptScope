@@ -54,7 +54,6 @@
         <li><a href="#usage">Usage and cost</a></li>
         <li><a href="#cli">Use the command line</a></li>
         <li><a href="#options">Options</a></li>
-        <li><a href="#releasing">Releasing</a></li>
       </ul>
       <h4>More</h4>
       <ul>
@@ -111,9 +110,11 @@
       <h2 id="usage">Usage and cost<a class="anchor" href="#usage" aria-label="Link to Usage and cost">#</a></h2>
       <p>The <strong>Usage</strong> tab, next to <strong>Requests</strong>, adds up the tokens of every captured call, per project and per session, for <strong>Today</strong>, <strong>7 days</strong>, <strong>30 days</strong> or <strong>All</strong>.</p>
       <ul>
+        <li><strong>Charts</strong> at the top show cost (or tokens, with the Cost / Tokens switch) per hour, day or week, stacked by project, and the total per model. The four biggest projects get their own colour, the same one their card below shows; the rest are grouped as <em>Other</em>. Point at a bar to see its numbers.</li>
         <li><strong>Project</strong> is the project folder the sandbox or the logging was started with. Older captures, made before it was recorded, are under <em>Project not recorded</em>.</li>
         <li><strong>Session</strong> is the agent's own session id when it sends one (Claude Code does). For other agents, calls less than 30 minutes apart count as one session.</li>
         <li>Each session shows its input, cache write, cache read and output tokens and its <strong>cost</strong>. Click a session to see only its requests; the <strong>✕</strong> on the session button shows every request again.</li>
+        <li>The totals come from <code>usage.db</code>, a small SQLite index in the log folder that each call is added to as it is captured, so they stay quick with thousands of captures. The capture files remain the record: captures copied into the folder are added, deleted ones drop out, and a deleted <code>usage.db</code> is rebuilt from the files.</li>
       </ul>
       <div class="callout warn"><p><strong>The cost is an estimate at the provider's API list price</strong>, taken from the Anthropic, OpenAI and Google price pages on 2026-12-10. With a subscription such as Claude Pro or ChatGPT Plus you are not billed per token, so the figure shows what the same work would cost on the API. To set your own prices, or add a model PromptScope does not know, open <strong>Prices…</strong> in the Usage tab. Your prices are saved as <code>prices</code> in the settings file and win over the built-in ones. A model with no price has its tokens counted and its cost shown as "–".</p></div>
 
@@ -147,13 +148,6 @@ promptscope usage --days 7 --sessions   <span class="c-cmt"># tokens and API-pri
           </tbody>
         </table>
       </div>
-
-      <h2 id="releasing">Releasing<a class="anchor" href="#releasing" aria-label="Link to Releasing">#</a></h2>
-      <p>Releases are built by GitHub Actions (<code>.github/workflows/release.yml</code>). Bump <code>version</code> in <code>Cargo.toml</code>, run <code>cargo build</code> so <code>Cargo.lock</code> updates, commit, then push a matching tag:</p>
-      <div class="code"><div class="code-head"><span class="code-lang">powershell</span><button class="copy-btn" type="button">Copy</button></div><pre>git tag v0.1.0
-git push origin v0.1.0</pre></div>
-      <p>The workflow checks that the tag matches <code>Cargo.toml</code>, runs the tests, builds Windows and Linux binaries and publishes a release with them and auto-generated notes.</p>
-      <p>The same tag starts <code>.github/workflows/sandbox-image.yml</code>, which publishes the sandbox base image to <code>ghcr.io/miladganjali/promptscope-sandbox-base</code>. It also runs when <code>sandbox/base.Dockerfile</code> changes on <code>main</code>. Make the package public once (<strong>Packages → promptscope-sandbox-base → Package settings → Change visibility</strong>), or users can't download it and PromptScope builds the base on their machine instead.</p>
 
       <nav class="pager" aria-label="Pages">
         <a href="index.html"><small>Previous</small><strong>← Home</strong></a>

@@ -1,7 +1,6 @@
 //! The Usage tab: tokens and API-equivalent cost per project and per session, and the
 //! price list in the Settings window.
 
-use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -10,22 +9,24 @@ use eframe::egui::{self, RichText, Stroke};
 
 use super::theme::{self, badge, pal};
 use super::{App, Row, Tab, empty_state};
-use crate::capture::Meta;
 use crate::prices::{self, PriceOverride, Prices, Rate};
-use crate::usage::{self, Call, ProjectUsage, SessionUsage, Tokens, count, money};
+use crate::usage::{self, ProjectUsage, SessionUsage, Tokens, count, money};
 
 const PERIODS: [&str; 4] = ["Today", "7 days", "30 days", "All"];
 /// While the tab is open, new captures are added up at most this often.
 const REFRESH: Duration = Duration::from_secs(5);
 
-type Done = (Vec<ProjectUsage>, HashMap<String, Tokens>);
+type Done = Result<(Vec<ProjectUsage>, usage::Chart), String>;
 
 pub(super) struct UsageState {
     period: usize,
     result: Option<Vec<ProjectUsage>>,
+    chart: Option<usage::Chart>,
+    /// The charts show tokens instead of cost.
+    chart_tokens: bool,
     pending: Option<Receiver<Done>>,
-    /// Tokens per capture, so old captures' responses are read only once.
-    cache: HashMap<String, Tokens>,
+    /// Why the usage index could not be read, if it could not.
+    error: Option<String>,
     /// Captures and settings the result was made from; a change makes it stale.
     made_from: Option<(usize, usize, String)>,
     last: Option<Instant>,
@@ -37,8 +38,10 @@ impl Default for UsageState {
             // All, so the tab is never empty the first time it opens.
             period: PERIODS.len() - 1,
             result: None,
+            chart: None,
+            chart_tokens: false,
             pending: None,
-            cache: HashMap::new(),
+            error: None,
             made_from: None,
             last: None,
         }
@@ -74,7 +77,8 @@ fn duration(s: &SessionUsage) -> String {
     match m {
         0 => "< 1 min".into(),
         1..60 => format!("{m} min"),
-        _ => format!("{} h {} min", m / 60, m % 60),
+        60..1440 => format!("{} h {} min", m / 60, m % 60),
+        _ => format!("{} d {} h", m / 1440, m % 1440 / 60),
     }
 }
 
@@ -84,7 +88,7 @@ fn when(at: Option<DateTime<Utc>>) -> String {
 }
 
 /// Without a trailing date: `claude-haiku-4-5-20251001` → `claude-haiku-4-5`.
-fn short_model(m: &str) -> String {
+pub(super) fn short_model(m: &str) -> String {
     match m.rsplit_once('-') {
         Some((head, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => {
             head.to_string()
@@ -122,9 +126,15 @@ impl App {
         let st = &mut self.usage;
         if let Some(rx) = &st.pending {
             match rx.try_recv() {
-                Ok((result, cache)) => {
-                    st.result = Some(result);
-                    st.cache = cache;
+                Ok(done) => {
+                    match done {
+                        Ok((result, chart)) => {
+                            st.result = Some(result);
+                            st.chart = Some(chart);
+                            st.error = None;
+                        }
+                        Err(e) => st.error = Some(e),
+                    }
                     st.pending = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -134,16 +144,13 @@ impl App {
                 Err(_) => st.pending = None,
             }
         }
-        let metas: Vec<Meta> = self
+        let captures = self
             .rows
             .iter()
-            .filter_map(|r| match r {
-                Row::Capture(m) => Some(m.clone()),
-                _ => None,
-            })
-            .collect();
+            .filter(|r| matches!(r, Row::Capture(_)))
+            .count();
         let key = (
-            metas.len(),
+            captures,
             st.period,
             serde_json::to_string(&self.settings.prices).unwrap_or_default(),
         );
@@ -163,20 +170,20 @@ impl App {
         }
         let prices = Prices::new(&self.settings.prices);
         let since = since(st.period);
-        let mut cache = std::mem::take(&mut st.cache);
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let calls: Vec<Call> = metas
-                .into_iter()
-                .map(|meta| {
-                    let tokens = *cache
-                        .entry(meta.base.clone())
-                        .or_insert_with(|| usage::capture_tokens(&dir, &meta));
-                    Call { meta, tokens }
+            // The SQLite index in the log folder: only captures it does not have yet are read.
+            let done = crate::usage_index::calls(&dir, since)
+                .map(|calls| {
+                    let projects = usage::summarize(&calls, None, &prices);
+                    let order: Vec<Option<String>> =
+                        projects.iter().map(|p| p.project.clone()).collect();
+                    let chart = usage::chart(&calls, since, Utc::now(), &order, &prices);
+                    (projects, chart)
                 })
-                .collect();
-            let _ = tx.send((usage::summarize(&calls, since, &prices), cache));
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(done);
             ctx.request_repaint();
         });
         st.pending = Some(rx);
@@ -232,6 +239,18 @@ impl App {
         ui.add_space(6.0);
 
         let icon = self.icon.clone();
+        if let Some(e) = &self.usage.error {
+            theme::note(
+                ui,
+                &format!(
+                    "Could not read the usage index ({}): {e}",
+                    crate::usage_index::FILE
+                ),
+                p.error,
+                p.text,
+            );
+            ui.add_space(6.0);
+        }
         let Some(result) = self.usage.result.clone() else {
             ui.centered_and_justified(|ui| ui.spinner());
             return;
@@ -249,8 +268,17 @@ impl App {
                     empty_state(ui, icon.as_ref(), "No usage yet", hint);
                     return;
                 }
-                for pu in &result {
-                    if let Some(f) = project_ui(ui, pu) {
+                if let Some(chart) = &self.usage.chart {
+                    let mut tokens = self.usage.chart_tokens;
+                    charts_card(ui, chart, &mut tokens);
+                    self.usage.chart_tokens = tokens;
+                    ui.add_space(8.0);
+                }
+                for (i, pu) in result.iter().enumerate() {
+                    // The same colour as in the chart, while the project has one.
+                    let color =
+                        (i < usage::CHART_SERIES).then(|| super::chart_ui::series_color(ui, i));
+                    if let Some(f) = project_ui(ui, pu, color) {
                         open_session = Some(f);
                     }
                     ui.add_space(8.0);
@@ -398,8 +426,58 @@ impl App {
     }
 }
 
+/// The charts above the project cards: over time by project, and by model.
+fn charts_card(ui: &mut egui::Ui, chart: &usage::Chart, tokens: &mut bool) {
+    let p = pal(ui);
+    theme::card(ui, |ui| {
+        let per = match chart.step {
+            usage::Step::Hour => "per hour",
+            usage::Step::Day => "per day",
+            usage::Step::Week => "per week",
+        };
+        ui.horizontal(|ui| {
+            let what = if *tokens { "TOKENS" } else { "COST" };
+            ui.label(
+                RichText::new(format!("{what} {}", per.to_uppercase()))
+                    .small()
+                    .strong()
+                    .color(p.muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.selectable_label(*tokens, "Tokens").clicked() {
+                    *tokens = true;
+                }
+                if ui.selectable_label(!*tokens, "Cost").clicked() {
+                    *tokens = false;
+                }
+            });
+        });
+        let wide = ui.available_width() > 860.0;
+        let body = |ui: &mut egui::Ui, tokens: bool| {
+            if wide {
+                ui.columns_const(|[left, right]| {
+                    left.set_width(left.available_width());
+                    super::chart_ui::time_chart(left, chart, tokens);
+                    right.label(RichText::new("BY MODEL").small().strong().color(p.muted));
+                    super::chart_ui::model_chart(right, chart, tokens);
+                });
+            } else {
+                super::chart_ui::time_chart(ui, chart, tokens);
+                ui.add_space(8.0);
+                ui.label(RichText::new("BY MODEL").small().strong().color(p.muted));
+                super::chart_ui::model_chart(ui, chart, tokens);
+            }
+        };
+        body(ui, *tokens);
+    });
+}
+
 /// One project's card: its totals, then a row per session. Returns the clicked session.
-fn project_ui(ui: &mut egui::Ui, pu: &ProjectUsage) -> Option<SessionFilter> {
+fn project_ui(
+    ui: &mut egui::Ui,
+    pu: &ProjectUsage,
+    color: Option<egui::Color32>,
+) -> Option<SessionFilter> {
     let p = pal(ui);
     let mut clicked = None;
     let name = pu
@@ -413,6 +491,10 @@ fn project_ui(ui: &mut egui::Ui, pu: &ProjectUsage) -> Option<SessionFilter> {
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
         let head = ui.horizontal(|ui| {
             state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+            if let Some(c) = color {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 3, c);
+            }
             let title = ui.add(
                 egui::Label::new(
                     RichText::new(

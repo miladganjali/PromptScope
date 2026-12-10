@@ -200,14 +200,15 @@ pub struct UsageArgs {
 }
 
 pub fn usage(args: UsageArgs) -> Result<()> {
-    use crate::usage::{count, load_calls, money, summarize};
+    use crate::usage::{count, money, summarize};
     let settings = Settings::load();
     let dir = args.logs.unwrap_or_else(|| settings.log_dir());
     let since = args
         .days
         .map(|d| chrono::Utc::now() - chrono::Duration::days(d));
     let prices = crate::prices::Prices::new(&settings.prices);
-    let mut projects = summarize(&load_calls(&dir), since, &prices);
+    let calls = crate::usage_index::calls(&dir, since)?;
+    let mut projects = summarize(&calls, None, &prices);
     if let Some(f) = &args.project {
         let f = f.to_lowercase();
         projects.retain(|p| {

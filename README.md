@@ -48,9 +48,12 @@ Run `promptscope` with no arguments, or double-click it.
 
 The **Usage** tab, next to **Requests**, adds up the tokens of every captured call, per project and per session, for **Today**, **7 days**, **30 days** or **All**:
 
+- **Charts** at the top: cost (or tokens, with the Cost / Tokens switch) per hour, day or week, stacked by project, and the total per model. The four biggest projects get their own colour, the same one their card below shows; the rest are grouped as *Other*. Point at a bar to see its numbers.
+
 - **Project** is the project folder the sandbox or the logging was started with. Captures made before PromptScope recorded it are listed under *Project not recorded*.
 - **Session** is the agent's own session id when it sends one (Claude Code does). For other agents, calls less than 30 minutes apart count as one session.
 - Each session shows its input, cache write, cache read and output tokens, and the **cost**. Click a session to see its requests; the ✕ on the session button in Requests shows every request again.
+- The totals come from `usage.db`, a small SQLite index in the log folder that each call is added to as it is captured, so they stay quick with thousands of captures. The capture files remain the record: captures copied into the folder are added, deleted ones drop out, and a deleted `usage.db` is rebuilt from the files.
 
 > **The cost is an estimate at the provider's API list price**, built in from the Anthropic, OpenAI and Google price pages on 2026-12-10. If you sign in with a subscription such as Claude Pro or ChatGPT Plus, you are not billed per token, so the figure shows what the same work would cost on the API. Prices change: to set your own, or add a model PromptScope does not know, open **Prices…** in the Usage tab (or **⚙ Settings → Prices**). Your prices are saved as `prices` in the settings file and win over the built-in ones. A model with no price has its tokens counted, and its cost shown as "–".
 

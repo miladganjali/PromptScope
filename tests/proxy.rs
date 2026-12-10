@@ -85,6 +85,8 @@ async fn wait_for_files(dir: &Path, n: usize) -> Vec<String> {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
+            // The usage index lives next to the captures.
+            .filter(|f| !f.starts_with(promptscope::usage_index::FILE))
             .collect();
         if files.len() >= n {
             let mut files = files;
@@ -166,6 +168,10 @@ async fn writes_capture_files_without_secrets() {
         (t.input, t.cache_write, t.cache_read, t.output),
         (7, 100, 2000, 42)
     );
+    // And the call is in the usage index with the same tokens.
+    let calls = promptscope::usage_index::calls(dir.path(), None).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tokens, t);
 }
 
 #[tokio::test]
