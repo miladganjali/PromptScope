@@ -33,7 +33,14 @@ then call job_status to see how they ended, and never start them again meanwhile
 by their service name (for example http://web:80 or db:5432). `up` and `build` need the user's approval in \
 PromptScope whenever the compose configuration changed; if a call says it is waiting for approval, ask the \
 user to approve it and try again. The user may also have PromptScope refuse settings that give containers \
-power over the host (privileged mode, host networking, the Docker socket, files outside the project).";
+power over the host (privileged mode, host networking, the Docker socket, files outside the project).
+
+The user may also allow some programs on their computer (for example yarn, node or blender): \
+host_programs lists them, and run_on_host runs one in the project folder on the user's computer, \
+which is faster than this sandbox for builds and installs. Pass the program and its arguments \
+separately; there is no shell, so no pipes or &&. Paths under /workspace are mapped to the project \
+folder. A run may need the user's approval in PromptScope: if a call says it is waiting, ask the \
+user to answer it, then call job_status.";
 
 /// Where the server finds the project and its current settings (read on every call, so a
 /// change in PromptScope applies at once).
@@ -75,7 +82,7 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(40);
 fn reads_only(tool: &str) -> bool {
     matches!(
         tool,
-        "containers_status" | "container_logs" | "compose_config" | "job_status"
+        "containers_status" | "container_logs" | "compose_config" | "job_status" | "host_programs"
     )
 }
 
@@ -106,11 +113,13 @@ impl Call {
         } else {
             format!(" {}", self.args)
         };
+        let failed = if self.ok { "" } else { "refused/failed: " };
+        if self.tool == "run_on_host" {
+            return format!("agent → this computer:{args} → {failed}{}", self.result);
+        }
         format!(
-            "agent → containers: {}{args} → {}{}",
-            self.tool,
-            if self.ok { "" } else { "refused/failed: " },
-            self.result
+            "agent → containers: {}{args} → {failed}{}",
+            self.tool, self.result
         )
     }
 }
@@ -176,6 +185,17 @@ fn tools() -> Value {
         {"name": "job_status",
          "description": "How the last long call ended (up, build, exec…), or that it is still running. Calls that take longer than about 40 seconds go on in the background.",
          "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "host_programs",
+         "description": "The programs on the user's computer that run_on_host may run, and whether each run needs the user's approval.",
+         "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "run_on_host",
+         "description": "Run one of the allowed programs on the user's computer (not in this sandbox), in the project folder. No shell: give the program and its arguments separately. Paths under /workspace are mapped to the project folder there.",
+         "inputSchema": {"type": "object", "properties": {
+             "program": {"type": "string", "description": "A name from host_programs, e.g. yarn"},
+             "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments, one per item, e.g. [\"run\", \"build\"]"},
+             "cwd": {"type": "string", "description": "A folder in the project to run in (relative, or under /workspace); default the project folder"},
+             "timeout_seconds": {"type": "integer", "description": "Stop it after this long (default 600, at most 3600)"}},
+           "required": ["program"]}},
         {"name": "exec",
          "description": "Run a shell command inside a running service container (sh -c). Only for services the user allowed in PromptScope.",
          "inputSchema": {"type": "object", "properties": {
@@ -343,6 +363,9 @@ impl Server {
         match tokio::time::timeout(ANSWER_WITHIN, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err("the tool crashed".into()),
+            Err(_) if crate::host::waiting() => Ok(format!(
+                "`{name}` is waiting for the user's approval in PromptScope. Ask the user to answer it there, then call job_status to see how it ended. Do not start it again."
+            )),
             Err(_) => Ok(format!(
                 "`{name}` is still running ({} seconds so far; pulling images or building can take minutes). It goes on in the background. Call job_status in a minute to see how it ended. Do not start it again.",
                 ANSWER_WITHIN.as_secs()
@@ -401,7 +424,11 @@ impl Server {
         let call = Call {
             at: Utc::now(),
             tool: tool.to_string(),
-            args: describe_args(args),
+            args: if tool == "run_on_host" {
+                command_line(args)
+            } else {
+                describe_args(args)
+            },
             ok,
             result: first.chars().take(200).collect(),
         };
@@ -422,6 +449,11 @@ impl Server {
     /// Run a tool. `Err` is shown to the agent as a failed call.
     pub fn call(&self, name: &str, args: &Value) -> ToolResult {
         let pc = (self.setup.load)();
+        match name {
+            "host_programs" => return Ok(host_programs(&pc)),
+            "run_on_host" => return self.run_on_host(&pc, args),
+            _ => {}
+        }
         if !pc.enabled {
             return Err(
                 "Project containers are turned off in PromptScope (Sandbox → Project containers)."
@@ -620,6 +652,60 @@ impl Server {
         }
     }
 
+    fn run_on_host(&self, pc: &ProjectContainers, args: &Value) -> ToolResult {
+        use crate::host::{self, Answer};
+        if pc.host_programs.is_empty() {
+            return Err("The user allows no programs on their computer for this project. They can add some in PromptScope (Sandbox → Programs on this computer).".into());
+        }
+        let program = args["program"].as_str().unwrap_or("").trim();
+        if program.is_empty() {
+            return Err(format!(
+                "Say which program. Allowed: {}.",
+                host::names(&pc.host_programs)
+            ));
+        }
+        let argv: Vec<String> = match &args["args"] {
+            Value::Null => vec![],
+            Value::Array(a) => a
+                .iter()
+                .map(|v| v.as_str().map(String::from))
+                .collect::<Option<_>>()
+                .ok_or("`args` must be a list of strings.")?,
+            _ => return Err("`args` must be a list of strings, one argument per item.".into()),
+        };
+        let dir = &self.setup.project_dir;
+        let run = host::prepare(&pc.host_programs, dir, program, &argv, args["cwd"].as_str())?;
+        if run.needs_approval {
+            match host::ask(dir, &run, Duration::from_secs(600)) {
+                None => {
+                    return Err(format!(
+                        "`{}` needs the user's approval, and the PromptScope window that asks for it is not open. The user can open it, or let this program run without asking.",
+                        run.command
+                    ));
+                }
+                Some(Answer::Deny) => {
+                    return Err(format!("The user did not allow `{}`.", run.command));
+                }
+                Some(Answer::Once | Answer::Always) => {}
+            }
+        }
+        let secs = args["timeout_seconds"]
+            .as_u64()
+            .unwrap_or(600)
+            .clamp(1, 3600);
+        let (ok, out) = host::run(&run, Duration::from_secs(secs))?;
+        let out = if out.trim().is_empty() {
+            "(no output)".to_string()
+        } else {
+            out
+        };
+        if ok {
+            Ok(out)
+        } else {
+            Err(format!("`{}` failed:\n{out}", run.command))
+        }
+    }
+
     /// Join the stack's networks when the user allows it; a line for the agent.
     fn join(&self, pc: &ProjectContainers, cfg: &Config) -> String {
         if !pc.join_network {
@@ -637,6 +723,28 @@ impl Server {
             Err(e) => format!("Could not put the sandbox on the stack's network: {e:#}"),
         }
     }
+}
+
+/// The answer of `host_programs`.
+fn host_programs(pc: &ProjectContainers) -> String {
+    if pc.host_programs.is_empty() {
+        return "No programs on the user's computer are allowed for this project. The user can add some in PromptScope (Sandbox → Programs on this computer).".into();
+    }
+    let mut out = String::from(
+        "Programs you may run on the user's computer with run_on_host, in the project folder:\n",
+    );
+    for p in &pc.host_programs {
+        out.push_str(&format!(
+            "- {}: {}\n",
+            p.name,
+            if p.ask {
+                "asks the user before each new command"
+            } else {
+                "runs without asking"
+            }
+        ));
+    }
+    out
 }
 
 fn done(tool: &str, service: Option<&str>) -> String {
@@ -673,6 +781,19 @@ fn resolved_file(dir: &Path, cfg: &Config) -> anyhow::Result<PathBuf> {
     }
     std::fs::write(&f, serde_json::to_string_pretty(&cfg.value)?)?;
     Ok(f)
+}
+
+/// A `run_on_host` call as a command line: `yarn run build (in web)`.
+fn command_line(args: &Value) -> String {
+    let mut parts = vec![args["program"].as_str().unwrap_or("?").to_string()];
+    if let Some(a) = args["args"].as_array() {
+        parts.extend(a.iter().map(|v| v.as_str().unwrap_or("?").to_string()));
+    }
+    let mut line: String = parts.join(" ").chars().take(160).collect();
+    if let Some(c) = args["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
+        line.push_str(&format!(" (in {c})"));
+    }
+    line
 }
 
 fn describe_args(args: &Value) -> String {
@@ -772,6 +893,8 @@ mod tests {
             names.contains(&"containers_status")
                 && names.contains(&"exec")
                 && names.contains(&"up")
+                && names.contains(&"run_on_host")
+                && names.contains(&"host_programs")
         );
         let r = rt
             .block_on(s.message(json!({"jsonrpc": "2.0", "id": 2, "method": "nope"})))
@@ -794,6 +917,95 @@ mod tests {
             matches!(&events.lock().unwrap()[0], ProxyEvent::ToolCall(c) if !c.ok && c.tool == "containers_status")
         );
         assert_eq!(list_calls(logs.path()).len(), 1);
+    }
+
+    fn echo_program(ask: bool) -> (crate::compose::HostProgram, Vec<&'static str>) {
+        let (path, args) = if cfg!(windows) {
+            ("cmd.exe", vec!["/c", "echo", "hello from the host"])
+        } else {
+            ("sh", vec!["-c", "echo hello from the host"])
+        };
+        (
+            crate::compose::HostProgram {
+                name: "shell".into(),
+                path: PathBuf::from(path),
+                ask,
+                allowed: vec![],
+            },
+            args,
+        )
+    }
+
+    #[test]
+    fn host_programs_run_without_the_containers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (prog, args) = echo_program(false);
+        let pc = ProjectContainers {
+            host_programs: vec![prog],
+            ..Default::default()
+        };
+        let (s, events, _) = server(pc, dir.path().to_path_buf());
+        let list = s.call("host_programs", &json!({})).unwrap();
+        assert!(list.contains("shell: runs without asking"), "{list}");
+        let out = s
+            .call("run_on_host", &json!({"program": "shell", "args": args}))
+            .unwrap();
+        assert!(out.contains("hello from the host"), "{out}");
+        let e = s
+            .call("run_on_host", &json!({"program": "bash", "args": []}))
+            .unwrap_err();
+        assert!(e.contains("Allowed: shell"), "{e}");
+        let e = s
+            .call(
+                "run_on_host",
+                &json!({"program": "shell", "args": "rm -rf /"}),
+            )
+            .unwrap_err();
+        assert!(e.contains("list of strings"), "{e}");
+        // Through tools/call it is logged as a command line.
+        rt().block_on(s.message(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "run_on_host", "arguments": {"program": "shell", "args": args}}})));
+        let ev = events.lock().unwrap();
+        let ProxyEvent::ToolCall(c) = ev.last().unwrap() else {
+            panic!("no tool call event")
+        };
+        assert!(
+            c.text().starts_with("agent → this computer: shell "),
+            "{}",
+            c.text()
+        );
+    }
+
+    #[test]
+    fn a_denied_host_run_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut prog, args) = echo_program(true);
+        prog.name = "denied-shell".into();
+        let pc = ProjectContainers {
+            host_programs: vec![prog],
+            ..Default::default()
+        };
+        let (s, _, _) = server(pc, dir.path().to_path_buf());
+        crate::host::set_watcher(|| {});
+        let answerer = std::thread::spawn(|| {
+            for _ in 0..500 {
+                if let Some(r) = crate::host::pending()
+                    .into_iter()
+                    .find(|r| r.run.program == "denied-shell")
+                {
+                    crate::host::answer(r.id, crate::host::Answer::Deny);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let e = s
+            .call(
+                "run_on_host",
+                &json!({"program": "denied-shell", "args": args}),
+            )
+            .unwrap_err();
+        answerer.join().unwrap();
+        assert!(e.contains("did not allow"), "{e}");
     }
 
     #[test]

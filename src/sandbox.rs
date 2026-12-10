@@ -542,6 +542,7 @@ pub fn docker_hint(on: bool) -> String {
          \x20 containers_status, container_logs, compose_config, restart, start, stop,\n\
          \x20 up, build, down, exec\n\
          Services are reachable from here by their service name (e.g. http://web, db:5432).\n\
+         Programs the user allows on their computer (host_programs) run there with run_on_host.\n\
          If you don't have these tools, ask the user to start a new agent session."
     } else {
         "To let you manage this project's Docker Compose containers, the user can turn on\n\
@@ -594,7 +595,7 @@ pub fn prepare_containers(
     pc: &crate::compose::ProjectContainers,
 ) -> Vec<String> {
     let mut notes = vec![];
-    match register_mcp(pc.enabled) {
+    match register_mcp(pc.offers_tools()) {
         Ok(files) if !files.is_empty() => {
             notes.push(format!("Project containers: updated {files}"))
         }

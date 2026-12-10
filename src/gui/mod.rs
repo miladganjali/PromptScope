@@ -3,6 +3,7 @@
 
 mod chart_ui;
 mod containers_ui;
+mod host_ui;
 mod sandbox_ui;
 mod theme;
 mod usage_ui;
@@ -156,6 +157,7 @@ struct App {
     tab: Tab,
     usage: usage_ui::UsageState,
     session_filter: Option<usage_ui::SessionFilter>,
+    host: host_ui::HostState,
 }
 
 impl App {
@@ -195,6 +197,7 @@ impl App {
             tab: Tab::Requests,
             usage: Default::default(),
             session_filter: None,
+            host: Default::default(),
             icon: eframe::icon_data::from_png_bytes(ICON_PNG).ok().map(|i| {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [i.width as usize, i.height as usize],
@@ -206,6 +209,7 @@ impl App {
         };
         theme::apply(&cc.egui_ctx, app.settings.dark);
         app.reload_rows();
+        app.host_watch();
         app
     }
 
@@ -460,6 +464,10 @@ impl App {
             if self.sandbox_ready() {
                 ui.add_space(10.0);
                 card(ui, |ui| self.containers_ui(ui));
+            }
+            if self.settings.project_dir.is_some() {
+                ui.add_space(10.0);
+                card(ui, |ui| self.host_ui(ui));
             }
         } else {
             card(ui, |ui| self.local_ui(ui));
@@ -1263,6 +1271,7 @@ impl eframe::App for App {
             });
         let ctx = ui.ctx().clone();
         self.settings_window(&ctx);
+        self.host_approval_window(&ctx);
     }
 }
 

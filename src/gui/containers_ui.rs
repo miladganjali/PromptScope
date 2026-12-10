@@ -205,7 +205,8 @@ impl App {
                 pc.enabled = on;
                 changed = true;
                 if running {
-                    self.containers_register(on);
+                    // The server stays while programs on this computer are allowed.
+                    self.containers_register(pc.offers_tools());
                 }
                 if on {
                     self.sandbox.containers.report = None;

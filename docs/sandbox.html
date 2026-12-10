@@ -53,6 +53,7 @@
         <li><a href="#clipboard">Copy and paste</a></li>
         <li><a href="#inside">What's inside</a></li>
         <li><a href="#root">Install software as root</a></li>
+        <li><a href="#host">Programs on this computer</a></li>
         <li><a href="#certificate">The certificate</a></li>
         <li><a href="#settings">Settings</a></li>
         <li><a href="#troubleshooting">Troubleshooting</a></li>
@@ -149,6 +150,16 @@ apt-get install -y curl gnupg</pre></div>
         <p><strong>Root can undo the sandbox's protection.</strong> In the root shell you can change the firewall and certificates that keep the sandbox's traffic going through PromptScope. Only run commands you understand, never give an agent a root shell, and don't install software that starts its own <code>sudo</code> or root service for the agent user.</p>
       </div>
       <p>Downloads also go through PromptScope. If <code>apt-get</code> or <code>curl</code> can't connect, see <a href="#troubleshooting">An app says it has no internet</a>.</p>
+
+      <h2 id="host">Programs on this computer<a class="anchor" href="#host" aria-label="Link to Programs on this computer">#</a></h2>
+      <p>Some work is faster or only possible on your own computer: <code>yarn install</code> and builds on a big project, or Blender and Unreal. Under <strong>Sandbox → Programs on this computer</strong>, list the programs agents in the sandbox may run there, per project. Type a name (<code>yarn</code>, <code>node</code>, <code>blender</code>) to find it on your PATH, or <strong>Browse…</strong> for the program file.</p>
+      <p>The agents get two tools: <code>host_programs</code> lists them, and <code>run_on_host</code> runs one in the project folder on your computer. It takes a program and its arguments, with no shell, so nothing can be chained onto an allowed command. Paths under <code>/workspace</code> become the project folder. Start a new agent session after changing the list.</p>
+      <p>For each program you choose:</p>
+      <ul>
+        <li><strong>Ask each time</strong> (the default): each new command waits for your OK in the window. The prompt shows the command, and for <code>yarn</code>, <code>npm</code> and <code>pnpm</code> the <code>package.json</code> script it runs. <strong>Always allow this command</strong> stops asking for that exact command until its script changes.</li>
+        <li><strong>Run without asking:</strong> every run goes ahead. It is still listed with the requests.</li>
+      </ul>
+      <p>These programs run with your rights, outside the sandbox. The scripts and build files they run are in the project, which the agent can edit, so read what a run does before allowing it. <code>docker</code> here gives the agent the whole computer; <a href="containers.html">Project containers</a> is the limited way to let it run your stack.</p>
 
       <h2 id="certificate">The certificate<a class="anchor" href="#certificate" aria-label="Link to The certificate">#</a></h2>
       <ul>

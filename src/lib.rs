@@ -11,6 +11,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod compose;
 pub mod gui;
+pub mod host;
 pub mod launch;
 pub mod mcp;
 pub mod mitm;

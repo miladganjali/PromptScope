@@ -1,0 +1,324 @@
+//! Programs on this computer, a card below Project containers: which programs agents in the
+//! sandbox may run on this computer (`run_on_host`), and whether each run asks first. Also
+//! the window that asks.
+
+use eframe::egui::{self, RichText};
+
+use super::theme::{self, pal, primary_button};
+use super::{App, code_box};
+use crate::compose::{AllowedRun, HostProgram};
+use crate::host::{self, Answer};
+
+#[derive(Default)]
+pub(super) struct HostState {
+    open: bool,
+    /// The name typed in the Add field.
+    add: String,
+    note: Option<(bool, String)>,
+    /// The request the window last asked for attention for.
+    alerted: Option<u64>,
+}
+
+impl App {
+    /// Wake the window when an agent asks to run something.
+    pub(super) fn host_watch(&self) {
+        let ctx = self.ctx.clone();
+        host::set_watcher(move || ctx.request_repaint());
+    }
+
+    fn host_summary(&self) -> (String, egui::Color32) {
+        let p = if self.settings.dark {
+            theme::DARK
+        } else {
+            theme::LIGHT
+        };
+        let pc = self.settings.containers();
+        if pc.host_programs.is_empty() {
+            return (
+                "None: agents run everything inside the sandbox".into(),
+                p.muted,
+            );
+        }
+        let asks = pc.host_programs.iter().filter(|h| h.ask).count();
+        let mut text = host::names(&pc.host_programs);
+        if asks < pc.host_programs.len() {
+            text.push_str(&format!(
+                " · {} without asking",
+                pc.host_programs.len() - asks
+            ));
+        }
+        (text, p.warn)
+    }
+
+    pub(super) fn host_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        if self.settings.project_dir.is_none() {
+            return;
+        }
+        let mut pc = self.settings.containers();
+        let before = pc.offers_tools();
+        let mut changed = false;
+        let (summary, color) = self.host_summary();
+        let header = egui::CollapsingHeader::new(
+            RichText::new("🖥  Programs on this computer").strong(),
+        )
+        .id_salt("host-programs")
+        .open(Some(self.host.open))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    "Agents in the sandbox may run these programs on this computer, in the project \
+                     folder, with your rights: faster than the sandbox for installs and builds, but \
+                     not sandboxed. What they run (package.json scripts, build files) is in the \
+                     project, which the agent can edit, so read what a run will do before you allow it.",
+                )
+                .small()
+                .color(p.muted),
+            );
+            ui.add_space(4.0);
+            let mut remove = None;
+            for (i, h) in pc.host_programs.iter_mut().enumerate() {
+                ui.push_id(("host-program", i), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&h.name).strong().monospace());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            let mut ask = h.ask;
+                            if ui
+                                .checkbox(&mut ask, "Ask each time")
+                                .on_hover_text("On: each new command waits for your OK here (with \"always allow\"). Off: every run goes ahead without asking.")
+                                .changed()
+                            {
+                                h.ask = ask;
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(h.path.display().to_string())
+                            .small()
+                            .monospace()
+                            .color(p.muted),
+                    );
+                    if !h.ask {
+                        theme::note(
+                            ui,
+                            "Runs without asking: the agent can run anything this program can do.",
+                            p.warn,
+                            p.text,
+                        );
+                    }
+                    if h.name.eq_ignore_ascii_case("docker") {
+                        theme::note(
+                            ui,
+                            "docker gives the agent control of this whole computer (any container, any folder). Project containers above is the limited way to let it run the project's stack.",
+                            p.error,
+                            p.text,
+                        );
+                    }
+                    if !h.allowed.is_empty() {
+                        egui::CollapsingHeader::new(
+                            RichText::new(format!("Always allowed ({})", h.allowed.len())).small(),
+                        )
+                        .id_salt("allowed")
+                        .show(ui, |ui| {
+                            let mut drop = None;
+                            for (j, a) in h.allowed.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("✕").on_hover_text("Ask again").clicked() {
+                                        drop = Some(j);
+                                    }
+                                    ui.label(RichText::new(&a.command).small().monospace());
+                                });
+                            }
+                            if let Some(j) = drop {
+                                h.allowed.remove(j);
+                                changed = true;
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                });
+            }
+            if let Some(i) = remove {
+                pc.host_programs.remove(i);
+                changed = true;
+            }
+
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.host.add)
+                        .hint_text("program, e.g. yarn, node, blender")
+                        .desired_width(200.0),
+                );
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("Add").clicked() || enter {
+                    let name = self.host.add.trim().to_string();
+                    if !name.is_empty() {
+                        match host::find(&name) {
+                            Some(path) => {
+                                self.host.note = add_program(&mut pc, &name, path);
+                                changed |= self.host.note.as_ref().is_some_and(|(e, _)| !e);
+                                self.host.add.clear();
+                            }
+                            None => {
+                                self.host.note = Some((
+                                    true,
+                                    format!("`{name}` was not found on this computer's PATH. Use Browse… to pick the program."),
+                                ))
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .button("Browse…")
+                    .on_hover_text("Pick the program file, e.g. blender.exe or UnrealEditor-Cmd.exe")
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new().pick_file()
+                {
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    self.host.note = add_program(&mut pc, &name, path);
+                    changed |= self.host.note.as_ref().is_some_and(|(e, _)| !e);
+                }
+            });
+            if let Some((is_err, msg)) = &self.host.note {
+                let c = if *is_err { p.error } else { p.accent };
+                theme::note(ui, msg, c, p.text);
+            }
+        });
+        if header.header_response.clicked() {
+            self.host.open = !self.host.open;
+        }
+        if !self.host.open {
+            ui.label(RichText::new(summary).small().color(color));
+        }
+        if changed {
+            let after = pc.offers_tools();
+            self.settings.set_containers(pc);
+            self.save();
+            if after != before && self.sandbox.running() {
+                self.containers_register(after);
+            }
+        }
+    }
+
+    /// The window that asks about a run, while one waits.
+    pub(super) fn host_approval_window(&mut self, ctx: &egui::Context) {
+        let waiting = host::pending();
+        let Some(r) = waiting.first().cloned() else {
+            return;
+        };
+        if self.host.alerted != Some(r.id) {
+            self.host.alerted = Some(r.id);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Critical,
+            ));
+        }
+        let mut choice = None;
+        egui::Window::new("An agent wants to run a program on this computer")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(540.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                ui.label(RichText::new("Command").small().strong().color(p.muted));
+                code_box(ui, &r.run.command, "host-approval-command");
+                ui.label(
+                    RichText::new(format!("In {}", r.run.folder.display()))
+                        .small()
+                        .color(p.muted),
+                );
+                for line in &r.run.preview {
+                    theme::note(ui, line, p.warn, p.text);
+                }
+                ui.label(
+                    RichText::new(
+                        "It runs with your rights on this computer, outside the sandbox.",
+                    )
+                    .small()
+                    .color(p.muted),
+                );
+                if waiting.len() > 1 {
+                    ui.label(
+                        RichText::new(format!("{} more waiting after this one", waiting.len() - 1))
+                            .small()
+                            .color(p.muted),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button(&p, "Allow once")).clicked() {
+                        choice = Some(Answer::Once);
+                    }
+                    if ui
+                        .button("Always allow this command")
+                        .on_hover_text(if r.run.script_hash.is_some() {
+                            "Don't ask again for this exact command while the script stays the same"
+                        } else {
+                            "Don't ask again for this exact command"
+                        })
+                        .clicked()
+                    {
+                        choice = Some(Answer::Always);
+                    }
+                    if ui.button("Deny").clicked() {
+                        choice = Some(Answer::Deny);
+                    }
+                });
+            });
+        let Some(a) = choice else {
+            return;
+        };
+        if a == Answer::Always {
+            let key = crate::compose::key(&r.project);
+            let pc = self.settings.containers.entry(key).or_default();
+            if let Some(h) = pc
+                .host_programs
+                .iter_mut()
+                .find(|h| h.name == r.run.program)
+            {
+                h.allowed.push(AllowedRun {
+                    command: r.run.command.clone(),
+                    script_hash: r.run.script_hash.clone(),
+                });
+                self.save();
+            }
+        }
+        host::answer(r.id, a);
+    }
+}
+
+/// Add a program to the list; the note to show.
+fn add_program(
+    pc: &mut crate::compose::ProjectContainers,
+    name: &str,
+    path: std::path::PathBuf,
+) -> Option<(bool, String)> {
+    if name.is_empty() {
+        return Some((true, "That file has no name to call it by.".into()));
+    }
+    if pc
+        .host_programs
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case(name))
+    {
+        return Some((true, format!("`{name}` is already in the list.")));
+    }
+    let shown = path.display().to_string();
+    pc.host_programs.push(HostProgram {
+        name: name.to_string(),
+        path,
+        ask: true,
+        allowed: vec![],
+    });
+    Some((
+        false,
+        format!("Added `{name}` ({shown}). Agents see it in a new session."),
+    ))
+}

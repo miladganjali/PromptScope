@@ -187,6 +187,18 @@ promptscope sandbox containers allow web      # let the agent run commands in `w
 
 See [the project containers page](https://miladganjali.github.io/PromptScope/containers.html).
 
+### Programs on this computer
+
+Some work is faster or only possible on your own computer: `yarn install` and builds on a big project, or Blender and Unreal. Under **Sandbox → Programs on this computer**, list the programs agents in the sandbox may run there, per project. Type a name (`yarn`, `node`, `blender`) to find it on your PATH, or **Browse…** for the program file.
+
+The agents get two tools: `host_programs` lists them, and `run_on_host` runs one in the project folder on your computer. It takes a program and its arguments, with no shell, so nothing can be chained onto an allowed command. Paths under `/workspace` become the project folder.
+
+For each program you choose:
+- **Ask each time** (the default): each new command waits for your OK in the window. The prompt shows the command, and for `yarn`, `npm` and `pnpm` the `package.json` script it runs. **Always allow this command** stops asking for that exact command until its script changes.
+- **Run without asking:** every run goes ahead; it's still listed with the requests.
+
+These programs run with your rights, outside the sandbox. The scripts and build files they run are in the project, which the agent can edit, so read what a run does before allowing it. `docker` here gives the agent the whole computer; **Project containers** is the limited way to let it run your stack.
+
 ## Company proxy
 
 ```

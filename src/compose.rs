@@ -73,6 +73,37 @@ pub struct ProjectContainers {
     /// privileged mode, files outside the project…), even when approved. Off by default:
     /// many stacks need some of them, and the user approves them like any other setting.
     pub strict: bool,
+    /// Programs on this computer the agent may run (`run_on_host`). Empty: none.
+    pub host_programs: Vec<HostProgram>,
+}
+
+impl ProjectContainers {
+    /// Whether agents in the sandbox get the PromptScope MCP server at all.
+    pub fn offers_tools(&self) -> bool {
+        self.enabled || !self.host_programs.is_empty()
+    }
+}
+
+/// A program on this computer that agents in the sandbox may run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct HostProgram {
+    /// What the agent asks for, e.g. `yarn` or `blender`.
+    pub name: String,
+    /// The program on this computer.
+    pub path: PathBuf,
+    /// Ask before each run that isn't always-allowed (the default); off: run without asking.
+    pub ask: bool,
+    /// Runs the user always allows: the command line, and a hash of the script it ran
+    /// (so an edited `package.json` script needs a new approval).
+    pub allowed: Vec<AllowedRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AllowedRun {
+    pub command: String,
+    pub script_hash: Option<String>,
 }
 
 impl Default for ProjectContainers {
@@ -84,6 +115,7 @@ impl Default for ProjectContainers {
             join_network: true,
             approved: None,
             strict: false,
+            host_programs: vec![],
         }
     }
 }
@@ -579,10 +611,23 @@ fn run_full(mut cmd: std::process::Command, timeout: Duration) -> Result<Output>
 /// Run a command, killing it after `timeout`. Returns success and the last 16,000
 /// characters of stdout and stderr (tool results go to a model, so they stay short).
 pub fn run_capped(cmd: std::process::Command, timeout: Duration) -> Result<(bool, String)> {
-    const CAP: usize = 16_000;
     let o = run_full(cmd, timeout)?;
+    let out = cap_output(&o.stdout, &o.stderr);
+    match o.ok {
+        Some(ok) => Ok((ok, out)),
+        None => Ok((
+            false,
+            format!("{out}\n(stopped after {} seconds)", timeout.as_secs()),
+        )),
+    }
+}
+
+/// Standard output then error, cut to the last 16 000 characters: a tool result an agent
+/// reads should not be longer.
+pub fn cap_output(stdout: &str, stderr: &str) -> String {
+    const CAP: usize = 16_000;
     let mut out = String::new();
-    for text in [&o.stdout, &o.stderr] {
+    for text in [stdout, stderr] {
         if !text.trim().is_empty() {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -597,13 +642,7 @@ pub fn run_capped(cmd: std::process::Command, timeout: Duration) -> Result<(bool
             out.chars().skip(skip).collect::<String>()
         );
     }
-    match o.ok {
-        Some(ok) => Ok((ok, out)),
-        None => Ok((
-            false,
-            format!("{out}\n(stopped after {} seconds)", timeout.as_secs()),
-        )),
-    }
+    out
 }
 
 /// Docker Compose's warnings (`level=warning msg="…"`), as plain sentences.
