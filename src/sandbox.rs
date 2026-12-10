@@ -451,8 +451,9 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
 /// settings in the sandbox, keeping everything else in those files. A file it cannot read
 /// (JSON with comments, say) is left alone.
 const REGISTER_MCP: &str = r#"
-import json, os, sys
+import base64, json, os, sys
 mode, url, name = sys.argv[1], sys.argv[2], "promptscope"
+note = base64.b64decode(sys.argv[3]).decode() if len(sys.argv) > 3 else ""
 NL = chr(10)
 home = os.path.expanduser("~")
 changed = []
@@ -518,44 +519,155 @@ elif new:
     new += NL
 if new != old and (old or mode == "add"):
     write(path, new)
+
+# A note in each agent's own instructions file, between markers, so the user's text stays.
+START, END = "<!-- promptscope:start -->", "<!-- promptscope:end -->"
+
+def edit_note(path):
+    try:
+        with open(path) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    except Exception:
+        return
+    i, j = old.find(START), old.find(END)
+    rest = (old[:i] + old[j + len(END):]) if 0 <= i < j else old
+    rest = rest.strip(NL)
+    if note:
+        new = START + NL + note.strip(NL) + NL + END + NL + ((NL + rest + NL) if rest else "")
+    else:
+        new = (rest + NL) if rest else ""
+    if new == old:
+        return
+    if not new:
+        os.remove(path)
+        changed.append(path.replace(home, "~"))
+        return
+    write(path, new)
+
+for p in ["/.claude/CLAUDE.md", "/.codex/AGENTS.md", "/.gemini/GEMINI.md",
+          "/.config/opencode/AGENTS.md", "/.copilot/copilot-instructions.md"]:
+    edit_note(home + p)
 print(", ".join(changed))
 "#;
 
-/// Offer the project-containers tools to the agents in the sandbox (`on`), or take them
-/// away. Returns the files changed.
-pub fn register_mcp(on: bool) -> Result<String> {
+/// Offer the promptscope MCP tools to the agents in the sandbox when the project has
+/// something to offer (containers, programs or ports on this computer), or take them away,
+/// and tell the agents in their instructions files. Returns the files changed.
+pub fn register_mcp(pc: &crate::compose::ProjectContainers) -> Result<String> {
+    let on = pc.offers_tools();
     let mode = if on { "add" } else { "remove" };
+    let note = if on { agent_note(pc) } else { String::new() };
     let out = exec_agent(
-        &format!("python3 - {mode} {}", crate::mcp::URL),
+        &format!(
+            "python3 - {mode} {} {}",
+            crate::mcp::URL,
+            crate::mitm::base64_encode(note.as_bytes())
+        ),
         REGISTER_MCP.as_bytes(),
     )?;
-    install_docker_hint(on)?;
+    install_docker_hint(pc)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// What agents in the sandbox read at the start of each session (CLAUDE.md, AGENTS.md…):
+/// where things run and which tools reach the user's computer.
+pub fn agent_note(pc: &crate::compose::ProjectContainers) -> String {
+    let mut n = String::from(
+        "## PromptScope sandbox\n\n\
+         You run in the PromptScope sandbox, a Linux container. The project in /workspace is \
+         the user's folder on their own computer, shared with this sandbox. The `promptscope` \
+         MCP server links you to that computer; if you don't have its tools, ask the user to \
+         start a new session.\n",
+    );
+    if !pc.host_programs.is_empty() {
+        let names = crate::host::names(&pc.host_programs);
+        n.push_str(&format!(
+            "\n- **Programs on the user's computer: {names}.** Run them there with the \
+             `run_on_host` tool, not in this sandbox: the user's computer has the project's real \
+             installs, links, browsers and test tools, and is faster. There is no shell: give the \
+             program and its arguments separately. For a dev server or watcher pass \
+             `background: true`, then read its output with `host_output` (it can wait for a line \
+             such as `Local:`) and stop it with `host_stop`.\n"
+        ));
+        let ask: Vec<&str> = pc
+            .host_programs
+            .iter()
+            .filter(|p| p.ask)
+            .map(|p| p.name.as_str())
+            .collect();
+        if !ask.is_empty() {
+            n.push_str(&format!(
+                "- {} ask the user before each new command: if a call says it is waiting, tell \
+                 the user to answer in PromptScope, then call `job_status`.\n",
+                ask.join(", ")
+            ));
+        }
+    }
+    if !pc.host_programs.is_empty() || !pc.host_ports.is_empty() {
+        let mut line = String::from(
+            "- **Servers on the user's computer:** open them from here at \
+             `http://host.docker.internal:<port>`. The ports a server you started with \
+             `run_on_host` (background) listens on are open while it runs; `host_output` shows \
+             them.",
+        );
+        if !pc.host_ports.is_empty() {
+            let ports = pc
+                .host_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            line.push_str(&format!(" The user also opened: {ports}."));
+        }
+        line.push_str(" `localhost` here is this sandbox, not the user's computer.\n");
+        n.push_str(&line);
+    }
+    if pc.enabled {
+        n.push_str(
+            "- **Project containers:** this project's Docker Compose stack runs on the user's \
+             computer. Manage it with the `promptscope` tools (`containers_status` first), not \
+             with `docker`, which is not available here.\n",
+        );
+    }
+    n
 }
 
 /// What `docker` prints inside the sandbox, which has no Docker on purpose. Agents try
 /// `docker` first; this tells them what to use instead.
-pub fn docker_hint(on: bool) -> String {
-    let body = if on {
+pub fn docker_hint(pc: &crate::compose::ProjectContainers) -> String {
+    let mut body = if pc.enabled {
         "This project's containers run on the user's computer, outside the sandbox.\n\
          Use the \"promptscope\" MCP tools instead of docker / docker compose:\n\
          \x20 containers_status, container_logs, compose_config, restart, start, stop,\n\
          \x20 up, build, down, exec\n\
-         Services are reachable from here by their service name (e.g. http://web, db:5432).\n\
-         Programs the user allows on their computer (host_programs) run there with run_on_host.\n\
-         If you don't have these tools, ask the user to start a new agent session."
+         Services are reachable from here by their service name (e.g. http://web, db:5432).\n"
+            .to_string()
     } else {
         "To let you manage this project's Docker Compose containers, the user can turn on\n\
          \"Project containers\" in PromptScope (Sandbox card), then start a new agent session.\n\
-         You then get MCP tools to see, start, rebuild and read the logs of the containers."
+         You then get MCP tools to see, start, rebuild and read the logs of the containers.\n"
+            .to_string()
     };
+    if !pc.host_programs.is_empty() {
+        body.push_str(&format!(
+            "Programs the user allows on their computer ({}) run there with the run_on_host tool.\n",
+            crate::host::names(&pc.host_programs)
+        ));
+    }
+    if pc.offers_tools() {
+        body.push_str(
+            "If you don't have these tools, ask the user to start a new agent session.\n",
+        );
+    }
     format!(
-        "#!/bin/sh\n# Written by PromptScope.\ncat >&2 <<'EOF'\ndocker is not available inside the PromptScope sandbox, by design.\n{body}\nEOF\nexit 127\n"
+        "#!/bin/sh\n# Written by PromptScope.\ncat >&2 <<'EOF'\ndocker is not available inside the PromptScope sandbox, by design.\n{body}EOF\nexit 127\n"
     )
 }
 
 /// Put `docker` and `docker-compose` in the sandbox, printing `docker_hint`.
-fn install_docker_hint(on: bool) -> Result<()> {
+fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
     let mut child = docker()
         .args([
             "exec",
@@ -576,7 +688,7 @@ fn install_docker_hint(on: bool) -> Result<()> {
         .stdin
         .take()
         .context("docker exec stdin")?
-        .write_all(docker_hint(on).as_bytes())?;
+        .write_all(docker_hint(pc).as_bytes())?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
         bail!(
@@ -595,13 +707,11 @@ pub fn prepare_containers(
     pc: &crate::compose::ProjectContainers,
 ) -> Vec<String> {
     let mut notes = vec![];
-    match register_mcp(pc.offers_tools()) {
-        Ok(files) if !files.is_empty() => {
-            notes.push(format!("Project containers: updated {files}"))
-        }
+    match register_mcp(pc) {
+        Ok(files) if !files.is_empty() => notes.push(format!("PromptScope tools: updated {files}")),
         Ok(_) => {}
         Err(e) => notes.push(format!(
-            "Project containers: could not update the agents' settings: {e:#}"
+            "PromptScope tools: could not update the agents' settings: {e:#}"
         )),
     }
     if pc.enabled && pc.join_network {
@@ -719,6 +829,8 @@ pub fn sync_clipboard(
 }
 
 pub fn stop() -> Result<()> {
+    // Dev servers and watchers agents started on this computer go with the sandbox.
+    crate::host::stop_all();
     run(&["rm", "-f", CONTAINER]).map(|_| ())
 }
 
@@ -897,6 +1009,34 @@ pub fn intercept_config(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_agent_note_says_what_reaches_the_users_computer() {
+        let mut pc = crate::compose::ProjectContainers::default();
+        pc.host_programs.push(crate::compose::HostProgram {
+            name: "yarn".into(),
+            ask: true,
+            ..Default::default()
+        });
+        pc.host_ports = vec![8081];
+        let n = agent_note(&pc);
+        assert!(n.contains("Programs on the user's computer: yarn"), "{n}");
+        assert!(n.contains("yarn ask the user"), "{n}");
+        assert!(
+            n.contains("http://host.docker.internal:<port>") && n.contains("opened: 8081"),
+            "{n}"
+        );
+        assert!(!n.contains("Project containers"), "containers are off: {n}");
+        let hint = docker_hint(&pc);
+        assert!(
+            hint.contains("turn on") && hint.contains("run_on_host"),
+            "{hint}"
+        );
+        pc.enabled = true;
+        assert!(agent_note(&pc).contains("Project containers"));
+        assert!(docker_hint(&pc).contains("containers_status"));
+    }
+
     use super::*;
 
     #[test]

@@ -832,7 +832,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 dir.display()
             );
             if running {
-                crate::sandbox::register_mcp(pc.offers_tools())?;
+                crate::sandbox::register_mcp(&pc)?;
                 println!("Updated the agents in the running sandbox (start a new agent session).");
             }
         }

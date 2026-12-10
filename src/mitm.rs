@@ -228,6 +228,9 @@ struct State {
     passthrough: Vec<String>,
     company_proxy: Option<String>,
     mcp: Option<Arc<crate::mcp::Server>>,
+    /// For ports on this computer the user opened to the sandbox: never through the
+    /// company proxy.
+    direct: reqwest::Client,
 }
 
 pub struct InterceptHandle {
@@ -291,6 +294,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
             .collect(),
         company_proxy: cfg.company_proxy,
         mcp,
+        direct: crate::proxy::build_client(None)?,
     });
     let (tx, rx) = watch::channel(false);
     let tasks = listeners
@@ -381,6 +385,42 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
         };
     }
 
+    // This computer, as the sandbox names it: only the ports the user opened.
+    if let Some(authority) = req.uri().authority().map(|a| a.to_string()) {
+        let connect = req.method() == Method::CONNECT;
+        let (host, port) = split_authority(&authority, if connect { 443 } else { 80 });
+        if host.eq_ignore_ascii_case(HOST_ALIAS) {
+            let listed = st.mcp.as_ref().is_some_and(|m| m.host_port_allowed(port));
+            // Or a port a dev server the agent started with run_on_host listens on.
+            let by_job = !listed
+                && st.mcp.is_some()
+                && tokio::task::spawn_blocking(move || crate::host::port_open_by_job(port))
+                    .await
+                    .unwrap_or(false);
+            if !listed && !by_job {
+                return simple(
+                    StatusCode::FORBIDDEN,
+                    &format!(
+                        "PromptScope: port {port} on the user's computer is not open to the sandbox. Ports a dev server started with run_on_host (background) listens on open by themselves while it runs; for other servers the user can open the port in PromptScope (Sandbox → Programs on this computer)."
+                    ),
+                );
+            }
+            if !connect {
+                return to_host_port(&st.direct, req, port).await;
+            }
+            tokio::spawn(async move {
+                let Ok(upgraded) = hyper::upgrade::on(req).await else {
+                    return;
+                };
+                if let Ok(mut server) = connect_local(port).await {
+                    let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(upgraded), &mut server)
+                        .await;
+                }
+            });
+            return Response::new(Body::empty());
+        }
+    }
+
     if req.method() == Method::CONNECT {
         let Some(authority) = req.uri().authority().map(|a| a.to_string()) else {
             return simple(StatusCode::BAD_REQUEST, "CONNECT needs host:port");
@@ -416,6 +456,121 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
     let mut req = req.map(Body::new);
     req.headers_mut().remove(header::PROXY_AUTHORIZATION);
     forward(&st.shared, &upstream, req).await
+}
+
+/// How the sandbox names this computer.
+const HOST_ALIAS: &str = "host.docker.internal";
+
+/// A port on this computer's loopback: IPv4, or IPv6 for servers that listen on `::1` only
+/// (Node resolves `localhost` to it).
+async fn connect_local(port: u16) -> std::io::Result<TcpStream> {
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Ok(s) => Ok(s),
+        Err(e) => TcpStream::connect(("::1", port)).await.map_err(|_| e),
+    }
+}
+
+/// Send a plain HTTP request to a port on this computer, as `localhost`, which dev servers
+/// accept; redirects to `localhost` come back as `host.docker.internal`.
+async fn to_host_port(
+    client: &reqwest::Client,
+    req: Request<Incoming>,
+    port: u16,
+) -> Response<Body> {
+    let (parts, body) = req.into_parts();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/")
+        .to_string();
+    let Ok(bytes) = axum::body::to_bytes(Body::new(body), 256 * 1024 * 1024).await else {
+        return simple(
+            StatusCode::BAD_REQUEST,
+            "PromptScope: could not read the request",
+        );
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (k, v) in &parts.headers {
+        let n = k.as_str();
+        if n.starts_with("proxy-")
+            || matches!(
+                n,
+                "host"
+                    | "connection"
+                    | "keep-alive"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+            )
+        {
+            continue;
+        }
+        headers.append(k.clone(), v.clone());
+    }
+    if let Ok(h) = header::HeaderValue::from_str(&format!("localhost:{port}")) {
+        headers.insert(header::HOST, h);
+    }
+    let mut last = String::new();
+    for ip in ["127.0.0.1", "[::1]"] {
+        let sent = client
+            .request(parts.method.clone(), format!("http://{ip}:{port}{path}"))
+            .headers(headers.clone())
+            .body(bytes.clone())
+            .send()
+            .await;
+        let r = match sent {
+            Ok(r) => r,
+            Err(e) if e.is_connect() => {
+                last = e.to_string();
+                continue;
+            }
+            Err(e) => {
+                return simple(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("PromptScope: port {port} on the user's computer: {e}"),
+                );
+            }
+        };
+        let mut out = Response::builder().status(r.status());
+        for (k, v) in r.headers() {
+            if matches!(
+                k.as_str(),
+                "connection" | "keep-alive" | "transfer-encoding" | "content-length"
+            ) {
+                continue;
+            }
+            if k == header::LOCATION
+                && let Ok(l) = v.to_str()
+            {
+                let l = l
+                    .replace(
+                        &format!("//localhost:{port}"),
+                        &format!("//{HOST_ALIAS}:{port}"),
+                    )
+                    .replace(
+                        &format!("//127.0.0.1:{port}"),
+                        &format!("//{HOST_ALIAS}:{port}"),
+                    );
+                if let Ok(v) = header::HeaderValue::from_str(&l) {
+                    out = out.header(k, v);
+                }
+                continue;
+            }
+            out = out.header(k, v);
+        }
+        return out
+            .body(Body::from_stream(r.bytes_stream()))
+            .unwrap_or_else(|_| simple(StatusCode::BAD_GATEWAY, "PromptScope: bad reply"));
+    }
+    simple(
+        StatusCode::BAD_GATEWAY,
+        &format!(
+            "PromptScope: nothing answers on port {port} on the user's computer ({last}). Is the server running?"
+        ),
+    )
 }
 
 /// Decrypt the tunnel with a certificate for `host` and forward each request inside it.

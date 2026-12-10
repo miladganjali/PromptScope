@@ -266,6 +266,338 @@ pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
     })
 }
 
+// ------------------------------------------------------------ background runs
+
+/// A run that goes on after the call: a dev server, a watcher. Its output goes to a file.
+struct Job {
+    id: u64,
+    command: String,
+    log: PathBuf,
+    child: std::process::Child,
+    started: Instant,
+    /// How it ended, once it has.
+    ended: Option<String>,
+}
+
+static JOBS: Mutex<Vec<Job>> = Mutex::new(vec![]);
+static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
+
+/// Start it in the background, its output going to a file in `log_dir`. Returns the job
+/// number.
+pub fn start(p: &Prepared, log_dir: &Path) -> Result<u64, String> {
+    let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+    let dir = log_dir.join("host-runs");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let log = dir.join(format!(
+        "{}-{id}-{}.log",
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+        p.program
+    ));
+    let file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err_file = file.try_clone().map_err(|e| format!("{e}"))?;
+    let mut cmd = Command::new(&p.exe);
+    cmd.args(&p.args)
+        .current_dir(&p.folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::from(err_file));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start {}: {e}", p.exe.display()))?;
+    jobs().push(Job {
+        id,
+        command: p.command.clone(),
+        log,
+        child,
+        started: Instant::now(),
+        ended: None,
+    });
+    Ok(id)
+}
+
+fn jobs() -> std::sync::MutexGuard<'static, Vec<Job>> {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn refresh(j: &mut Job) {
+    if j.ended.is_none()
+        && let Ok(Some(s)) = j.child.try_wait()
+    {
+        j.ended = Some(match s.code() {
+            Some(c) => format!("exited with code {c}"),
+            None => "was stopped".into(),
+        });
+    }
+}
+
+fn state(j: &Job) -> String {
+    let secs = j.started.elapsed().as_secs();
+    let age = if secs < 120 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", secs / 60)
+    };
+    match &j.ended {
+        None => format!("job {}: `{}`, running for {age}", j.id, j.command),
+        Some(e) => format!("job {}: `{}`, {e}", j.id, j.command),
+    }
+}
+
+/// The background runs, one line each.
+pub fn list_jobs() -> String {
+    if jobs().is_empty() {
+        return "No background runs.".into();
+    }
+    let ports = job_ports();
+    let mut list = jobs();
+    list.iter_mut()
+        .map(|j| {
+            refresh(j);
+            format!("{}{}", state(j), listens(&ports, j.id))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `; listening on 5173, open from the sandbox at …`, or nothing.
+fn listens(ports: &[(u64, u16)], id: u64) -> String {
+    let mine: Vec<String> = ports
+        .iter()
+        .filter(|(j, _)| *j == id)
+        .map(|(_, p)| p.to_string())
+        .collect();
+    match mine.first() {
+        None => String::new(),
+        Some(first) => format!(
+            "; listening on {}: open it from the sandbox at http://host.docker.internal:{first}",
+            mine.join(", ")
+        ),
+    }
+}
+
+/// The last `lines` lines a job wrote.
+fn tail(log: &Path, lines: usize) -> String {
+    let Ok(bytes) = std::fs::read(log) else {
+        return String::new();
+    };
+    let from = bytes.len().saturating_sub(64 * 1024);
+    let text = String::from_utf8_lossy(&bytes[from..]);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// A job's state and the end of its output. With `until`, first wait up to `wait` for the
+/// output to contain it (or for the job to end).
+pub fn output(
+    id: u64,
+    lines: usize,
+    until: Option<&str>,
+    wait: Duration,
+) -> Result<String, String> {
+    let start = Instant::now();
+    loop {
+        let (log, ended) = {
+            let mut list = jobs();
+            let j = list
+                .iter_mut()
+                .find(|j| j.id == id)
+                .ok_or_else(|| format!("There is no background run {id}."))?;
+            refresh(j);
+            (j.log.clone(), j.ended.is_some())
+        };
+        let found = until.is_some_and(|u| {
+            std::fs::read(&log)
+                .map(|b| String::from_utf8_lossy(&b).contains(u))
+                .unwrap_or(false)
+        });
+        if until.is_none() || found || ended || start.elapsed() >= wait {
+            let ports = job_ports();
+            let list = jobs();
+            let j = list.iter().find(|j| j.id == id).ok_or("gone")?;
+            let mut head = format!("{}{}", state(j), listens(&ports, id));
+            if let Some(u) = until {
+                head.push_str(&if found {
+                    format!("; the output shows `{u}`")
+                } else {
+                    format!("; the output does not show `{u}` yet")
+                });
+            }
+            let t = tail(&log, lines);
+            return Ok(if t.trim().is_empty() {
+                format!("{head}\n(no output yet)")
+            } else {
+                format!("{head}\n{t}")
+            });
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Stop a job and everything it started.
+pub fn stop(id: u64) -> Result<String, String> {
+    let mut list = jobs();
+    let j = list
+        .iter_mut()
+        .find(|j| j.id == id)
+        .ok_or_else(|| format!("There is no background run {id}."))?;
+    refresh(j);
+    if j.ended.is_none() {
+        kill_tree(j.child.id());
+        let _ = j.child.kill();
+        let _ = j.child.wait();
+        j.ended = Some("was stopped".into());
+    }
+    Ok(state(j))
+}
+
+// --------------------------------------------- ports the background runs listen on
+
+/// (job, port) pairs.
+pub type JobPorts = Vec<(u64, u16)>;
+
+/// The ports running background jobs (or any process they started) listen on, with the
+/// job. These are open to the sandbox while the job runs: the agent started the server, so
+/// it may open it. Asking the system costs about a second, so the answer is kept briefly.
+pub fn job_ports() -> JobPorts {
+    static CACHE: Mutex<Option<(Instant, JobPorts)>> = Mutex::new(None);
+    let roots: Vec<(u64, u32)> = {
+        let mut list = jobs();
+        list.iter_mut()
+            .filter_map(|j| {
+                refresh(j);
+                j.ended.is_none().then(|| (j.id, j.child.id()))
+            })
+            .collect()
+    };
+    if roots.is_empty() {
+        return vec![];
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, ports)) = cache.as_ref()
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return ports.clone();
+    }
+    let parents = parent_pids();
+    let mut out = vec![];
+    for (port, pid) in listening() {
+        let mut p = pid;
+        for _ in 0..64 {
+            if let Some((job, _)) = roots.iter().find(|(_, root)| *root == p) {
+                out.push((*job, port));
+                break;
+            }
+            match parents.get(&p) {
+                Some(&up) if up != 0 && up != p => p = up,
+                _ => break,
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    *cache = Some((Instant::now(), out.clone()));
+    out
+}
+
+/// Whether a running background job listens on this port.
+pub fn port_open_by_job(port: u16) -> bool {
+    job_ports().iter().any(|(_, p)| *p == port)
+}
+
+fn quiet(cmd: &str, args: &[&str]) -> String {
+    let mut c = Command::new(cmd);
+    c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c.output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// Each process's parent.
+fn parent_pids() -> std::collections::HashMap<u32, u32> {
+    let text = if cfg!(windows) {
+        quiet(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }",
+            ],
+        )
+    } else {
+        quiet("ps", &["-A", "-o", "pid=", "-o", "ppid="])
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Listening TCP ports and the process of each.
+fn listening() -> Vec<(u16, u32)> {
+    if cfg!(windows) {
+        parse_netstat(&quiet("netstat", &["-ano"]))
+    } else {
+        // lsof -F: a `p<pid>` line, then an `n<address>:<port>` line per socket.
+        let mut out = vec![];
+        let mut pid = 0;
+        for l in quiet("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]).lines() {
+            if let Some(p) = l.strip_prefix('p') {
+                pid = p.parse().unwrap_or(0);
+            } else if let Some(n) = l.strip_prefix('n')
+                && let Some(port) = n.rsplit(':').next().and_then(|p| p.parse().ok())
+            {
+                out.push((port, pid));
+            }
+        }
+        out
+    }
+}
+
+/// `TCP  [::1]:5173  [::]:0  LISTENING  4242` lines of `netstat -ano`.
+fn parse_netstat(text: &str) -> Vec<(u16, u32)> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() != 5 || !f[0].eq_ignore_ascii_case("TCP") || f[3] != "LISTENING" {
+                return None;
+            }
+            Some((f[1].rsplit(':').next()?.parse().ok()?, f[4].parse().ok()?))
+        })
+        .collect()
+}
+
+/// Stop every background run: when the sandbox stops or PromptScope quits.
+pub fn stop_all() {
+    let mut list = jobs();
+    for j in list.iter_mut() {
+        refresh(j);
+        if j.ended.is_none() {
+            kill_tree(j.child.id());
+            let _ = j.child.kill();
+            let _ = j.child.wait();
+            j.ended = Some("was stopped".into());
+        }
+    }
+}
+
 fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
@@ -550,6 +882,79 @@ mod tests {
         let (ok, out) = run(&p, Duration::from_secs(2)).unwrap();
         assert!(!ok && out.contains("stopped after 2 seconds"), "{out}");
         assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_background_run_is_read_and_stopped() {
+        let t = project();
+        let (exe, args) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                s(&[
+                    "-NoProfile",
+                    "-Command",
+                    "Write-Output 'Local: http://localhost:5173'; Start-Sleep 60",
+                ]),
+            )
+        } else {
+            (
+                "sh",
+                s(&["-c", "echo 'Local: http://localhost:5173'; sleep 60"]),
+            )
+        };
+        let mut server = program("server", false);
+        server.path = PathBuf::from(exe);
+        let p = prepare(&[server], t.path(), "server", &args, None).unwrap();
+        let id = start(&p, t.path()).unwrap();
+        let out = output(id, 20, Some("Local:"), Duration::from_secs(20)).unwrap();
+        assert!(
+            out.contains("running") && out.contains("shows `Local:`"),
+            "{out}"
+        );
+        assert!(out.contains("http://localhost:5173"), "{out}");
+        assert!(list_jobs().contains(&format!("job {id}:")));
+        let stopped = stop(id).unwrap();
+        assert!(stopped.contains("was stopped"), "{stopped}");
+        assert!(output(999_999, 5, None, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn the_port_a_background_run_listens_on_is_found() {
+        let t = project();
+        let port = 18093;
+        let (exe, args) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                s(&[
+                    "-NoProfile",
+                    "-Command",
+                    "$l = [System.Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 18093); $l.Start(); Start-Sleep 60",
+                ]),
+            )
+        } else {
+            (
+                "python3",
+                s(&["-m", "http.server", "18093", "--bind", "127.0.0.1"]),
+            )
+        };
+        let mut server = program("listener", false);
+        server.path = PathBuf::from(exe);
+        let p = prepare(&[server], t.path(), "listener", &args, None).unwrap();
+        let id = start(&p, t.path()).unwrap();
+        let start_at = Instant::now();
+        while !port_open_by_job(port) && start_at.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let found = job_ports();
+        stop(id).unwrap();
+        assert!(found.contains(&(id, port)), "{found:?}");
+        assert!(list_jobs().contains("was stopped"));
+    }
+
+    #[test]
+    fn netstat_lines_are_read() {
+        let text = "  Proto  Local Address  Foreign Address  State  PID\n  TCP    127.0.0.1:5173   0.0.0.0:0   LISTENING   4242\n  TCP    [::1]:18082   [::]:0   LISTENING   77\n  TCP    127.0.0.1:5000   127.0.0.1:6000   ESTABLISHED   1\n  UDP    0.0.0.0:53   *:*   9";
+        assert_eq!(parse_netstat(text), [(5173, 4242), (18082, 77)]);
     }
 
     #[test]

@@ -26,21 +26,31 @@ const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-
 /// Where tool calls are kept, in the log folder, so the list shows them after a restart.
 pub const CALLS_FILE: &str = "container-calls.jsonl";
 
-const INSTRUCTIONS: &str = "These tools manage this project's Docker Compose containers, which run on the \
-user's computer, outside this sandbox. Use containers_status first. Calls that \
-take longer than about 40 seconds (pulling images, building, long commands) go on in the background: \
-then call job_status to see how they ended, and never start them again meanwhile. Services are reached from the sandbox \
-by their service name (for example http://web:80 or db:5432). `up` and `build` need the user's approval in \
-PromptScope whenever the compose configuration changed; if a call says it is waiting for approval, ask the \
-user to approve it and try again. The user may also have PromptScope refuse settings that give containers \
-power over the host (privileged mode, host networking, the Docker socket, files outside the project).
+const INSTRUCTIONS: &str = "This server is PromptScope's link from this sandbox to the user's computer. \
+Which tools work depends on what the user turned on in PromptScope.
 
-The user may also allow some programs on their computer (for example yarn, node or blender): \
-host_programs lists them, and run_on_host runs one in the project folder on the user's computer, \
-which is faster than this sandbox for builds and installs. Pass the program and its arguments \
-separately; there is no shell, so no pipes or &&. Paths under /workspace are mapped to the project \
-folder. A run may need the user's approval in PromptScope: if a call says it is waiting, ask the \
-user to answer it, then call job_status.";
+Project containers (containers_status, container_logs, compose_config, restart, start, stop, up, build, \
+down, exec) manage this project's Docker Compose containers, which run on the user's computer, outside this \
+sandbox. Use containers_status first. Services are reached from the sandbox by their service name (for \
+example http://web:80 or db:5432). `up` and `build` need the user's approval in PromptScope whenever the \
+compose configuration changed; if a call says it is waiting for approval, ask the user to approve it and try \
+again. The user may also have PromptScope refuse settings that give containers power over the host \
+(privileged mode, host networking, the Docker socket, files outside the project).
+
+Programs on the user's computer: host_programs lists the programs the user allows (for example yarn, node, \
+npx, cypress or blender) and the ports you may open there. run_on_host runs one in the project folder on the \
+user's computer: use it instead of running those programs here, because the user's computer has the real \
+tools, browsers and links, and is faster. Pass the program and its arguments separately; there is no shell, \
+so no pipes or &&. Paths under /workspace are mapped to the project folder. For something that keeps \
+running (a dev server, a watcher) pass background: true, then read its output with host_output (it can wait \
+for a line such as `Local:`) and stop it with host_stop. A server on the user's computer is reached from \
+this sandbox at http://host.docker.internal:<port>: the ports your background runs listen on open by \
+themselves while they run (host_output shows them), and host_programs lists any others the user opened. \
+`localhost` here is this sandbox, not the user's computer.
+
+Calls that take longer than about 40 seconds go on in the background: then call job_status to see how they \
+ended, and never start them again meanwhile. A run may need the user's approval in PromptScope: if a call \
+says it is waiting, ask the user to answer it, then call job_status.";
 
 /// Where the server finds the project and its current settings (read on every call, so a
 /// change in PromptScope applies at once).
@@ -82,7 +92,13 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(40);
 fn reads_only(tool: &str) -> bool {
     matches!(
         tool,
-        "containers_status" | "container_logs" | "compose_config" | "job_status" | "host_programs"
+        "containers_status"
+            | "container_logs"
+            | "compose_config"
+            | "job_status"
+            | "host_programs"
+            | "host_output"
+            | "host_stop"
     )
 }
 
@@ -194,8 +210,21 @@ fn tools() -> Value {
              "program": {"type": "string", "description": "A name from host_programs, e.g. yarn"},
              "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments, one per item, e.g. [\"run\", \"build\"]"},
              "cwd": {"type": "string", "description": "A folder in the project to run in (relative, or under /workspace); default the project folder"},
-             "timeout_seconds": {"type": "integer", "description": "Stop it after this long (default 600, at most 3600)"}},
+             "timeout_seconds": {"type": "integer", "description": "Stop it after this long (default 600, at most 3600). Not for background runs"},
+             "background": {"type": "boolean", "description": "Keep it running after the call (a dev server, a watcher): returns a job number for host_output and host_stop"}},
            "required": ["program"]}},
+        {"name": "host_output",
+         "description": "Whether a background run_on_host job still runs, and the end of its output. Without job, lists the background runs.",
+         "inputSchema": {"type": "object", "properties": {
+             "job": {"type": "integer", "description": "The job number run_on_host gave"},
+             "lines": {"type": "integer", "description": "How many of the last lines to show (default 60, at most 400)"},
+             "until": {"type": "string", "description": "Wait until the output contains this text, e.g. `Local:` or `compiled`"},
+             "wait_seconds": {"type": "integer", "description": "How long to wait for `until` (default 25, at most 30); call again to wait longer"}}}},
+        {"name": "host_stop",
+         "description": "Stop a background run_on_host job and everything it started.",
+         "inputSchema": {"type": "object", "properties": {
+             "job": {"type": "integer", "description": "The job number run_on_host gave"}},
+           "required": ["job"]}},
         {"name": "exec",
          "description": "Run a shell command inside a running service container (sh -c). Only for services the user allowed in PromptScope.",
          "inputSchema": {"type": "object", "properties": {
@@ -217,6 +246,11 @@ impl Server {
             running: std::sync::Mutex::new(None),
             finished: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Whether the user lets the sandbox open this port on this computer.
+    pub fn host_port_allowed(&self, port: u16) -> bool {
+        (self.setup.load)().host_ports.contains(&port)
     }
 
     /// Answer one HTTP request.
@@ -452,6 +486,23 @@ impl Server {
         match name {
             "host_programs" => return Ok(host_programs(&pc)),
             "run_on_host" => return self.run_on_host(&pc, args),
+            "host_output" => {
+                return match args["job"].as_u64() {
+                    None => Ok(crate::host::list_jobs()),
+                    Some(id) => crate::host::output(
+                        id,
+                        args["lines"].as_u64().unwrap_or(60).clamp(1, 400) as usize,
+                        args["until"].as_str().filter(|u| !u.is_empty()),
+                        Duration::from_secs(args["wait_seconds"].as_u64().unwrap_or(25).min(30)),
+                    ),
+                };
+            }
+            "host_stop" => {
+                return match args["job"].as_u64() {
+                    Some(id) => crate::host::stop(id),
+                    None => Err("Say which job (the number run_on_host gave).".into()),
+                };
+            }
             _ => {}
         }
         if !pc.enabled {
@@ -689,6 +740,13 @@ impl Server {
                 Some(Answer::Once | Answer::Always) => {}
             }
         }
+        if args["background"].as_bool() == Some(true) {
+            let id = host::start(&run, &self.log_dir)?;
+            return Ok(format!(
+                "Started `{}` in the background as job {id} on the user's computer. Read its output with host_output (job {id}, e.g. until `Local:`), stop it with host_stop. The ports it listens on are open to this sandbox while it runs, at http://host.docker.internal:<port>; host_output shows which.",
+                run.command
+            ));
+        }
         let secs = args["timeout_seconds"]
             .as_u64()
             .unwrap_or(600)
@@ -727,24 +785,51 @@ impl Server {
 
 /// The answer of `host_programs`.
 fn host_programs(pc: &ProjectContainers) -> String {
-    if pc.host_programs.is_empty() {
-        return "No programs on the user's computer are allowed for this project. The user can add some in PromptScope (Sandbox → Programs on this computer).".into();
-    }
-    let mut out = String::from(
-        "Programs you may run on the user's computer with run_on_host, in the project folder:\n",
+    let mut out = if pc.host_programs.is_empty() {
+        "No programs on the user's computer are allowed for this project. The user can add some in PromptScope (Sandbox → Programs on this computer).
+".to_string()
+    } else {
+        let mut out = String::from(
+            "Programs you may run on the user's computer with run_on_host, in the project folder:
+",
+        );
+        for p in &pc.host_programs {
+            out.push_str(&format!(
+                "- {}: {}
+",
+                p.name,
+                if p.ask {
+                    "asks the user before each new command"
+                } else {
+                    "runs without asking"
+                }
+            ));
+        }
+        out
+    };
+    out.push_str(
+        "\nA server you start with run_on_host (background) is open to this sandbox while it runs, at http://host.docker.internal:<port> (`localhost` here is this sandbox).\n",
     );
-    for p in &pc.host_programs {
+    if !pc.host_ports.is_empty() {
         out.push_str(&format!(
-            "- {}: {}\n",
-            p.name,
-            if p.ask {
-                "asks the user before each new command"
-            } else {
-                "runs without asking"
-            }
+            "Other ports the user opened: {}.\n",
+            ports(&pc.host_ports)
+        ));
+    }
+    let jobs = crate::host::list_jobs();
+    if !jobs.starts_with("No ") {
+        out.push_str(&format!(
+            "
+Background runs:
+{jobs}
+"
         ));
     }
     out
+}
+
+fn ports(p: &[u16]) -> String {
+    p.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn done(tool: &str, service: Option<&str>) -> String {
@@ -792,6 +877,9 @@ fn command_line(args: &Value) -> String {
     let mut line: String = parts.join(" ").chars().take(160).collect();
     if let Some(c) = args["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
         line.push_str(&format!(" (in {c})"));
+    }
+    if args["background"].as_bool() == Some(true) {
+        line.push_str(" (background)");
     }
     line
 }
@@ -895,6 +983,8 @@ mod tests {
                 && names.contains(&"up")
                 && names.contains(&"run_on_host")
                 && names.contains(&"host_programs")
+                && names.contains(&"host_output")
+                && names.contains(&"host_stop")
         );
         let r = rt
             .block_on(s.message(json!({"jsonrpc": "2.0", "id": 2, "method": "nope"})))

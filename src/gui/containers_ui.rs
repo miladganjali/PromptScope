@@ -65,16 +65,17 @@ impl App {
     }
 
     /// Offer the tools to the agents in a running sandbox, or take them away.
-    pub(super) fn containers_register(&mut self, on: bool) {
+    pub(super) fn containers_register(&mut self, pc: compose::ProjectContainers) {
         let tx = self.sandbox.containers.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let r = sb::register_mcp(on)
+            let on = pc.offers_tools();
+            let r = sb::register_mcp(&pc)
                 .map(|_| {
                     if on {
-                        "Agents in the sandbox now have the project-containers tools (start a new agent session to see them)."
+                        "Agents in the sandbox are updated (start a new agent session to see the change)."
                     } else {
-                        "The project-containers tools were taken away from the agents in the sandbox."
+                        "The PromptScope tools were taken away from the agents in the sandbox."
                     }
                     .to_string()
                 })
@@ -206,7 +207,7 @@ impl App {
                 changed = true;
                 if running {
                     // The server stays while programs on this computer are allowed.
-                    self.containers_register(pc.offers_tools());
+                    self.containers_register(pc.clone());
                 }
                 if on {
                     self.sandbox.containers.report = None;

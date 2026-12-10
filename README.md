@@ -197,6 +197,12 @@ For each program you choose:
 - **Ask each time** (the default): each new command waits for your OK in the window. The prompt shows the command, and for `yarn`, `npm` and `pnpm` the `package.json` script it runs. **Always allow this command** stops asking for that exact command until its script changes.
 - **Run without asking:** every run goes ahead; it's still listed with the requests.
 
+For a dev server or watcher, agents pass `background: true`: the run keeps going, `host_output` shows its output (and can wait for a line such as `Local:`), and `host_stop` stops it. Background runs stop when the sandbox stops.
+
+Agents open a server on your computer at `http://host.docker.internal:<port>` from the sandbox. The ports a background run listens on (the dev server and anything it started) are open by themselves while it runs, and `host_output` tells the agent which they are. For servers you start yourself, list their ports under **Other ports the sandbox may open** (same card). PromptScope sends those requests to this computer's `localhost` (IPv4 or IPv6), never through a company proxy; other ports stay closed. `localhost` inside the sandbox is the sandbox itself.
+
+Agents read all this at the start of each session: PromptScope writes a short note into their instructions files in the sandbox (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` and others), between `promptscope` markers, so your own text there stays.
+
 These programs run with your rights, outside the sandbox. The scripts and build files they run are in the project, which the agent can edit, so read what a run does before allowing it. `docker` here gives the agent the whole computer; **Project containers** is the limited way to let it run your stack.
 
 ## Company proxy

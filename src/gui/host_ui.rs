@@ -15,6 +15,8 @@ pub(super) struct HostState {
     /// The name typed in the Add field.
     add: String,
     note: Option<(bool, String)>,
+    /// What the ports field shows, kept while the user types.
+    ports: Option<String>,
     /// The request the window last asked for attention for.
     alerted: Option<u64>,
 }
@@ -33,21 +35,24 @@ impl App {
             theme::LIGHT
         };
         let pc = self.settings.containers();
-        if pc.host_programs.is_empty() {
+        if pc.host_programs.is_empty() && pc.host_ports.is_empty() {
             return (
                 "None: agents run everything inside the sandbox".into(),
                 p.muted,
             );
         }
-        let asks = pc.host_programs.iter().filter(|h| h.ask).count();
-        let mut text = host::names(&pc.host_programs);
-        if asks < pc.host_programs.len() {
-            text.push_str(&format!(
-                " · {} without asking",
-                pc.host_programs.len() - asks
-            ));
+        let mut parts = vec![];
+        if !pc.host_programs.is_empty() {
+            parts.push(host::names(&pc.host_programs));
+            let free = pc.host_programs.iter().filter(|h| !h.ask).count();
+            if free > 0 {
+                parts.push(format!("{free} without asking"));
+            }
         }
-        (text, p.warn)
+        if !pc.host_ports.is_empty() {
+            parts.push(format!("ports {}", ports_text(&pc.host_ports)));
+        }
+        (parts.join(" · "), p.warn)
     }
 
     pub(super) fn host_ui(&mut self, ui: &mut egui::Ui) {
@@ -190,6 +195,35 @@ impl App {
                 let c = if *is_err { p.error } else { p.accent };
                 theme::note(ui, msg, c, p.text);
             }
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("Other ports the sandbox may open").strong());
+            ui.label(
+                RichText::new(
+                    "A dev server an agent starts with these programs is open to the sandbox by itself while it runs. List here the ports of other servers on this computer that agents may open, at http://host.docker.internal:<port>. Any program listening on such a port is reachable from the sandbox.",
+                )
+                .small()
+                .color(p.muted),
+            );
+            let shown = ports_text(&pc.host_ports);
+            let text = self.host.ports.get_or_insert_with(|| shown.clone());
+            let field = ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text("e.g. 8080, 5173")
+                    .desired_width(200.0),
+            );
+            if field.lost_focus() {
+                match parse_ports(text) {
+                    Ok(list) => {
+                        if list != pc.host_ports {
+                            pc.host_ports = list;
+                            changed = true;
+                        }
+                        self.host.ports = None;
+                    }
+                    Err(e) => self.host.note = Some((true, e)),
+                }
+            }
         });
         if header.header_response.clicked() {
             self.host.open = !self.host.open;
@@ -198,11 +232,10 @@ impl App {
             ui.label(RichText::new(summary).small().color(color));
         }
         if changed {
-            let after = pc.offers_tools();
-            self.settings.set_containers(pc);
+            self.settings.set_containers(pc.clone());
             self.save();
-            if after != before && self.sandbox.running() {
-                self.containers_register(after);
+            if self.sandbox.running() && (before || pc.offers_tools()) {
+                self.containers_register(pc);
             }
         }
     }
@@ -294,6 +327,28 @@ impl App {
     }
 }
 
+fn ports_text(ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `8080, 5173` (spaces or commas) as a sorted list.
+fn parse_ports(text: &str) -> Result<Vec<u16>, String> {
+    let mut out = vec![];
+    for part in text.split([',', ' ', ';']).filter(|s| !s.trim().is_empty()) {
+        match part.trim().parse::<u16>() {
+            Ok(p) if p > 0 => out.push(p),
+            _ => return Err(format!("`{}` is not a port (1 to 65535).", part.trim())),
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 /// Add a program to the list; the note to show.
 fn add_program(
     pc: &mut crate::compose::ProjectContainers,
@@ -321,4 +376,18 @@ fn add_program(
         false,
         format!("Added `{name}` ({shown}). Agents see it in a new session."),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_are_parsed() {
+        assert_eq!(parse_ports("8081, 5173 8081").unwrap(), [5173, 8081]);
+        assert_eq!(parse_ports("").unwrap(), Vec::<u16>::new());
+        assert!(parse_ports("80, x").is_err());
+        assert!(parse_ports("0").is_err());
+        assert_eq!(ports_text(&[5173, 8081]), "5173, 8081");
+    }
 }
