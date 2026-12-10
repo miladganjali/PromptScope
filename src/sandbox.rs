@@ -17,6 +17,56 @@ pub const DEFAULT_DESKTOP_PORT: u16 = 6080;
 const BASE_DOCKERFILE: &str = include_str!("../sandbox/base.Dockerfile");
 /// The proprietary tools, built on the user's machine on top of the base.
 const AGENTS_DOCKERFILE: &str = include_str!("../sandbox/agents.Dockerfile");
+/// VS Code, appended to the agents layer for the desktop image.
+const VSCODE_DOCKERFILE: &str = include_str!("../sandbox/vscode.Dockerfile");
+/// Ends the user's build script in the generated Dockerfile.
+const SCRIPT_END: &str = "PROMPTSCOPE_SCRIPT";
+
+/// Which sandbox: a terminal with the CLI agents, or a whole Linux desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxKind {
+    /// bash and the CLI agents; no desktop. Smaller and quicker to set up.
+    #[default]
+    Terminal,
+    /// A Linux desktop in the browser with Firefox and VS Code.
+    Desktop,
+}
+
+impl SandboxKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SandboxKind::Terminal => "Terminal only",
+            SandboxKind::Desktop => "Full desktop",
+        }
+    }
+
+    /// The target in base.Dockerfile.
+    fn target(self) -> &'static str {
+        match self {
+            SandboxKind::Terminal => "terminal",
+            SandboxKind::Desktop => "desktop",
+        }
+    }
+}
+
+/// What the sandbox image is made of, from the settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageSpec {
+    pub kind: SandboxKind,
+    /// apt package names, or `npm:<package>` (the settings file's `extra_packages`).
+    pub extra_packages: Vec<String>,
+    /// The user's own bash script, run as root at the end of the build. Not checked.
+    pub build_script: String,
+}
+
+/// Whether the build script can go in the generated Dockerfile.
+pub fn check_script(script: &str) -> Result<()> {
+    if script.lines().any(|l| l.trim() == SCRIPT_END) {
+        bail!("the build script may not contain a line `{SCRIPT_END}`");
+    }
+    Ok(())
+}
 /// Where `.github/workflows/sandbox-image.yml` publishes the base image.
 pub const BASE_REPO: &str = "ghcr.io/miladganjali/promptscope-sandbox-base";
 
@@ -72,21 +122,27 @@ fn run(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The base image for this version: tagged with the first 12 hex digits of the SHA-256 of
-/// `base.Dockerfile`, as the publishing workflow computes it with `sha256sum`.
-pub fn base_image() -> String {
+/// The base image for this version and kind: tagged with the first 12 hex digits of the
+/// SHA-256 of `base.Dockerfile`, as the publishing workflow computes it with `sha256sum`,
+/// and `-terminal` for the terminal image.
+pub fn base_image(kind: SandboxKind) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, BASE_DOCKERFILE.as_bytes());
     let hex: String = digest.as_ref()[..6]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!("{BASE_REPO}:{hex}")
+    match kind {
+        SandboxKind::Desktop => format!("{BASE_REPO}:{hex}"),
+        SandboxKind::Terminal => format!("{BASE_REPO}:{hex}-terminal"),
+    }
 }
 
-/// The agents layer plus a layer for the extra packages from the settings. Entries are apt
-/// package names, or `npm:<package>` for global npm packages.
-pub fn recipe(extra: &[String]) -> String {
-    let (npm, apt): (Vec<&str>, Vec<&str>) = extra
+/// The agents layer (with VS Code for the desktop), then a layer for the extra packages
+/// from the settings (apt package names, or `npm:<package>` for global npm packages), then
+/// the user's build script.
+pub fn recipe(spec: &ImageSpec) -> String {
+    let (npm, apt): (Vec<&str>, Vec<&str>) = spec
+        .extra_packages
         .iter()
         .map(|s| s.trim())
         .filter(|s| {
@@ -96,6 +152,9 @@ pub fn recipe(extra: &[String]) -> String {
         })
         .partition(|s| s.starts_with("npm:"));
     let mut r = AGENTS_DOCKERFILE.to_string();
+    if spec.kind == SandboxKind::Desktop {
+        r.push_str(VSCODE_DOCKERFILE);
+    }
     if !apt.is_empty() {
         r.push_str(&format!(
             "\nRUN apt-get update && apt-get install -y --no-install-recommends {} && rm -rf /var/lib/apt/lists/*\n",
@@ -109,6 +168,12 @@ pub fn recipe(extra: &[String]) -> String {
             names.join(" ")
         ));
     }
+    let script = spec.build_script.trim();
+    if !script.is_empty() {
+        r.push_str(&format!(
+            "\n# Your build script, from PromptScope's settings. PromptScope does not check it.\nRUN <<'{SCRIPT_END}'\nset -e\n{script}\n{SCRIPT_END}\n"
+        ));
+    }
     r
 }
 
@@ -119,12 +184,24 @@ pub(crate) fn fnv(s: &str) -> u64 {
     })
 }
 
-/// `promptscope-sandbox:<version>-<hash of the base image and the recipe>`.
-pub fn image_tag(extra: &[String]) -> String {
+/// `promptscope-sandbox:<version>-<kind>-<hash of the base image and the recipe>`. Each
+/// kind and script has its own tag, so switching never removes the other image.
+pub fn image_tag(spec: &ImageSpec) -> String {
     format!(
-        "{IMAGE}:{}-{:08x}",
+        "{IMAGE}:{}-{}-{:08x}",
         env!("CARGO_PKG_VERSION"),
-        fnv(&format!("{}\n{}", base_image(), recipe(extra))) as u32
+        spec.kind.target(),
+        fnv(&format!("{}\n{}", base_image(spec.kind), recipe(spec))) as u32
+    )
+}
+
+/// Whether a sandbox image from before the choice of kind (a desktop) is here; `None` when
+/// Docker cannot be asked.
+pub fn has_desktop_image() -> Option<bool> {
+    let out = run(&["image", "ls", "--format", "{{.Tag}}", IMAGE]).ok()?;
+    Some(
+        out.lines()
+            .any(|t| !t.trim().is_empty() && !t.contains("-terminal-")),
     )
 }
 
@@ -132,7 +209,7 @@ fn image_exists(image: &str) -> bool {
     run(&["image", "inspect", "--format", "{{.Id}}", image]).is_ok()
 }
 
-pub fn status(extra: &[String]) -> Status {
+pub fn status(spec: &ImageSpec) -> Status {
     match docker()
         .args(["version", "--format", "{{.Server.Version}}"])
         .stdin(Stdio::null())
@@ -150,7 +227,7 @@ pub fn status(extra: &[String]) -> Status {
     {
         return Status::Running;
     }
-    if !image_exists(&image_tag(extra)) {
+    if !image_exists(&image_tag(spec)) {
         return Status::NoImage;
     }
     Status::Stopped
@@ -200,17 +277,18 @@ fn proxy_for_container(url: &str) -> String {
 /// Set up the image, calling `on_line` for each line of output:
 /// 1. the base image: already here, else downloaded from GitHub, else built here
 ///    (`local` skips the download);
-/// 2. the agents layer and the extra packages, always built here.
+/// 2. the agents layer, the extra packages and the build script, always built here.
 ///
 /// Builds download through `company_proxy` when there is one (Docker keeps these build
 /// arguments out of the image). Downloads of the base image use Docker's own proxy setting.
 pub fn build(
-    extra: &[String],
+    spec: &ImageSpec,
     company_proxy: Option<&str>,
     local: bool,
     mut on_line: impl FnMut(String),
 ) -> Result<()> {
-    let base = base_image();
+    check_script(&spec.build_script)?;
+    let base = base_image(spec.kind);
     if image_exists(&base) {
         on_line(format!("Using the base image {base}."));
     } else {
@@ -233,13 +311,27 @@ pub fn build(
         }
         if !built {
             on_line(format!("Building the base image {base} here…"));
-            docker_build(BASE_DOCKERFILE, &base, company_proxy, &[], &mut on_line)?;
+            docker_build(
+                BASE_DOCKERFILE,
+                &base,
+                company_proxy,
+                &["--target".into(), spec.kind.target().into()],
+                &mut on_line,
+            )?;
         }
     }
-    on_line("Installing VS Code, Claude Code and Copilot from their vendors…".into());
+    on_line(match spec.kind {
+        SandboxKind::Terminal => "Installing Claude Code and Copilot from their vendors…".into(),
+        SandboxKind::Desktop => {
+            "Installing VS Code, Claude Code and Copilot from their vendors…".into()
+        }
+    });
+    if !spec.build_script.trim().is_empty() {
+        on_line("Then your build script (PromptScope does not check it).".into());
+    }
     docker_build(
-        &recipe(extra),
-        &image_tag(extra),
+        &recipe(spec),
+        &image_tag(spec),
         company_proxy,
         &["--build-arg".into(), format!("BASE={base}")],
         &mut on_line,
@@ -317,7 +409,7 @@ fn stream(mut cmd: Command, input: Option<String>, on_line: &mut impl FnMut(Stri
 }
 
 pub struct StartOptions<'a> {
-    pub extra: &'a [String],
+    pub spec: &'a ImageSpec,
     pub project_dir: &'a Path,
     pub ca_cert: &'a Path,
     pub proxy_port: u16,
@@ -331,7 +423,7 @@ pub fn start(o: &StartOptions) -> Result<()> {
     if !o.project_dir.is_dir() {
         bail!("project folder does not exist: {}", o.project_dir.display());
     }
-    let tag = image_tag(o.extra);
+    let tag = image_tag(o.spec);
     if !image_exists(&tag) {
         bail!("set up the sandbox image first");
     }
@@ -364,8 +456,6 @@ pub fn start(o: &StartOptions) -> Result<()> {
         "NET_ADMIN",
         "--shm-size",
         "1g",
-        "-p",
-        &publish,
         "--mount",
         &workspace,
         "--mount",
@@ -374,8 +464,12 @@ pub fn start(o: &StartOptions) -> Result<()> {
         &port,
         "-e",
         &ca,
-        &tag,
     ]);
+    // Only the desktop has a page to publish.
+    if o.spec.kind == SandboxKind::Desktop {
+        args.extend(["-p", &publish]);
+    }
+    args.push(&tag);
     run(&args)?;
     // The token is handed over in a root-only file, not as a container variable: every
     // `docker exec` shell would inherit a variable.
@@ -451,8 +545,9 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
 /// settings in the sandbox, keeping everything else in those files. A file it cannot read
 /// (JSON with comments, say) is left alone.
 const REGISTER_MCP: &str = r#"
-import json, os, sys
+import base64, json, os, sys
 mode, url, name = sys.argv[1], sys.argv[2], "promptscope"
+note = base64.b64decode(sys.argv[3]).decode() if len(sys.argv) > 3 else ""
 NL = chr(10)
 home = os.path.expanduser("~")
 changed = []
@@ -518,43 +613,155 @@ elif new:
     new += NL
 if new != old and (old or mode == "add"):
     write(path, new)
+
+# A note in each agent's own instructions file, between markers, so the user's text stays.
+START, END = "<!-- promptscope:start -->", "<!-- promptscope:end -->"
+
+def edit_note(path):
+    try:
+        with open(path) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    except Exception:
+        return
+    i, j = old.find(START), old.find(END)
+    rest = (old[:i] + old[j + len(END):]) if 0 <= i < j else old
+    rest = rest.strip(NL)
+    if note:
+        new = START + NL + note.strip(NL) + NL + END + NL + ((NL + rest + NL) if rest else "")
+    else:
+        new = (rest + NL) if rest else ""
+    if new == old:
+        return
+    if not new:
+        os.remove(path)
+        changed.append(path.replace(home, "~"))
+        return
+    write(path, new)
+
+for p in ["/.claude/CLAUDE.md", "/.codex/AGENTS.md", "/.gemini/GEMINI.md",
+          "/.config/opencode/AGENTS.md", "/.copilot/copilot-instructions.md"]:
+    edit_note(home + p)
 print(", ".join(changed))
 "#;
 
-/// Offer the project-containers tools to the agents in the sandbox (`on`), or take them
-/// away. Returns the files changed.
-pub fn register_mcp(on: bool) -> Result<String> {
+/// Offer the promptscope MCP tools to the agents in the sandbox when the project has
+/// something to offer (containers, programs or ports on this computer), or take them away,
+/// and tell the agents in their instructions files. Returns the files changed.
+pub fn register_mcp(pc: &crate::compose::ProjectContainers) -> Result<String> {
+    let on = pc.offers_tools();
     let mode = if on { "add" } else { "remove" };
+    let note = if on { agent_note(pc) } else { String::new() };
     let out = exec_agent(
-        &format!("python3 - {mode} {}", crate::mcp::URL),
+        &format!(
+            "python3 - {mode} {} {}",
+            crate::mcp::URL,
+            crate::mitm::base64_encode(note.as_bytes())
+        ),
         REGISTER_MCP.as_bytes(),
     )?;
-    install_docker_hint(on)?;
+    install_docker_hint(pc)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// What agents in the sandbox read at the start of each session (CLAUDE.md, AGENTS.md…):
+/// where things run and which tools reach the user's computer.
+pub fn agent_note(pc: &crate::compose::ProjectContainers) -> String {
+    let mut n = String::from(
+        "## PromptScope sandbox\n\n\
+         You run in the PromptScope sandbox, a Linux container. The project in /workspace is \
+         the user's folder on their own computer, shared with this sandbox. The `promptscope` \
+         MCP server links you to that computer; if you don't have its tools, ask the user to \
+         start a new session.\n",
+    );
+    if !pc.host_programs.is_empty() {
+        let names = crate::host::names(&pc.host_programs);
+        n.push_str(&format!(
+            "\n- **Programs on the user's computer: {names}.** Run them there with the \
+             `run_on_host` tool, not in this sandbox: the user's computer has the project's real \
+             installs, links, browsers and test tools, and is faster. There is no shell: give the \
+             program and its arguments separately. For a dev server or watcher pass \
+             `background: true`, then read its output with `host_output` (it can wait for a line \
+             such as `Local:`) and stop it with `host_stop`.\n"
+        ));
+        let ask: Vec<&str> = pc
+            .host_programs
+            .iter()
+            .filter(|p| p.ask)
+            .map(|p| p.name.as_str())
+            .collect();
+        if !ask.is_empty() {
+            n.push_str(&format!(
+                "- {} ask the user before each new command: if a call says it is waiting, tell \
+                 the user to answer in PromptScope, then call `job_status`.\n",
+                ask.join(", ")
+            ));
+        }
+    }
+    if !pc.host_programs.is_empty() || !pc.host_ports.is_empty() {
+        let mut line = String::from(
+            "- **Servers on the user's computer:** open them from here at \
+             `http://host.docker.internal:<port>`. The ports a server you started with \
+             `run_on_host` (background) listens on are open while it runs; `host_output` shows \
+             them.",
+        );
+        if !pc.host_ports.is_empty() {
+            let ports = pc
+                .host_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            line.push_str(&format!(" The user also opened: {ports}."));
+        }
+        line.push_str(" `localhost` here is this sandbox, not the user's computer.\n");
+        n.push_str(&line);
+    }
+    if pc.enabled {
+        n.push_str(
+            "- **Project containers:** this project's Docker Compose stack runs on the user's \
+             computer. Manage it with the `promptscope` tools (`containers_status` first), not \
+             with `docker`, which is not available here.\n",
+        );
+    }
+    n
 }
 
 /// What `docker` prints inside the sandbox, which has no Docker on purpose. Agents try
 /// `docker` first; this tells them what to use instead.
-pub fn docker_hint(on: bool) -> String {
-    let body = if on {
+pub fn docker_hint(pc: &crate::compose::ProjectContainers) -> String {
+    let mut body = if pc.enabled {
         "This project's containers run on the user's computer, outside the sandbox.\n\
          Use the \"promptscope\" MCP tools instead of docker / docker compose:\n\
          \x20 containers_status, container_logs, compose_config, restart, start, stop,\n\
          \x20 up, build, down, exec\n\
-         Services are reachable from here by their service name (e.g. http://web, db:5432).\n\
-         If you don't have these tools, ask the user to start a new agent session."
+         Services are reachable from here by their service name (e.g. http://web, db:5432).\n"
+            .to_string()
     } else {
         "To let you manage this project's Docker Compose containers, the user can turn on\n\
          \"Project containers\" in PromptScope (Sandbox card), then start a new agent session.\n\
-         You then get MCP tools to see, start, rebuild and read the logs of the containers."
+         You then get MCP tools to see, start, rebuild and read the logs of the containers.\n"
+            .to_string()
     };
+    if !pc.host_programs.is_empty() {
+        body.push_str(&format!(
+            "Programs the user allows on their computer ({}) run there with the run_on_host tool.\n",
+            crate::host::names(&pc.host_programs)
+        ));
+    }
+    if pc.offers_tools() {
+        body.push_str(
+            "If you don't have these tools, ask the user to start a new agent session.\n",
+        );
+    }
     format!(
-        "#!/bin/sh\n# Written by PromptScope.\ncat >&2 <<'EOF'\ndocker is not available inside the PromptScope sandbox, by design.\n{body}\nEOF\nexit 127\n"
+        "#!/bin/sh\n# Written by PromptScope.\ncat >&2 <<'EOF'\ndocker is not available inside the PromptScope sandbox, by design.\n{body}EOF\nexit 127\n"
     )
 }
 
 /// Put `docker` and `docker-compose` in the sandbox, printing `docker_hint`.
-fn install_docker_hint(on: bool) -> Result<()> {
+fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
     let mut child = docker()
         .args([
             "exec",
@@ -575,7 +782,7 @@ fn install_docker_hint(on: bool) -> Result<()> {
         .stdin
         .take()
         .context("docker exec stdin")?
-        .write_all(docker_hint(on).as_bytes())?;
+        .write_all(docker_hint(pc).as_bytes())?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
         bail!(
@@ -594,13 +801,11 @@ pub fn prepare_containers(
     pc: &crate::compose::ProjectContainers,
 ) -> Vec<String> {
     let mut notes = vec![];
-    match register_mcp(pc.enabled) {
-        Ok(files) if !files.is_empty() => {
-            notes.push(format!("Project containers: updated {files}"))
-        }
+    match register_mcp(pc) {
+        Ok(files) if !files.is_empty() => notes.push(format!("PromptScope tools: updated {files}")),
         Ok(_) => {}
         Err(e) => notes.push(format!(
-            "Project containers: could not update the agents' settings: {e:#}"
+            "PromptScope tools: could not update the agents' settings: {e:#}"
         )),
     }
     if pc.enabled && pc.join_network {
@@ -718,6 +923,8 @@ pub fn sync_clipboard(
 }
 
 pub fn stop() -> Result<()> {
+    // Dev servers and watchers agents started on this computer go with the sandbox.
+    crate::host::stop_all();
     run(&["rm", "-f", CONTAINER]).map(|_| ())
 }
 
@@ -729,6 +936,113 @@ pub fn reset() -> Result<()> {
         Err(e) if e.to_string().contains("no such volume") => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// What the sandbox left in Docker, for `promptscope cleanup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockerLeftovers {
+    NotInstalled,
+    /// Docker is installed but its engine is not running, so nothing can be checked.
+    NotRunning,
+    Found {
+        container: bool,
+        volume: bool,
+        /// Sandbox images first, then the base images they are built on.
+        images: Vec<String>,
+    },
+}
+
+impl DockerLeftovers {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            DockerLeftovers::Found {
+                container,
+                volume,
+                images,
+            } => !container && !volume && images.is_empty(),
+            _ => true,
+        }
+    }
+}
+
+/// The commands that remove the sandbox by hand, for when Docker is not running.
+pub const MANUAL_CLEANUP: &str = "docker rm -f promptscope-sandbox\n\
+docker volume rm promptscope-home\n\
+docker image rm $(docker images -q promptscope-sandbox) $(docker images -q ghcr.io/miladganjali/promptscope-sandbox-base)";
+
+pub fn docker_leftovers() -> DockerLeftovers {
+    match docker()
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Err(_) => return DockerLeftovers::NotInstalled,
+        Ok(o) if !o.status.success() => return DockerLeftovers::NotRunning,
+        Ok(_) => {}
+    }
+    let lines = |args: &[&str]| -> Vec<String> {
+        run(args)
+            .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+            .unwrap_or_default()
+    };
+    let container = lines(&["ps", "-a", "--format", "{{.Names}}"])
+        .iter()
+        .any(|n| n == CONTAINER);
+    let volume = lines(&["volume", "ls", "--format", "{{.Name}}"])
+        .iter()
+        .any(|n| n == HOME_VOLUME);
+    let mut ours = vec![];
+    let mut bases = vec![];
+    for l in lines(&["images", "--format", "{{.Repository}}\t{{.Tag}}\t{{.ID}}"]) {
+        let mut f = l.split('\t');
+        let (Some(repo), Some(tag), Some(id)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let name = if tag == "<none>" {
+            id.to_string()
+        } else {
+            format!("{repo}:{tag}")
+        };
+        if repo == IMAGE {
+            ours.push(name);
+        } else if repo == BASE_REPO {
+            bases.push(name);
+        }
+    }
+    ours.extend(bases);
+    DockerLeftovers::Found {
+        container,
+        volume,
+        images: ours,
+    }
+}
+
+/// Remove what `docker_leftovers` found. Returns what could not be removed.
+pub fn remove_docker_leftovers(l: &DockerLeftovers) -> Vec<String> {
+    let DockerLeftovers::Found {
+        container,
+        volume,
+        images,
+    } = l
+    else {
+        return vec![];
+    };
+    let mut problems = vec![];
+    let mut try_run = |args: &[&str]| {
+        if let Err(e) = run(args) {
+            problems.push(e.to_string());
+        }
+    };
+    if *container {
+        try_run(&["rm", "-f", CONTAINER]);
+    }
+    if *volume {
+        try_run(&["volume", "rm", HOME_VOLUME]);
+    }
+    for image in images {
+        try_run(&["image", "rm", image]);
+    }
+    problems
 }
 
 pub fn desktop_url(port: u16) -> String {
@@ -789,15 +1103,74 @@ pub fn intercept_config(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_agent_note_says_what_reaches_the_users_computer() {
+        let mut pc = crate::compose::ProjectContainers::default();
+        pc.host_programs.push(crate::compose::HostProgram {
+            name: "yarn".into(),
+            ask: true,
+            ..Default::default()
+        });
+        pc.host_ports = vec![8081];
+        let n = agent_note(&pc);
+        assert!(n.contains("Programs on the user's computer: yarn"), "{n}");
+        assert!(n.contains("yarn ask the user"), "{n}");
+        assert!(
+            n.contains("http://host.docker.internal:<port>") && n.contains("opened: 8081"),
+            "{n}"
+        );
+        assert!(!n.contains("Project containers"), "containers are off: {n}");
+        let hint = docker_hint(&pc);
+        assert!(
+            hint.contains("turn on") && hint.contains("run_on_host"),
+            "{hint}"
+        );
+        pc.enabled = true;
+        assert!(agent_note(&pc).contains("Project containers"));
+        assert!(docker_hint(&pc).contains("containers_status"));
+    }
+
     use super::*;
 
     #[test]
     fn recipe_adds_only_clean_extra_packages() {
-        let r = recipe(&["htop".into(), "npm:cowsay".into(), "bad; rm -rf /".into()]);
+        let spec = ImageSpec {
+            extra_packages: vec!["htop".into(), "npm:cowsay".into(), "bad; rm -rf /".into()],
+            ..Default::default()
+        };
+        let r = recipe(&spec);
         assert!(r.contains("install -y --no-install-recommends htop &&"));
         assert!(r.contains("npm install -g --no-fund --no-audit cowsay"));
         assert!(!r.contains("rm -rf /\n"));
-        assert_eq!(recipe(&[]), AGENTS_DOCKERFILE);
+        assert_eq!(recipe(&ImageSpec::default()), AGENTS_DOCKERFILE);
+    }
+
+    #[test]
+    fn only_the_desktop_gets_vs_code() {
+        let terminal = recipe(&ImageSpec::default());
+        assert!(!terminal.contains("packages.microsoft.com"));
+        let desktop = recipe(&ImageSpec {
+            kind: SandboxKind::Desktop,
+            ..Default::default()
+        });
+        assert!(desktop.contains("packages.microsoft.com"));
+        assert!(desktop.starts_with(AGENTS_DOCKERFILE));
+    }
+
+    #[test]
+    fn the_build_script_runs_last_as_a_heredoc() {
+        let spec = ImageSpec {
+            extra_packages: vec!["htop".into()],
+            build_script: "apt-get update\napt-get install -y wget\n".into(),
+            ..Default::default()
+        };
+        let r = recipe(&spec);
+        let at = r.find("RUN <<'PROMPTSCOPE_SCRIPT'\nset -e\napt-get update\napt-get install -y wget\nPROMPTSCOPE_SCRIPT\n");
+        assert!(at.is_some(), "{r}");
+        assert!(at > r.find("htop"), "after the packages");
+        assert!(check_script(&spec.build_script).is_ok());
+        assert!(check_script("echo hi\n  PROMPTSCOPE_SCRIPT\nrm -rf /").is_err());
     }
 
     #[test]
@@ -814,7 +1187,10 @@ mod tests {
 
     #[test]
     fn base_image_is_tagged_with_its_dockerfile_hash() {
-        let base = base_image();
+        let terminal = base_image(SandboxKind::Terminal);
+        assert!(terminal.ends_with("-terminal"), "{terminal}");
+        let base = base_image(SandboxKind::Desktop);
+        assert_eq!(terminal, format!("{base}-terminal"));
         let tag = base.strip_prefix(&format!("{BASE_REPO}:")).unwrap();
         assert_eq!(tag.len(), 12);
         assert!(
@@ -825,10 +1201,12 @@ mod tests {
 
     #[test]
     fn proprietary_tools_are_not_in_the_published_base() {
-        for name in ["claude-code", "@github/copilot", "packages.microsoft.com"] {
+        for name in ["claude-code", "@github/copilot"] {
             assert!(!BASE_DOCKERFILE.contains(&format!("install -g --no-fund --no-audit {name}")));
             assert!(AGENTS_DOCKERFILE.contains(name), "{name}");
         }
+        assert!(VSCODE_DOCKERFILE.contains("packages.microsoft.com"));
+        assert!(!VSCODE_DOCKERFILE.contains("FROM "));
         assert!(!BASE_DOCKERFILE.contains("@anthropic-ai/claude-code"));
         assert!(!BASE_DOCKERFILE.contains("packages.microsoft.com"));
         assert!(AGENTS_DOCKERFILE.contains("FROM ${BASE}"));
@@ -930,7 +1308,23 @@ mod tests {
 
     #[test]
     fn tag_changes_with_the_recipe() {
-        assert_ne!(image_tag(&[]), image_tag(&["htop".into()]));
-        assert!(image_tag(&[]).starts_with("promptscope-sandbox:"));
+        let plain = ImageSpec::default();
+        let with = |f: fn(&mut ImageSpec)| {
+            let mut s = plain.clone();
+            f(&mut s);
+            image_tag(&s)
+        };
+        assert_ne!(
+            image_tag(&plain),
+            with(|s| s.extra_packages = vec!["htop".into()])
+        );
+        assert_ne!(image_tag(&plain), with(|s| s.kind = SandboxKind::Desktop));
+        assert_ne!(
+            image_tag(&plain),
+            with(|s| s.build_script = "echo hi".into())
+        );
+        assert!(image_tag(&plain).starts_with("promptscope-sandbox:"));
+        assert!(image_tag(&plain).contains("-terminal-"));
+        assert!(with(|s| s.kind = SandboxKind::Desktop).contains("-desktop-"));
     }
 }

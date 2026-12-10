@@ -72,11 +72,24 @@ jobs:
             sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
           fi
 
+      # The Windows installer (wix/main.wxs). WiX 5 is pinned: later versions need a
+      # licence step.
+      - name: Build the installer
+        if: matrix.archive == 'zip'
+        shell: bash
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          version="${GITHUB_REF_NAME#v}"
+          name="promptscope-${GITHUB_REF_NAME}-${{ matrix.target }}.msi"
+          "$HOME/.dotnet/tools/wix" build wix/main.wxs -arch x64 -d Version="$version" -d Exe="target/${{ matrix.target }}/release/promptscope.exe" -o "$name"
+          sha256sum "$name" > "$name.sha256"
+
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: |
             promptscope-*.zip*
+            promptscope-*.msi*
             promptscope-*.tar.gz*
 
   release:

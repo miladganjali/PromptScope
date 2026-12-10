@@ -39,6 +39,9 @@ pub enum Cmd {
     Render { file: PathBuf },
     /// Tokens and API-equivalent cost per project (and per session with --sessions).
     Usage(UsageArgs),
+    /// Remove PromptScope's settings, sandbox certificate and Docker sandbox from this
+    /// computer, and the captures if you say so.
+    Cleanup(CleanupArgs),
     /// Run agents in a Docker sandbox whose traffic all goes through PromptScope.
     Sandbox {
         #[command(subcommand)]
@@ -46,12 +49,24 @@ pub enum Cmd {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum KindArg {
+    Terminal,
+    Desktop,
+}
+
 #[derive(Subcommand)]
 pub enum SandboxCmd {
     /// Show whether Docker, the image and the sandbox are ready.
     Status,
-    /// Set up the sandbox image: download the base from GitHub, then install VS Code,
-    /// Claude Code and Copilot from their vendors.
+    /// Choose the sandbox: `terminal` (bash and the CLI agents) or `desktop` (a Linux
+    /// desktop with Firefox and VS Code). Both images are kept; nothing is deleted.
+    Kind {
+        #[arg(value_enum)]
+        kind: KindArg,
+    },
+    /// Set up the sandbox image: download the base from GitHub, then install Claude Code
+    /// and Copilot (and VS Code for the desktop) from their vendors, then your build script.
     Build {
         /// Build the base here too instead of downloading it.
         #[arg(long)]
@@ -197,6 +212,131 @@ pub struct UsageArgs {
     /// Read captures from this folder instead of the configured log folder.
     #[arg(long)]
     pub logs: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct CleanupArgs {
+    /// Also delete the captures (only PromptScope's files in the log folders).
+    #[arg(long)]
+    pub captures: bool,
+    /// Don't ask first.
+    #[arg(long, short)]
+    pub yes: bool,
+    /// Ask in dialogs instead of the terminal (the Windows installer uses this).
+    #[arg(long, hide = true)]
+    pub uninstall: bool,
+}
+
+pub fn cleanup(args: CleanupArgs) -> Result<()> {
+    use crate::cleanup::Leftovers;
+    let l = Leftovers::find();
+    if args.uninstall {
+        return cleanup_dialogs(&l, &args);
+    }
+    let found = l.describe();
+    let captures = l.describe_captures();
+    if found.is_empty() && captures.is_empty() {
+        println!("Nothing to remove.");
+        if l.docker == crate::sandbox::DockerLeftovers::NotRunning {
+            println!(
+                "Docker is not running, so the sandbox was not checked. Start it and run this again."
+            );
+        }
+        return Ok(());
+    }
+    if !found.is_empty() {
+        println!("PromptScope left these on this computer:");
+        for f in &found {
+            println!("  {f}");
+        }
+    }
+    if !captures.is_empty() {
+        println!("Captures:");
+        for c in &captures {
+            println!("  {c}");
+        }
+    }
+    let with_captures = !captures.is_empty()
+        && (args.captures
+            || (!args.yes
+                && Confirm::new()
+                    .with_prompt("Delete the captures too?")
+                    .default(false)
+                    .interact()?));
+    if found.is_empty() && !with_captures {
+        return Ok(());
+    }
+    if !args.yes
+        && !Confirm::new()
+            .with_prompt(if with_captures {
+                "Remove all of this?"
+            } else {
+                "Remove these and keep the captures?"
+            })
+            .default(false)
+            .interact()?
+    {
+        println!("Nothing removed.");
+        return Ok(());
+    }
+    let problems = l.remove(with_captures);
+    for p in &problems {
+        eprintln!("Not removed: {p}");
+    }
+    if problems.is_empty() {
+        println!("Done.");
+    }
+    Ok(())
+}
+
+/// For the uninstaller: ask in dialogs, since there is no terminal.
+fn cleanup_dialogs(l: &crate::cleanup::Leftovers, args: &CleanupArgs) -> Result<()> {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let ask = |text: String| {
+        MessageDialog::new()
+            .set_title("Uninstall PromptScope")
+            .set_description(text)
+            .set_level(MessageLevel::Info)
+            .set_buttons(MessageButtons::YesNo)
+            .show()
+            == MessageDialogResult::Yes
+    };
+    let found = l.describe_short();
+    let mut remove = !found.is_empty() && args.yes;
+    if !found.is_empty() && !args.yes {
+        let list: Vec<String> = found.iter().map(|f| format!("•  {f}")).collect();
+        remove = ask(format!(
+            "Also remove PromptScope's settings and sandbox from this computer?\n\n{}",
+            list.join("\n")
+        ));
+    }
+    let mut with_captures = args.captures;
+    if !l.captures.is_empty() && !args.yes {
+        with_captures = ask(format!(
+            "Delete your captures too?\n\n{}\n\nOnly PromptScope's files are deleted. Choose No to keep them.",
+            l.describe_captures().join("\n")
+        ));
+    }
+    if !remove && !with_captures {
+        return Ok(());
+    }
+    let problems = if remove {
+        l.remove(with_captures)
+    } else {
+        l.remove_captures()
+    };
+    if !problems.is_empty() && !args.yes {
+        MessageDialog::new()
+            .set_title("Uninstall PromptScope")
+            .set_description(format!(
+                "Some things could not be removed:\n\n{}",
+                problems.join("\n\n")
+            ))
+            .set_level(MessageLevel::Warning)
+            .set_buttons(MessageButtons::Ok)
+            .show();
+    }
+    Ok(())
 }
 
 pub fn usage(args: UsageArgs) -> Result<()> {
@@ -512,23 +652,48 @@ pub fn run(args: RunArgs) -> Result<()> {
 pub fn sandbox(action: SandboxCmd) -> Result<()> {
     use crate::sandbox as sb;
     let mut settings = Settings::load();
+    if settings.resolve_sandbox_kind() {
+        settings.save()?;
+    }
+    let spec = settings.image_spec();
     match action {
         SandboxCmd::Status => {
-            let st = sb::status(&settings.extra_packages);
+            let st = sb::status(&spec);
             println!("{}", st.label());
             if let sb::Status::EngineDown(why) = st {
                 println!("  {why}");
             }
-            println!("  image: {}", sb::image_tag(&settings.extra_packages));
-            println!("  base:  {}", sb::base_image());
+            println!("  kind:  {}", spec.kind.label());
+            println!("  image: {}", sb::image_tag(&spec));
+            println!("  base:  {}", sb::base_image(spec.kind));
+            if !spec.build_script.trim().is_empty() {
+                println!("  with your build script (build_script in the settings)");
+            }
+        }
+        SandboxCmd::Kind { kind } => {
+            let kind = match kind {
+                KindArg::Terminal => sb::SandboxKind::Terminal,
+                KindArg::Desktop => sb::SandboxKind::Desktop,
+            };
+            if sb::status(&spec) == sb::Status::Running && kind != spec.kind {
+                bail!("stop the sandbox first (`promptscope sandbox stop`); nothing is deleted");
+            }
+            settings.sandbox_kind = Some(kind);
+            settings.save()?;
+            let spec = settings.image_spec();
+            println!(
+                "The sandbox is now: {}. Your files, sign-ins and the other image are kept.",
+                kind.label()
+            );
+            if sb::status(&spec) == sb::Status::NoImage {
+                println!("Set up its image once with `promptscope sandbox build`.");
+            }
         }
         SandboxCmd::Build { local } => {
             load_dotenv();
             let proxy = sb::company_proxy(&settings, &process_env());
-            sb::build(&settings.extra_packages, proxy.as_deref(), local, |line| {
-                println!("{line}")
-            })?;
-            println!("\nBuilt {}.", sb::image_tag(&settings.extra_packages));
+            sb::build(&spec, proxy.as_deref(), local, |line| println!("{line}"))?;
+            println!("\nBuilt {}.", sb::image_tag(&spec));
         }
         SandboxCmd::Stop => {
             sb::stop()?;
@@ -593,6 +758,11 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
             }
         }
         SandboxCmd::Desktop => {
+            if spec.kind == sb::SandboxKind::Terminal {
+                bail!(
+                    "the sandbox is the terminal-only kind, which has no desktop: use `promptscope sandbox shell`, or switch with `promptscope sandbox kind desktop`"
+                );
+            }
             crate::launch::open_url(&sb::desktop_url(settings.sandbox_desktop_port))?;
         }
         SandboxCmd::Proxy => {
@@ -650,7 +820,7 @@ Press Ctrl+C to stop.
                 Arc::new(move |ev| print_event(ev, &log_dir)),
             ))?;
             if let Err(e) = sb::start(&sb::StartOptions {
-                extra: &settings.extra_packages,
+                spec: &spec,
                 project_dir: &project_dir,
                 ca_cert: &ca_cert,
                 proxy_port: handle.addr.port(),
@@ -663,14 +833,21 @@ Press Ctrl+C to stop.
             for note in sb::prepare_containers(&project_dir, &settings.containers()) {
                 println!("{note}");
             }
+            let desktop = spec.kind == sb::SandboxKind::Desktop;
             let url = sb::desktop_url(settings.sandbox_desktop_port);
             println!(
-                "\nSandbox running.\n  desktop:   {url}\n  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
+                "\nSandbox running ({}).\n{}  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
+                spec.kind.label(),
+                if desktop {
+                    format!("  desktop:   {url}\n")
+                } else {
+                    String::new()
+                },
                 project_dir.display(),
                 handle.addr,
                 settings.log_dir().display()
             );
-            if open {
+            if open && desktop {
                 // The desktop needs a moment to come up.
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 let _ = crate::launch::open_url(&url);
@@ -691,8 +868,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
         "choose a project folder first (`promptscope sandbox start --project <folder>`)",
     )?;
     let mut pc = settings.containers();
-    let running =
-        crate::sandbox::status(&settings.extra_packages) == crate::sandbox::Status::Running;
+    let running = crate::sandbox::status(&settings.image_spec()) == crate::sandbox::Status::Running;
     match action {
         ContainersCmd::On | ContainersCmd::Off => {
             pc.enabled = matches!(action, ContainersCmd::On);
@@ -704,7 +880,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 dir.display()
             );
             if running {
-                crate::sandbox::register_mcp(pc.enabled)?;
+                crate::sandbox::register_mcp(&pc)?;
                 println!("Updated the agents in the running sandbox (start a new agent session).");
             }
         }

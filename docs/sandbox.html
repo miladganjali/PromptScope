@@ -48,11 +48,13 @@
       <h4>Sandbox</h4>
       <ul>
         <li><a href="#how">How it works</a></li>
+        <li><a href="#kinds">Terminal or desktop</a></li>
         <li><a href="#start">Start it</a></li>
         <li><a href="#image">Where the image comes from</a></li>
         <li><a href="#clipboard">Copy and paste</a></li>
         <li><a href="#inside">What's inside</a></li>
         <li><a href="#root">Install software as root</a></li>
+        <li><a href="#host">Programs on this computer</a></li>
         <li><a href="#certificate">The certificate</a></li>
         <li><a href="#settings">Settings</a></li>
         <li><a href="#troubleshooting">Troubleshooting</a></li>
@@ -73,7 +75,7 @@
       <h2 id="how">How it works<a class="anchor" href="#how" aria-label="Link to How it works">#</a></h2>
       <div class="code"><div class="code-head"><span class="code-lang">route</span><button class="copy-btn" type="button">Copy</button></div><pre>sandbox app ──▶ relay (127.0.0.1:3128) ──▶ PromptScope intercept proxy (host, 127.0.0.1:8899) ──▶ AI provider</pre></div>
       <ul>
-        <li>The sandbox is a Linux desktop that you open in your browser at <code>http://127.0.0.1:6080</code>.</li>
+        <li>The sandbox is a Linux terminal with the CLI agents or, if you choose, a whole Linux desktop that you open in your browser at <code>http://127.0.0.1:6080</code>. See <a href="#kinds">Terminal or desktop</a>.</li>
         <li>A firewall inside the container drops all outgoing traffic, except the relay's connection to PromptScope on your machine.</li>
         <li>PromptScope decrypts HTTPS with a certificate authority of its own. It forwards each request unchanged, optionally through your company proxy, and captures model calls like any other agent's. Captures are listed with the agent <code>sandbox</code> and the full URL.</li>
         <li>The relay adds a random password to each request, new for every start. Only the relay knows it, so apps inside the sandbox never see it and need no proxy settings of their own.</li>
@@ -82,17 +84,36 @@
       </ul>
       <p>If your project runs as a Docker Compose stack, agents in the sandbox can manage it too, without Docker inside the sandbox. See <a href="containers.html">Project containers</a>.</p>
 
+      <h2 id="kinds">Terminal or desktop<a class="anchor" href="#kinds" aria-label="Link to Terminal or desktop">#</a></h2>
+      <p>Choose the kind in step 2 of the sandbox card, <strong>Choose the sandbox</strong>, or with <code>promptscope sandbox kind terminal</code> / <code>desktop</code>.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Kind</th><th>What you get</th><th>Image</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Terminal only</strong> (the default)</td><td>bash and the CLI agents. You work in it through <strong>Open terminal</strong> or <code>promptscope sandbox shell</code>. Copy and paste of text and screenshots works, so you can paste a screenshot into Claude Code with Ctrl+V.</td><td>About 1 GB to download, 2.5 GB on disk</td></tr>
+            <tr><td><strong>Full desktop</strong></td><td>Everything in Terminal only, plus a Linux desktop in your browser with VS Code (Claude Code, Cline and Copilot Chat) and Firefox.</td><td>About 1.5 GB to download, 4 GB on disk</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul>
+        <li><strong>Switching deletes nothing.</strong> Both images stay on disk, so switching back starts at once without setting it up again. Both kinds share the project folder and the home volume, so your sign-ins and the files in <code>~</code> are there in both. Stop the sandbox to switch.</li>
+        <li>If you used the sandbox before this choice existed, PromptScope keeps you on the desktop.</li>
+        <li>The terminal kind has no browser inside. Agents whose sign-in opens a browser show a link or code instead: open it on your machine, then paste the code back.</li>
+      </ul>
+
       <h2 id="start">Start it<a class="anchor" href="#start" aria-label="Link to Start it">#</a></h2>
-      <p>You need <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>, or Docker Engine on Linux, and about 5 GB of disk space for the image.</p>
+      <p>You need <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a>, or Docker Engine on Linux, and about 3 GB of disk space for the terminal image, 5 GB for the desktop.</p>
       <ol>
-        <li>In the window, under <strong>Where does the agent run?</strong>, choose <strong>In the sandbox</strong>. Three steps follow.</li>
+        <li>In the window, under <strong>Where does the agent run?</strong>, choose <strong>In the sandbox</strong>. Four steps follow.</li>
         <li><strong>Step 1:</strong> choose a <strong>project folder</strong>.</li>
-        <li><strong>Step 2:</strong> the first time, click <strong>Set up sandbox image</strong>. PromptScope downloads the desktop and the open-source agents from GitHub (about 1.5 GB), then installs VS Code, Claude Code and Copilot from their vendors. You only need to do this again after an update.</li>
-        <li>Click <strong>Start sandbox</strong>. The desktop opens in your browser.</li>
-        <li><strong>Step 3:</strong> open <strong>Agent terminal</strong> on the desktop, or click <strong>Open terminal</strong> to get a shell on your machine. Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
+        <li><strong>Step 2:</strong> choose <strong>Terminal only</strong> or <strong>Full desktop</strong>.</li>
+        <li><strong>Step 3:</strong> the first time, click <strong>Set up sandbox image</strong>. PromptScope downloads the base and the open-source agents from GitHub, then installs Claude Code and Copilot (and VS Code for the desktop) from their vendors, then runs your <a href="#build-script">build script</a> if you have one. You only need to do this again after an update, or after changing the script.</li>
+        <li>Click <strong>Start sandbox</strong>. The desktop kind opens in your browser.</li>
+        <li><strong>Step 4:</strong> click <strong>Open terminal</strong> to get a shell in the sandbox (or, in the desktop, open <strong>Agent terminal</strong> there). Run <code>claude</code> or any other agent, and sign in inside the sandbox.</li>
       </ol>
       <p>From the command line:</p>
-      <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox build      # --local: build the desktop here instead of downloading it
+      <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox kind terminal   # or desktop; nothing is deleted
+promptscope sandbox build      # --local: build the base here instead of downloading it
 promptscope sandbox start --project . --open
 promptscope sandbox shell      # in another terminal
 promptscope sandbox paste      # send your clipboard or screenshot (--watch: every copy)
@@ -103,13 +124,13 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       <h2 id="image">Where the image comes from<a class="anchor" href="#image" aria-label="Link to Where the image comes from">#</a></h2>
       <p>The sandbox image has two parts:</p>
       <ul>
-        <li><strong>The base</strong>: the Linux desktop, Firefox, Node.js, Python, the firewall and relay, and the open-source agents (Codex, Gemini CLI, OpenCode). It is published on GitHub as <code>ghcr.io/miladganjali/promptscope-sandbox-base</code>, so you download it instead of building it. Each version of PromptScope uses the base whose tag matches its own recipe.</li>
-        <li><strong>The agents layer</strong>: VS Code with its extensions, Claude Code and GitHub Copilot CLI. Their licenses don't allow them to be republished, so PromptScope installs them on your machine, from their vendors, on top of the base. This takes a minute or two.</li>
+        <li><strong>The base</strong>: Node.js, Python, the firewall and relay, and the open-source agents (Codex, Gemini CLI, OpenCode), plus the Linux desktop and Firefox for the desktop kind. It is published on GitHub as <code>ghcr.io/miladganjali/promptscope-sandbox-base</code> (the terminal one with a <code>-terminal</code> tag), so you download it instead of building it. Each version of PromptScope uses the base whose tag matches its own recipe.</li>
+        <li><strong>The agents layer</strong>: Claude Code and GitHub Copilot CLI, and for the desktop VS Code with its extensions. Their licenses don't allow them to be republished, so PromptScope installs them on your machine, from their vendors, on top of the base. This takes a minute or two. Your extra packages and build script come last.</li>
       </ul>
       <p>If the download fails, PromptScope builds the base on your machine instead. <strong>Build it all here instead</strong> (or <code>sandbox build --local</code>) skips the download.</p>
 
       <h2 id="clipboard">Copy and paste<a class="anchor" href="#clipboard" aria-label="Link to Copy and paste">#</a></h2>
-      <p>The desktop in the browser can't take pictures from your clipboard, and it mangles text outside Latin-1. Use the <strong>Clipboard</strong> buttons in step 3 instead:</p>
+      <p>A terminal can't receive pictures, and the desktop in the browser can't either and mangles text outside Latin-1. Use the <strong>Clipboard</strong> buttons in step 4 instead, in either kind:</p>
       <ul>
         <li><strong>Send clipboard</strong> puts the text or screenshot you copied (for example with Win+Shift+S) on the sandbox's clipboard. Press Ctrl+V in the sandbox. Claude Code pastes pictures with Ctrl+V too. Pictures are also saved in <code>~/Pictures/Clipboard</code>, so you can give an agent the file's path.</li>
         <li><strong>Get clipboard</strong> copies what is on the sandbox's clipboard to your machine.</li>
@@ -126,12 +147,23 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
           <thead><tr><th>Kind</th><th>Included</th></tr></thead>
           <tbody>
             <tr><td>CLI agents</td><td>Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot CLI, OpenCode, Mistral Vibe</td></tr>
-            <tr><td>VS Code</td><td>The Claude Code and Cline extensions, plus GitHub Copilot Chat, which comes with VS Code</td></tr>
-            <tr><td>Other</td><td>Firefox (for sign-ins and web apps), a terminal, a file manager, a text editor, Node.js 24, git and Python</td></tr>
+            <tr><td>Both kinds</td><td>bash, Node.js 24, git, Python, curl, nano</td></tr>
+            <tr><td>Desktop only</td><td>VS Code with the Claude Code and Cline extensions, plus GitHub Copilot Chat, which comes with VS Code; Firefox (for sign-ins and web apps), a terminal, a file manager, a text editor</td></tr>
           </tbody>
         </table>
       </div>
-      <p>To add more, list apt packages, or npm packages as <code>npm:&lt;name&gt;</code>, under <code>extra_packages</code> in the settings file, then build again.</p>
+      <p>To add more, use the <a href="#build-script">build script</a>, or list apt packages, or npm packages as <code>npm:&lt;name&gt;</code>, under <code>extra_packages</code> in the settings file, then build again.</p>
+
+      <h3 id="build-script">Your build script</h3>
+      <p>Under <strong>⚙ Settings → Image build script</strong> you can write a bash script that runs as root at the end of the image build, for either kind. Use it for tools you want ready at every start, instead of installing them after each one:</p>
+      <div class="code"><pre>apt-get update
+apt-get install -y wget jq
+npm install -g pnpm</pre></div>
+      <p>Click <strong>Save</strong>, then <strong>Set up sandbox image</strong> again. The script runs with <code>set -e</code>, so the first failing command stops the build and its error appears in the build log. In the settings file it is <code>build_script</code>.</p>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p><strong>PromptScope does not check this script or guarantee what it installs.</strong> A failing script stops the build, and what it installs runs next to your agents, with their access to your project. Only add software you trust.</p>
+      </div>
 
       <h2 id="root">Install software as root<a class="anchor" href="#root" aria-label="Link to Install software as root">#</a></h2>
       <p>The sandbox has no <code>sudo</code> on purpose. You and the agents work as the normal user <code>agent</code>, so an agent can't change the system. To install something that needs root, open a root shell from your own machine while the sandbox runs:</p>
@@ -142,13 +174,26 @@ apt-get install -y curl gnupg</pre></div>
       <p>Type <code>exit</code> to leave the root shell.</p>
       <div class="callout warn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
-        <p><strong>It lasts only until the next start.</strong> Every <strong>Start sandbox</strong> creates a new container from the image, and only your home folder (<code>/home/agent</code>) is kept. Software installed as root is gone, so install it again after each start. For packages from Debian's own repositories, use <code>extra_packages</code> instead (see <a href="#inside">What's inside</a>), which builds them into the image.</p>
+        <p><strong>It lasts only until the next start.</strong> Every <strong>Start sandbox</strong> creates a new container from the image, and only your home folder (<code>/home/agent</code>) is kept. Software installed as root is gone, so install it again after each start. To have software at every start, put its install commands in your <a href="#build-script">build script</a> instead, which builds them into the image.</p>
       </div>
       <div class="callout warn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
         <p><strong>Root can undo the sandbox's protection.</strong> In the root shell you can change the firewall and certificates that keep the sandbox's traffic going through PromptScope. Only run commands you understand, never give an agent a root shell, and don't install software that starts its own <code>sudo</code> or root service for the agent user.</p>
       </div>
       <p>Downloads also go through PromptScope. If <code>apt-get</code> or <code>curl</code> can't connect, see <a href="#troubleshooting">An app says it has no internet</a>.</p>
+
+      <h2 id="host">Programs on this computer<a class="anchor" href="#host" aria-label="Link to Programs on this computer">#</a></h2>
+      <p>Some work is faster or only possible on your own computer: <code>yarn install</code> and builds on a big project, or Blender and Unreal. Under <strong>Sandbox → Programs on this computer</strong>, list the programs agents in the sandbox may run there, per project. Type a name (<code>yarn</code>, <code>node</code>, <code>blender</code>) to find it on your PATH, or <strong>Browse…</strong> for the program file.</p>
+      <p>The agents get two tools: <code>host_programs</code> lists them, and <code>run_on_host</code> runs one in the project folder on your computer. It takes a program and its arguments, with no shell, so nothing can be chained onto an allowed command. Paths under <code>/workspace</code> become the project folder. Start a new agent session after changing the list.</p>
+      <p>For each program you choose:</p>
+      <ul>
+        <li><strong>Ask each time</strong> (the default): each new command waits for your OK in the window. The prompt shows the command, and for <code>yarn</code>, <code>npm</code> and <code>pnpm</code> the <code>package.json</code> script it runs. <strong>Always allow this command</strong> stops asking for that exact command until its script changes.</li>
+        <li><strong>Run without asking:</strong> every run goes ahead. It is still listed with the requests.</li>
+      </ul>
+      <p>For a dev server or watcher, agents pass <code>background: true</code>: the run keeps going, <code>host_output</code> shows its output (and can wait for a line such as <code>Local:</code>), and <code>host_stop</code> stops it. Background runs stop when the sandbox stops.</p>
+      <p>Agents open a server on your computer at <code>http://host.docker.internal:&lt;port&gt;</code> from the sandbox. The ports a background run listens on (the dev server and anything it started) are open by themselves while it runs, and <code>host_output</code> tells the agent which they are. For servers you start yourself, list their ports under <strong>Other ports the sandbox may open</strong> (same card). PromptScope sends those requests to this computer's <code>localhost</code> (IPv4 or IPv6), never through a company proxy; other ports stay closed. <code>localhost</code> inside the sandbox is the sandbox itself.</p>
+      <p>Agents read all this at the start of each session: PromptScope writes a short note into their instructions files in the sandbox (<code>~/.claude/CLAUDE.md</code>, <code>~/.codex/AGENTS.md</code>, <code>~/.gemini/GEMINI.md</code> and others), between <code>promptscope</code> markers, so your own text there stays.</p>
+      <p>These programs run with your rights, outside the sandbox. The scripts and build files they run are in the project, which the agent can edit, so read what a run does before allowing it. <code>docker</code> here gives the agent the whole computer; <a href="containers.html">Project containers</a> is the limited way to let it run your stack.</p>
 
       <h2 id="certificate">The certificate<a class="anchor" href="#certificate" aria-label="Link to The certificate">#</a></h2>
       <ul>
@@ -167,8 +212,10 @@ apt-get install -y curl gnupg</pre></div>
           <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
           <tbody>
             <tr><td><code>sandbox_proxy_port</code></td><td><code>8899</code></td><td>Port of the intercept proxy. It listens on 127.0.0.1 only.</td></tr>
-            <tr><td><code>sandbox_desktop_port</code></td><td><code>6080</code></td><td>Port of the desktop in the browser. It listens on 127.0.0.1 only.</td></tr>
+            <tr><td><code>sandbox_desktop_port</code></td><td><code>6080</code></td><td>Port of the desktop in the browser (desktop kind). It listens on 127.0.0.1 only.</td></tr>
             <tr><td><code>passthrough_hosts</code></td><td>none</td><td>Hosts passed through without decryption, for apps that pin their certificates. A host also matches its subdomains.</td></tr>
+            <tr><td><code>sandbox_kind</code></td><td><code>terminal</code></td><td><code>terminal</code> or <code>desktop</code>. See <a href="#kinds">Terminal or desktop</a>.</td></tr>
+            <tr><td><code>build_script</code></td><td>none</td><td>Bash run as root at the end of the image build. See <a href="#build-script">Your build script</a>.</td></tr>
             <tr><td><code>extra_packages</code></td><td>none</td><td>Extra apt packages, or <code>npm:&lt;name&gt;</code>, added to the image.</td></tr>
             <tr><td><code>clipboard_auto_sync</code></td><td><code>false</code></td><td>Send every copy on your machine to the sandbox's clipboard.</td></tr>
             <tr><td><code>containers</code></td><td>off</td><td>Project containers, per project folder: whether it is on, the compose files, the services allowed to run commands, joining the network, and the approved configuration. See <a href="containers.html">Project containers</a>.</td></tr>

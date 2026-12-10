@@ -12,7 +12,21 @@ With Docker you can also run agents, including VS Code and other GUI apps, in a 
 
 ## Download
 
-Ready-made builds for Windows (`.zip`) and Linux (`.tar.gz`) are on the [Releases](https://github.com/miladganjali/PromptScope/releases) page. Unpack and run `promptscope`. Each file has a `.sha256` checksum next to it.
+Ready-made builds are on the [Releases](https://github.com/miladganjali/PromptScope/releases) page. Each file has a `.sha256` checksum next to it.
+
+- **Windows installer (`.msi`):** installs for your account only, no administrator rights needed, in `%LOCALAPPDATA%\Programs\PromptScope`. It adds PromptScope to the Start menu and `promptscope` to your PATH. A newer installer upgrades it in place. The installer is not signed, so Windows SmartScreen may ask you to confirm (**More info → Run anyway**).
+- **Windows `.zip`** or **Linux `.tar.gz`:** unpack and run `promptscope`.
+
+## Uninstall
+
+On Windows, uninstall PromptScope from **Settings → Apps**. It asks two questions:
+
+1. Whether to remove its settings, the sandbox certificate and the Docker sandbox (container, home volume with sign-ins, images).
+2. Whether to delete your captures. Only PromptScope's own files are deleted, so other files in a log folder you picked stay.
+
+Answer No to keep them. A silent uninstall (`msiexec /x … /qn`) removes the settings and sandbox and keeps the captures. Upgrades remove nothing.
+
+With the `.zip` or on Linux, run `promptscope cleanup` before deleting the program. It lists what it found and asks the same questions (`--yes` to skip them, `--captures` to delete the captures too). If Docker isn't running, it prints the `docker` commands that remove the sandbox later.
 
 ## Build
 
@@ -67,6 +81,7 @@ promptscope run --company-proxy off
 promptscope run --force                            # ask the setup questions again
 promptscope agents                                 # list agents and provider ids
 promptscope render path\to\capture.md              # print a capture's Markdown again
+promptscope cleanup                               # remove settings, certificate, sandbox (asks about captures)
 promptscope usage --days 7 --sessions              # tokens and API-price cost per project and session
 ```
 
@@ -114,18 +129,22 @@ Run agents, including GUI ones like VS Code with Copilot Chat or Cline, in a Doc
 sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept proxy (127.0.0.1:8899) ──▶ AI provider
 ```
 
-- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 5 GB of disk for the image.
-- **Image:** the desktop and the open-source agents come ready-made from GitHub (`ghcr.io/miladganjali/promptscope-sandbox-base`). VS Code, Claude Code and Copilot may not be republished, so PromptScope installs them on your machine from their vendors, on top. If the download fails, it builds everything locally instead. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
-- **Desktop:** the sandbox is a Linux desktop you open in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace`.
+- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 3 GB of disk for the terminal image, 5 GB for the desktop.
+- **Two kinds**, chosen in the card or with `promptscope sandbox kind terminal|desktop`:
+  - **Terminal only** (the default): bash and the CLI agents, opened with **Open terminal** or `promptscope sandbox shell`. Much smaller and quicker to set up. Copy and paste of text and screenshots works as in the desktop.
+  - **Full desktop**: everything above plus a Linux desktop in the browser with VS Code and Firefox, for the GUI agents.
+  - Switching deletes nothing: both images stay on disk, and the project folder and the home volume (sign-ins, files in `~`) are shared, so switching back starts at once. Agents whose sign-in needs a browser inside the sandbox use their copy-the-code sign-in in the terminal image.
+- **Image:** the base and the open-source agents come ready-made from GitHub (`ghcr.io/miladganjali/promptscope-sandbox-base`). VS Code, Claude Code and Copilot may not be republished, so PromptScope installs them on your machine from their vendors, on top. If the download fails, it builds everything locally instead. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
+- **Desktop:** the desktop kind opens in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace` in both kinds.
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
 - **Password:** the relay adds a random password, new for each start, that the apps inside never see.
 - **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** (under ⚙ Settings) removes them.
 - **Included:**
   - CLI agents: Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and Mistral Vibe.
-  - VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code.
-  - Firefox.
+  - Desktop only: VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code, and Firefox.
   - More packages can be added with `extra_packages` in the settings.
+- **Build script:** under ⚙ Settings → **Image build script**, a bash script of your own that runs as root at the end of the image build, for either kind (for example `apt-get update && apt-get install -y wget`). It saves you installing the same tools after every start. **PromptScope does not check this script or guarantee what it installs:** a failing script stops the build, and what it installs runs next to your agents. In the settings file it is `build_script`.
 - **Clipboard:** the browser desktop can't take pictures and mangles non-Latin text, so **Send clipboard** puts what you copied (text or a screenshot) on the sandbox's clipboard. Press Ctrl+V there; Claude Code pastes pictures this way too. **Get clipboard** copies the other way. **Send every copy automatically** is off by default, because with it on everything you copy, passwords included, reaches the agents.
 
 In the window, use the **Sandbox** card. From the command line:
@@ -171,6 +190,24 @@ promptscope sandbox containers allow web      # let the agent run commands in `w
 ```
 
 See [the project containers page](https://miladganjali.github.io/PromptScope/containers.html).
+
+### Programs on this computer
+
+Some work is faster or only possible on your own computer: `yarn install` and builds on a big project, or Blender and Unreal. Under **Sandbox → Programs on this computer**, list the programs agents in the sandbox may run there, per project. Type a name (`yarn`, `node`, `blender`) to find it on your PATH, or **Browse…** for the program file.
+
+The agents get two tools: `host_programs` lists them, and `run_on_host` runs one in the project folder on your computer. It takes a program and its arguments, with no shell, so nothing can be chained onto an allowed command. Paths under `/workspace` become the project folder.
+
+For each program you choose:
+- **Ask each time** (the default): each new command waits for your OK in the window. The prompt shows the command, and for `yarn`, `npm` and `pnpm` the `package.json` script it runs. **Always allow this command** stops asking for that exact command until its script changes.
+- **Run without asking:** every run goes ahead; it's still listed with the requests.
+
+For a dev server or watcher, agents pass `background: true`: the run keeps going, `host_output` shows its output (and can wait for a line such as `Local:`), and `host_stop` stops it. Background runs stop when the sandbox stops.
+
+Agents open a server on your computer at `http://host.docker.internal:<port>` from the sandbox. The ports a background run listens on (the dev server and anything it started) are open by themselves while it runs, and `host_output` tells the agent which they are. For servers you start yourself, list their ports under **Other ports the sandbox may open** (same card). PromptScope sends those requests to this computer's `localhost` (IPv4 or IPv6), never through a company proxy; other ports stay closed. `localhost` inside the sandbox is the sandbox itself.
+
+Agents read all this at the start of each session: PromptScope writes a short note into their instructions files in the sandbox (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` and others), between `promptscope` markers, so your own text there stays.
+
+These programs run with your rights, outside the sandbox. The scripts and build files they run are in the project, which the agent can edit, so read what a run does before allowing it. `docker` here gives the agent the whole computer; **Project containers** is the limited way to let it run your stack.
 
 ## Company proxy
 

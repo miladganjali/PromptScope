@@ -181,6 +181,7 @@ promptscope sandbox containers off</pre></div>
         <li><strong>Builds use your machine's network.</strong> The <code>RUN</code> steps of your Dockerfiles run on your machine's Docker, not through PromptScope's proxy. They can't reach your files: a build only sees its build context, which must be in the project folder.</li>
         <li><strong>Your containers may reach the internet directly.</strong> A command run with <code>exec</code> can too. That is why <code>exec</code> is off for every service until you allow it.</li>
         <li><strong>Container logs and command output go to the model</strong>, like anything else the agent reads.</li>
+        <li><strong>Programs outside containers</strong>, such as <code>yarn</code> or <code>blender</code> on your computer, are a separate list: see <a href="sandbox.html#host">Programs on this computer</a>.</li>
       </ul>
 
       <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
