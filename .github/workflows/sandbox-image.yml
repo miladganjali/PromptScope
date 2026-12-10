@@ -1,9 +1,10 @@
 # Publishes the sandbox base image (sandbox/base.Dockerfile) to GitHub Container Registry,
 # so PromptScope can download it instead of building it on each user's machine.
 #
-# The tag is the first 12 hex digits of the file's SHA-256: the same tag PromptScope
-# computes (`sandbox::base_image`), so each version of PromptScope finds its own base.
-# Version tags also get `:<version>` and `:latest`.
+# Two images from the file's two targets: `desktop` and `terminal`. The tag is the first
+# 12 hex digits of the file's SHA-256 (plus `-terminal` for the terminal image): the same
+# tag PromptScope computes (`sandbox::base_image`), so each version of PromptScope finds
+# its own base. Version tags also get `:<version>` and `:latest` (with the same suffix).
 #
 # After the first run, make the package public once: GitHub → your profile → Packages →
 # promptscope-sandbox-base → Package settings → Change visibility → Public.
@@ -22,8 +23,15 @@ permissions:
 
 jobs:
   base:
-    name: Publish the base image
+    name: Publish the ${{ matrix.target }} base image
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: desktop
+            suffix: ""
+          - target: terminal
+            suffix: "-terminal"
     steps:
       - uses: actions/checkout@v7
 
@@ -32,11 +40,12 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/promptscope-sandbox-base"
           hash=$(sha256sum sandbox/base.Dockerfile | cut -c1-12)
-          tags="${image}:${hash}"
+          suffix="${{ matrix.suffix }}"
+          tags="${image}:${hash}${suffix}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tags="${tags},${image}:${GITHUB_REF_NAME#v},${image}:latest"
+            tags="${tags},${image}:${GITHUB_REF_NAME#v}${suffix},${image}:latest${suffix}"
           fi
-          echo "image=${image}:${hash}" >> "$GITHUB_OUTPUT"
+          echo "image=${image}:${hash}${suffix}" >> "$GITHUB_OUTPUT"
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
 
       - name: Skip if this base is already published
@@ -63,8 +72,9 @@ jobs:
         with:
           context: .
           file: sandbox/base.Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/amd64
           push: true
           tags: ${{ steps.tags.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}

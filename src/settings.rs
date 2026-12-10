@@ -31,6 +31,10 @@ pub struct Settings {
     pub passthrough_hosts: Vec<String>,
     /// Extra apt packages, or `npm:<package>`, added to the sandbox image.
     pub extra_packages: Vec<String>,
+    /// Terminal only or full desktop. `None` until decided: see `resolve_sandbox_kind`.
+    pub sandbox_kind: Option<crate::sandbox::SandboxKind>,
+    /// The user's bash script, run as root at the end of the sandbox image build.
+    pub build_script: String,
     /// Send everything copied on this computer to the sandbox's clipboard (off: only on a click).
     pub clipboard_auto_sync: bool,
     /// Project containers (Docker Compose) that sandbox agents may manage, per project folder.
@@ -57,6 +61,8 @@ impl Default for Settings {
             sandbox_desktop_port: crate::sandbox::DEFAULT_DESKTOP_PORT,
             passthrough_hosts: vec![],
             extra_packages: vec![],
+            sandbox_kind: None,
+            build_script: String::new(),
             clipboard_auto_sync: false,
             containers: Default::default(),
             run_in_sandbox: true,
@@ -110,6 +116,31 @@ impl Settings {
         }
         std::fs::write(path, serde_json::to_string_pretty(&copy)? + "\n")?;
         Ok(())
+    }
+
+    /// What the sandbox image is made of.
+    pub fn image_spec(&self) -> crate::sandbox::ImageSpec {
+        crate::sandbox::ImageSpec {
+            kind: self.sandbox_kind.unwrap_or_default(),
+            extra_packages: self.extra_packages.clone(),
+            build_script: self.build_script.clone(),
+        }
+    }
+
+    /// Choose the sandbox kind once, for settings from before there was a choice: someone
+    /// who already has a sandbox image keeps the desktop they know, others get the terminal.
+    /// Returns true when it chose (save then). Asks Docker, so it waits while Docker is
+    /// not running.
+    pub fn resolve_sandbox_kind(&mut self) -> bool {
+        if self.sandbox_kind.is_some() {
+            return false;
+        }
+        match crate::sandbox::has_desktop_image() {
+            Some(true) => self.sandbox_kind = Some(crate::sandbox::SandboxKind::Desktop),
+            Some(false) => self.sandbox_kind = Some(crate::sandbox::SandboxKind::Terminal),
+            None => return false,
+        }
+        true
     }
 
     /// The containers settings of the current project folder.

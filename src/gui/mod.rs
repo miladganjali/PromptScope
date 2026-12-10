@@ -433,7 +433,7 @@ impl App {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(if sandbox {
-                    "Recommended. Agents run in a Linux desktop in Docker, and PromptScope sees every call they make, HTTPS included."
+                    "Recommended. Agents run in a Linux sandbox in Docker, and PromptScope sees every call they make, HTTPS included."
                 } else {
                     "The agent runs here as usual, pointed at PromptScope with a base URL. Works for agents that let you change it."
                 })

@@ -17,6 +17,56 @@ pub const DEFAULT_DESKTOP_PORT: u16 = 6080;
 const BASE_DOCKERFILE: &str = include_str!("../sandbox/base.Dockerfile");
 /// The proprietary tools, built on the user's machine on top of the base.
 const AGENTS_DOCKERFILE: &str = include_str!("../sandbox/agents.Dockerfile");
+/// VS Code, appended to the agents layer for the desktop image.
+const VSCODE_DOCKERFILE: &str = include_str!("../sandbox/vscode.Dockerfile");
+/// Ends the user's build script in the generated Dockerfile.
+const SCRIPT_END: &str = "PROMPTSCOPE_SCRIPT";
+
+/// Which sandbox: a terminal with the CLI agents, or a whole Linux desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxKind {
+    /// bash and the CLI agents; no desktop. Smaller and quicker to set up.
+    #[default]
+    Terminal,
+    /// A Linux desktop in the browser with Firefox and VS Code.
+    Desktop,
+}
+
+impl SandboxKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SandboxKind::Terminal => "Terminal only",
+            SandboxKind::Desktop => "Full desktop",
+        }
+    }
+
+    /// The target in base.Dockerfile.
+    fn target(self) -> &'static str {
+        match self {
+            SandboxKind::Terminal => "terminal",
+            SandboxKind::Desktop => "desktop",
+        }
+    }
+}
+
+/// What the sandbox image is made of, from the settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageSpec {
+    pub kind: SandboxKind,
+    /// apt package names, or `npm:<package>` (the settings file's `extra_packages`).
+    pub extra_packages: Vec<String>,
+    /// The user's own bash script, run as root at the end of the build. Not checked.
+    pub build_script: String,
+}
+
+/// Whether the build script can go in the generated Dockerfile.
+pub fn check_script(script: &str) -> Result<()> {
+    if script.lines().any(|l| l.trim() == SCRIPT_END) {
+        bail!("the build script may not contain a line `{SCRIPT_END}`");
+    }
+    Ok(())
+}
 /// Where `.github/workflows/sandbox-image.yml` publishes the base image.
 pub const BASE_REPO: &str = "ghcr.io/miladganjali/promptscope-sandbox-base";
 
@@ -72,21 +122,27 @@ fn run(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The base image for this version: tagged with the first 12 hex digits of the SHA-256 of
-/// `base.Dockerfile`, as the publishing workflow computes it with `sha256sum`.
-pub fn base_image() -> String {
+/// The base image for this version and kind: tagged with the first 12 hex digits of the
+/// SHA-256 of `base.Dockerfile`, as the publishing workflow computes it with `sha256sum`,
+/// and `-terminal` for the terminal image.
+pub fn base_image(kind: SandboxKind) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, BASE_DOCKERFILE.as_bytes());
     let hex: String = digest.as_ref()[..6]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    format!("{BASE_REPO}:{hex}")
+    match kind {
+        SandboxKind::Desktop => format!("{BASE_REPO}:{hex}"),
+        SandboxKind::Terminal => format!("{BASE_REPO}:{hex}-terminal"),
+    }
 }
 
-/// The agents layer plus a layer for the extra packages from the settings. Entries are apt
-/// package names, or `npm:<package>` for global npm packages.
-pub fn recipe(extra: &[String]) -> String {
-    let (npm, apt): (Vec<&str>, Vec<&str>) = extra
+/// The agents layer (with VS Code for the desktop), then a layer for the extra packages
+/// from the settings (apt package names, or `npm:<package>` for global npm packages), then
+/// the user's build script.
+pub fn recipe(spec: &ImageSpec) -> String {
+    let (npm, apt): (Vec<&str>, Vec<&str>) = spec
+        .extra_packages
         .iter()
         .map(|s| s.trim())
         .filter(|s| {
@@ -96,6 +152,9 @@ pub fn recipe(extra: &[String]) -> String {
         })
         .partition(|s| s.starts_with("npm:"));
     let mut r = AGENTS_DOCKERFILE.to_string();
+    if spec.kind == SandboxKind::Desktop {
+        r.push_str(VSCODE_DOCKERFILE);
+    }
     if !apt.is_empty() {
         r.push_str(&format!(
             "\nRUN apt-get update && apt-get install -y --no-install-recommends {} && rm -rf /var/lib/apt/lists/*\n",
@@ -109,6 +168,12 @@ pub fn recipe(extra: &[String]) -> String {
             names.join(" ")
         ));
     }
+    let script = spec.build_script.trim();
+    if !script.is_empty() {
+        r.push_str(&format!(
+            "\n# Your build script, from PromptScope's settings. PromptScope does not check it.\nRUN <<'{SCRIPT_END}'\nset -e\n{script}\n{SCRIPT_END}\n"
+        ));
+    }
     r
 }
 
@@ -119,12 +184,24 @@ pub(crate) fn fnv(s: &str) -> u64 {
     })
 }
 
-/// `promptscope-sandbox:<version>-<hash of the base image and the recipe>`.
-pub fn image_tag(extra: &[String]) -> String {
+/// `promptscope-sandbox:<version>-<kind>-<hash of the base image and the recipe>`. Each
+/// kind and script has its own tag, so switching never removes the other image.
+pub fn image_tag(spec: &ImageSpec) -> String {
     format!(
-        "{IMAGE}:{}-{:08x}",
+        "{IMAGE}:{}-{}-{:08x}",
         env!("CARGO_PKG_VERSION"),
-        fnv(&format!("{}\n{}", base_image(), recipe(extra))) as u32
+        spec.kind.target(),
+        fnv(&format!("{}\n{}", base_image(spec.kind), recipe(spec))) as u32
+    )
+}
+
+/// Whether a sandbox image from before the choice of kind (a desktop) is here; `None` when
+/// Docker cannot be asked.
+pub fn has_desktop_image() -> Option<bool> {
+    let out = run(&["image", "ls", "--format", "{{.Tag}}", IMAGE]).ok()?;
+    Some(
+        out.lines()
+            .any(|t| !t.trim().is_empty() && !t.contains("-terminal-")),
     )
 }
 
@@ -132,7 +209,7 @@ fn image_exists(image: &str) -> bool {
     run(&["image", "inspect", "--format", "{{.Id}}", image]).is_ok()
 }
 
-pub fn status(extra: &[String]) -> Status {
+pub fn status(spec: &ImageSpec) -> Status {
     match docker()
         .args(["version", "--format", "{{.Server.Version}}"])
         .stdin(Stdio::null())
@@ -150,7 +227,7 @@ pub fn status(extra: &[String]) -> Status {
     {
         return Status::Running;
     }
-    if !image_exists(&image_tag(extra)) {
+    if !image_exists(&image_tag(spec)) {
         return Status::NoImage;
     }
     Status::Stopped
@@ -200,17 +277,18 @@ fn proxy_for_container(url: &str) -> String {
 /// Set up the image, calling `on_line` for each line of output:
 /// 1. the base image: already here, else downloaded from GitHub, else built here
 ///    (`local` skips the download);
-/// 2. the agents layer and the extra packages, always built here.
+/// 2. the agents layer, the extra packages and the build script, always built here.
 ///
 /// Builds download through `company_proxy` when there is one (Docker keeps these build
 /// arguments out of the image). Downloads of the base image use Docker's own proxy setting.
 pub fn build(
-    extra: &[String],
+    spec: &ImageSpec,
     company_proxy: Option<&str>,
     local: bool,
     mut on_line: impl FnMut(String),
 ) -> Result<()> {
-    let base = base_image();
+    check_script(&spec.build_script)?;
+    let base = base_image(spec.kind);
     if image_exists(&base) {
         on_line(format!("Using the base image {base}."));
     } else {
@@ -233,13 +311,27 @@ pub fn build(
         }
         if !built {
             on_line(format!("Building the base image {base} here…"));
-            docker_build(BASE_DOCKERFILE, &base, company_proxy, &[], &mut on_line)?;
+            docker_build(
+                BASE_DOCKERFILE,
+                &base,
+                company_proxy,
+                &["--target".into(), spec.kind.target().into()],
+                &mut on_line,
+            )?;
         }
     }
-    on_line("Installing VS Code, Claude Code and Copilot from their vendors…".into());
+    on_line(match spec.kind {
+        SandboxKind::Terminal => "Installing Claude Code and Copilot from their vendors…".into(),
+        SandboxKind::Desktop => {
+            "Installing VS Code, Claude Code and Copilot from their vendors…".into()
+        }
+    });
+    if !spec.build_script.trim().is_empty() {
+        on_line("Then your build script (PromptScope does not check it).".into());
+    }
     docker_build(
-        &recipe(extra),
-        &image_tag(extra),
+        &recipe(spec),
+        &image_tag(spec),
         company_proxy,
         &["--build-arg".into(), format!("BASE={base}")],
         &mut on_line,
@@ -317,7 +409,7 @@ fn stream(mut cmd: Command, input: Option<String>, on_line: &mut impl FnMut(Stri
 }
 
 pub struct StartOptions<'a> {
-    pub extra: &'a [String],
+    pub spec: &'a ImageSpec,
     pub project_dir: &'a Path,
     pub ca_cert: &'a Path,
     pub proxy_port: u16,
@@ -331,7 +423,7 @@ pub fn start(o: &StartOptions) -> Result<()> {
     if !o.project_dir.is_dir() {
         bail!("project folder does not exist: {}", o.project_dir.display());
     }
-    let tag = image_tag(o.extra);
+    let tag = image_tag(o.spec);
     if !image_exists(&tag) {
         bail!("set up the sandbox image first");
     }
@@ -364,8 +456,6 @@ pub fn start(o: &StartOptions) -> Result<()> {
         "NET_ADMIN",
         "--shm-size",
         "1g",
-        "-p",
-        &publish,
         "--mount",
         &workspace,
         "--mount",
@@ -374,8 +464,12 @@ pub fn start(o: &StartOptions) -> Result<()> {
         &port,
         "-e",
         &ca,
-        &tag,
     ]);
+    // Only the desktop has a page to publish.
+    if o.spec.kind == SandboxKind::Desktop {
+        args.extend(["-p", &publish]);
+    }
+    args.push(&tag);
     run(&args)?;
     // The token is handed over in a root-only file, not as a container variable: every
     // `docker exec` shell would inherit a variable.
@@ -1041,11 +1135,42 @@ mod tests {
 
     #[test]
     fn recipe_adds_only_clean_extra_packages() {
-        let r = recipe(&["htop".into(), "npm:cowsay".into(), "bad; rm -rf /".into()]);
+        let spec = ImageSpec {
+            extra_packages: vec!["htop".into(), "npm:cowsay".into(), "bad; rm -rf /".into()],
+            ..Default::default()
+        };
+        let r = recipe(&spec);
         assert!(r.contains("install -y --no-install-recommends htop &&"));
         assert!(r.contains("npm install -g --no-fund --no-audit cowsay"));
         assert!(!r.contains("rm -rf /\n"));
-        assert_eq!(recipe(&[]), AGENTS_DOCKERFILE);
+        assert_eq!(recipe(&ImageSpec::default()), AGENTS_DOCKERFILE);
+    }
+
+    #[test]
+    fn only_the_desktop_gets_vs_code() {
+        let terminal = recipe(&ImageSpec::default());
+        assert!(!terminal.contains("packages.microsoft.com"));
+        let desktop = recipe(&ImageSpec {
+            kind: SandboxKind::Desktop,
+            ..Default::default()
+        });
+        assert!(desktop.contains("packages.microsoft.com"));
+        assert!(desktop.starts_with(AGENTS_DOCKERFILE));
+    }
+
+    #[test]
+    fn the_build_script_runs_last_as_a_heredoc() {
+        let spec = ImageSpec {
+            extra_packages: vec!["htop".into()],
+            build_script: "apt-get update\napt-get install -y wget\n".into(),
+            ..Default::default()
+        };
+        let r = recipe(&spec);
+        let at = r.find("RUN <<'PROMPTSCOPE_SCRIPT'\nset -e\napt-get update\napt-get install -y wget\nPROMPTSCOPE_SCRIPT\n");
+        assert!(at.is_some(), "{r}");
+        assert!(at > r.find("htop"), "after the packages");
+        assert!(check_script(&spec.build_script).is_ok());
+        assert!(check_script("echo hi\n  PROMPTSCOPE_SCRIPT\nrm -rf /").is_err());
     }
 
     #[test]
@@ -1062,7 +1187,10 @@ mod tests {
 
     #[test]
     fn base_image_is_tagged_with_its_dockerfile_hash() {
-        let base = base_image();
+        let terminal = base_image(SandboxKind::Terminal);
+        assert!(terminal.ends_with("-terminal"), "{terminal}");
+        let base = base_image(SandboxKind::Desktop);
+        assert_eq!(terminal, format!("{base}-terminal"));
         let tag = base.strip_prefix(&format!("{BASE_REPO}:")).unwrap();
         assert_eq!(tag.len(), 12);
         assert!(
@@ -1073,10 +1201,12 @@ mod tests {
 
     #[test]
     fn proprietary_tools_are_not_in_the_published_base() {
-        for name in ["claude-code", "@github/copilot", "packages.microsoft.com"] {
+        for name in ["claude-code", "@github/copilot"] {
             assert!(!BASE_DOCKERFILE.contains(&format!("install -g --no-fund --no-audit {name}")));
             assert!(AGENTS_DOCKERFILE.contains(name), "{name}");
         }
+        assert!(VSCODE_DOCKERFILE.contains("packages.microsoft.com"));
+        assert!(!VSCODE_DOCKERFILE.contains("FROM "));
         assert!(!BASE_DOCKERFILE.contains("@anthropic-ai/claude-code"));
         assert!(!BASE_DOCKERFILE.contains("packages.microsoft.com"));
         assert!(AGENTS_DOCKERFILE.contains("FROM ${BASE}"));
@@ -1178,7 +1308,23 @@ mod tests {
 
     #[test]
     fn tag_changes_with_the_recipe() {
-        assert_ne!(image_tag(&[]), image_tag(&["htop".into()]));
-        assert!(image_tag(&[]).starts_with("promptscope-sandbox:"));
+        let plain = ImageSpec::default();
+        let with = |f: fn(&mut ImageSpec)| {
+            let mut s = plain.clone();
+            f(&mut s);
+            image_tag(&s)
+        };
+        assert_ne!(
+            image_tag(&plain),
+            with(|s| s.extra_packages = vec!["htop".into()])
+        );
+        assert_ne!(image_tag(&plain), with(|s| s.kind = SandboxKind::Desktop));
+        assert_ne!(
+            image_tag(&plain),
+            with(|s| s.build_script = "echo hi".into())
+        );
+        assert!(image_tag(&plain).starts_with("promptscope-sandbox:"));
+        assert!(image_tag(&plain).contains("-terminal-"));
+        assert!(with(|s| s.kind = SandboxKind::Desktop).contains("-desktop-"));
     }
 }

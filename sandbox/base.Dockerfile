@@ -1,35 +1,32 @@
-# PromptScope sandbox, base image: a Linux desktop (noVNC) whose only way out is the
-# PromptScope intercept proxy on the host, with the open-source CLI agents.
+# PromptScope sandbox, base images, whose only way out is the PromptScope intercept proxy
+# on the host, with the open-source CLI agents. Two targets:
+#   terminal  bash and the CLI agents, no desktop (an invisible X server keeps the
+#             clipboard working, so text and screenshots can be pasted into the agents);
+#   desktop   the terminal image plus a Linux desktop in the browser (noVNC) and Firefox.
 #
 # Published as ghcr.io/miladganjali/promptscope-sandbox-base:<first 12 hex digits of this
-# file's SHA-256> by .github/workflows/sandbox-image.yml. Everything in it is open source
-# and may be redistributed. Proprietary tools (VS Code, Claude Code, Copilot) are not in
-# it: agents.Dockerfile installs them on the user's machine, from their vendors.
+# file's SHA-256> (desktop) and :<same>-terminal by .github/workflows/sandbox-image.yml.
+# Everything in them is open source and may be redistributed. Proprietary tools (VS Code,
+# Claude Code, Copilot) are not in them: agents.Dockerfile installs them on the user's
+# machine, from their vendors.
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS terminal
 
 LABEL org.opencontainers.image.source="https://github.com/miladganjali/PromptScope" \
-      org.opencontainers.image.description="PromptScope sandbox base: a Linux desktop whose only way out is PromptScope"
+      org.opencontainers.image.description="PromptScope sandbox base: a Linux sandbox whose only way out is PromptScope"
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 
+# xvfb and xclip: the clipboard bridge (PromptScope puts text and screenshots there).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl gnupg git less nano procps python3 python3-venv pipx \
-        iptables libnss3-tools xdg-utils dbus-x11 \
-        xvfb x11vnc novnc websockify \
-        xfce4 xfce4-terminal xfce4-taskmanager thunar mousepad \
-        fonts-dejavu fonts-noto-color-emoji \
-        firefox-esr \
-        libsecret-1-0 libgbm1 libasound2 libxkbfile1 \
+        iptables xvfb xclip \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js 24 (it honours HTTPS_PROXY when NODE_USE_ENV_PROXY=1).
 RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
-
-# Clipboard bridge: PromptScope puts text and screenshots on the desktop's clipboard.
-RUN apt-get update && apt-get install -y --no-install-recommends xclip && rm -rf /var/lib/apt/lists/*
 
 # Open-source CLI agents.
 RUN npm install -g --no-fund --no-audit @openai/codex @google/gemini-cli opencode-ai \
@@ -44,14 +41,6 @@ RUN useradd -m -s /bin/bash -u 1000 agent \
     && mkdir -p /workspace /etc/promptscope \
     && mkdir -p /opt/vscode-ext \
     && chown agent:agent /workspace /opt/vscode-ext
-
-# VS Code wrapper: shared extensions, no Chromium sandbox (not available in a container)
-# and the proxy for the Chromium side.
-COPY <<'EOF' /usr/local/bin/code
-#!/bin/sh
-exec /usr/bin/code --no-sandbox --extensions-dir /opt/vscode-ext \
-  --proxy-server=http://127.0.0.1:3128 "$@"
-EOF
 
 # Proxy and CA settings for everything the agent user starts.
 COPY <<'EOF' /etc/promptscope/agent.env
@@ -74,18 +63,6 @@ DONT_PROMPT_WSL_INSTALL=1
 ENABLE_TOOL_SEARCH=true
 EOF
 RUN sed 's/^/export /' /etc/promptscope/agent.env > /etc/profile.d/promptscope.sh
-
-# Firefox: trust the CA and use the proxy.
-COPY <<'EOF' /etc/firefox/policies/policies.json
-{
-  "policies": {
-    "Certificates": { "Install": ["/etc/promptscope/ca.pem"] },
-    "Proxy": { "Mode": "manual", "HTTPProxy": "127.0.0.1:3128", "UseHTTPProxyForAllProtocols": true, "Locked": true },
-    "DisableTelemetry": true,
-    "DontCheckDefaultBrowser": true
-  }
-}
-EOF
 
 # The relay: listens on 127.0.0.1:3128 inside the sandbox and adds the proxy token on the
 # way to PromptScope, so apps need no credentials and never see the token.
@@ -146,7 +123,8 @@ EOF
 COPY <<'EOF' /usr/local/bin/promptscope-entrypoint
 #!/bin/bash
 # Runs as root: trust the CA, lock the network down, start the relay, then start the
-# desktop as the agent user.
+# desktop (desktop image) or just the clipboard's X server (terminal image) as the agent
+# user.
 set -euo pipefail
 # PromptScope writes this run's token to a root-only file just after the container starts.
 for i in $(seq 1 100); do [ -s /run/promptscope-token ] && break; sleep 0.1; done
@@ -182,9 +160,11 @@ unset PS_TOKEN
 runuser -u agent -- bash -s <<'SETUP'
 set -e
 mkdir -p ~/.pki/nssdb ~/.config/Code/User ~/Desktop
-[ -f ~/.pki/nssdb/cert9.db ] || certutil -d sql:$HOME/.pki/nssdb -N --empty-password
-certutil -d sql:$HOME/.pki/nssdb -D -n "PromptScope sandbox CA" 2>/dev/null || true
-certutil -d sql:$HOME/.pki/nssdb -A -n "PromptScope sandbox CA" -t "C,," -i /etc/promptscope/ca.pem
+if command -v certutil >/dev/null; then
+  [ -f ~/.pki/nssdb/cert9.db ] || certutil -d sql:$HOME/.pki/nssdb -N --empty-password
+  certutil -d sql:$HOME/.pki/nssdb -D -n "PromptScope sandbox CA" 2>/dev/null || true
+  certutil -d sql:$HOME/.pki/nssdb -A -n "PromptScope sandbox CA" -t "C,," -i /etc/promptscope/ca.pem
+fi
 [ -f ~/.config/Code/User/settings.json ] || cat > ~/.config/Code/User/settings.json <<'JSON'
 {
   "http.proxy": "http://127.0.0.1:3128",
@@ -204,11 +184,25 @@ runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/home/agent/.local/b
   $(cat /etc/promptscope/agent.env | xargs) bash -c '
     log=~/.cache/promptscope-first-start.log; mkdir -p ~/.cache
     # (GitHub Copilot Chat ships with VS Code.)
-    for ext in anthropic.claude-code saoudrizwan.claude-dev; do
-      ls /opt/vscode-ext | grep -qi "^${ext}-" || code --install-extension "$ext" >>"$log" 2>&1
-    done
+    if [ -x /usr/bin/code ]; then
+      for ext in anthropic.claude-code saoudrizwan.claude-dev; do
+        ls /opt/vscode-ext | grep -qi "^${ext}-" || code --install-extension "$ext" >>"$log" 2>&1
+      done
+    fi
     command -v vibe >/dev/null || pipx install mistral-vibe >>"$log" 2>&1
   ' &
+
+# Terminal image: only an X server nobody sees, for the clipboard. Work happens through
+# `docker exec` (PromptScope's Open terminal).
+if ! command -v startxfce4 >/dev/null; then
+  exec runuser -u agent -- env -i HOME=/home/agent USER=agent SHELL=/bin/bash \
+    PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin DISPLAY=:1 \
+    $(cat /etc/promptscope/agent.env | xargs) \
+    bash -c '
+      Xvfb :1 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+      exec sleep infinity
+    '
+fi
 
 # Desktop.
 exec runuser -u agent -- env -i HOME=/home/agent USER=agent SHELL=/bin/bash \
@@ -224,6 +218,46 @@ exec runuser -u agent -- env -i HOME=/home/agent USER=agent SHELL=/bin/bash \
   '
 EOF
 
+RUN chmod +x /usr/local/bin/promptscope-entrypoint
+
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/promptscope-entrypoint"]
+
+# ---------------------------------------------------------------------------- desktop
+
+FROM terminal AS desktop
+
+LABEL org.opencontainers.image.description="PromptScope sandbox base: a Linux desktop whose only way out is PromptScope"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libnss3-tools xdg-utils dbus-x11 \
+        x11vnc novnc websockify \
+        xfce4 xfce4-terminal xfce4-taskmanager thunar mousepad \
+        fonts-dejavu fonts-noto-color-emoji \
+        firefox-esr \
+        libsecret-1-0 libgbm1 libasound2 libxkbfile1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# VS Code wrapper: shared extensions, no Chromium sandbox (not available in a container)
+# and the proxy for the Chromium side.
+COPY <<'EOF' /usr/local/bin/code
+#!/bin/sh
+exec /usr/bin/code --no-sandbox --extensions-dir /opt/vscode-ext \
+  --proxy-server=http://127.0.0.1:3128 "$@"
+EOF
+
+# Firefox: trust the CA and use the proxy.
+COPY <<'EOF' /etc/firefox/policies/policies.json
+{
+  "policies": {
+    "Certificates": { "Install": ["/etc/promptscope/ca.pem"] },
+    "Proxy": { "Mode": "manual", "HTTPProxy": "127.0.0.1:3128", "UseHTTPProxyForAllProtocols": true, "Locked": true },
+    "DisableTelemetry": true,
+    "DontCheckDefaultBrowser": true
+  }
+}
+EOF
+
 COPY <<'EOF' /usr/share/applications/agent-terminal.desktop
 [Desktop Entry]
 Type=Application
@@ -234,9 +268,7 @@ Icon=utilities-terminal
 Terminal=false
 EOF
 
-RUN chmod +x /usr/local/bin/code /usr/local/bin/promptscope-entrypoint \
+RUN chmod +x /usr/local/bin/code \
     && ln -sf /usr/share/novnc/vnc.html /usr/share/novnc/index.html
 
-WORKDIR /workspace
 EXPOSE 6080
-ENTRYPOINT ["/usr/local/bin/promptscope-entrypoint"]

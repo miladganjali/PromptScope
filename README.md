@@ -129,18 +129,22 @@ Run agents, including GUI ones like VS Code with Copilot Chat or Cline, in a Doc
 sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept proxy (127.0.0.1:8899) ──▶ AI provider
 ```
 
-- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 5 GB of disk for the image.
-- **Image:** the desktop and the open-source agents come ready-made from GitHub (`ghcr.io/miladganjali/promptscope-sandbox-base`). VS Code, Claude Code and Copilot may not be republished, so PromptScope installs them on your machine from their vendors, on top. If the download fails, it builds everything locally instead. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
-- **Desktop:** the sandbox is a Linux desktop you open in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace`.
+- **Requirements:** Docker Desktop (or Docker Engine on Linux) and about 3 GB of disk for the terminal image, 5 GB for the desktop.
+- **Two kinds**, chosen in the card or with `promptscope sandbox kind terminal|desktop`:
+  - **Terminal only** (the default): bash and the CLI agents, opened with **Open terminal** or `promptscope sandbox shell`. Much smaller and quicker to set up. Copy and paste of text and screenshots works as in the desktop.
+  - **Full desktop**: everything above plus a Linux desktop in the browser with VS Code and Firefox, for the GUI agents.
+  - Switching deletes nothing: both images stay on disk, and the project folder and the home volume (sign-ins, files in `~`) are shared, so switching back starts at once. Agents whose sign-in needs a browser inside the sandbox use their copy-the-code sign-in in the terminal image.
+- **Image:** the base and the open-source agents come ready-made from GitHub (`ghcr.io/miladganjali/promptscope-sandbox-base`). VS Code, Claude Code and Copilot may not be republished, so PromptScope installs them on your machine from their vendors, on top. If the download fails, it builds everything locally instead. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
+- **Desktop:** the desktop kind opens in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace` in both kinds.
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
 - **Password:** the relay adds a random password, new for each start, that the apps inside never see.
 - **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** (under ⚙ Settings) removes them.
 - **Included:**
   - CLI agents: Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and Mistral Vibe.
-  - VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code.
-  - Firefox.
+  - Desktop only: VS Code with the Claude Code and Cline extensions, plus the Copilot Chat built into VS Code, and Firefox.
   - More packages can be added with `extra_packages` in the settings.
+- **Build script:** under ⚙ Settings → **Image build script**, a bash script of your own that runs as root at the end of the image build, for either kind (for example `apt-get update && apt-get install -y wget`). It saves you installing the same tools after every start. **PromptScope does not check this script or guarantee what it installs:** a failing script stops the build, and what it installs runs next to your agents. In the settings file it is `build_script`.
 - **Clipboard:** the browser desktop can't take pictures and mangles non-Latin text, so **Send clipboard** puts what you copied (text or a screenshot) on the sandbox's clipboard. Press Ctrl+V there; Claude Code pastes pictures this way too. **Get clipboard** copies the other way. **Send every copy automatically** is off by default, because with it on everything you copy, passwords included, reaches the agents.
 
 In the window, use the **Sandbox** card. From the command line:
