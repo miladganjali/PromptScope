@@ -15,6 +15,13 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Cmd::Render { file }) => render_file(file),
         Some(Cmd::Usage(args)) => promptscope::cli::usage(args),
+        Some(Cmd::Cleanup(args)) => {
+            if args.uninstall {
+                // Started by the installer: no console window behind the dialogs.
+                hide_console_if_double_clicked();
+            }
+            promptscope::cli::cleanup(args)
+        }
         Some(Cmd::Sandbox { action }) => sandbox(action),
     }
 }

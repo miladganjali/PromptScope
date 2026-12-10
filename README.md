@@ -12,7 +12,21 @@ With Docker you can also run agents, including VS Code and other GUI apps, in a 
 
 ## Download
 
-Ready-made builds for Windows (`.zip`) and Linux (`.tar.gz`) are on the [Releases](https://github.com/miladganjali/PromptScope/releases) page. Unpack and run `promptscope`. Each file has a `.sha256` checksum next to it.
+Ready-made builds are on the [Releases](https://github.com/miladganjali/PromptScope/releases) page. Each file has a `.sha256` checksum next to it.
+
+- **Windows installer (`.msi`):** installs for your account only, no administrator rights needed, in `%LOCALAPPDATA%\Programs\PromptScope`. It adds PromptScope to the Start menu and `promptscope` to your PATH. A newer installer upgrades it in place. The installer is not signed, so Windows SmartScreen may ask you to confirm (**More info → Run anyway**).
+- **Windows `.zip`** or **Linux `.tar.gz`:** unpack and run `promptscope`.
+
+## Uninstall
+
+On Windows, uninstall PromptScope from **Settings → Apps**. It asks two questions:
+
+1. Whether to remove its settings, the sandbox certificate and the Docker sandbox (container, home volume with sign-ins, images).
+2. Whether to delete your captures. Only PromptScope's own files are deleted, so other files in a log folder you picked stay.
+
+Answer No to keep them. A silent uninstall (`msiexec /x … /qn`) removes the settings and sandbox and keeps the captures. Upgrades remove nothing.
+
+With the `.zip` or on Linux, run `promptscope cleanup` before deleting the program. It lists what it found and asks the same questions (`--yes` to skip them, `--captures` to delete the captures too). If Docker isn't running, it prints the `docker` commands that remove the sandbox later.
 
 ## Build
 
@@ -67,6 +81,7 @@ promptscope run --company-proxy off
 promptscope run --force                            # ask the setup questions again
 promptscope agents                                 # list agents and provider ids
 promptscope render path\to\capture.md              # print a capture's Markdown again
+promptscope cleanup                               # remove settings, certificate, sandbox (asks about captures)
 promptscope usage --days 7 --sessions              # tokens and API-price cost per project and session
 ```
 

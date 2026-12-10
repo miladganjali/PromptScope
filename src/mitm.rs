@@ -32,7 +32,7 @@ use crate::agents::Upstream;
 use crate::proxy::{EventSink, Shared, forward, install_crypto};
 
 pub const CA_CERT_FILE: &str = "sandbox-ca.pem";
-const CA_KEY_FILE: &str = "sandbox-ca.key";
+pub const CA_KEY_FILE: &str = "sandbox-ca.key";
 pub const PROXY_USER: &str = "promptscope";
 
 /// The local certificate authority that signs a certificate for each host the sandbox visits.

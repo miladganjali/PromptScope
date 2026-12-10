@@ -39,6 +39,9 @@ pub enum Cmd {
     Render { file: PathBuf },
     /// Tokens and API-equivalent cost per project (and per session with --sessions).
     Usage(UsageArgs),
+    /// Remove PromptScope's settings, sandbox certificate and Docker sandbox from this
+    /// computer, and the captures if you say so.
+    Cleanup(CleanupArgs),
     /// Run agents in a Docker sandbox whose traffic all goes through PromptScope.
     Sandbox {
         #[command(subcommand)]
@@ -197,6 +200,131 @@ pub struct UsageArgs {
     /// Read captures from this folder instead of the configured log folder.
     #[arg(long)]
     pub logs: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct CleanupArgs {
+    /// Also delete the captures (only PromptScope's files in the log folders).
+    #[arg(long)]
+    pub captures: bool,
+    /// Don't ask first.
+    #[arg(long, short)]
+    pub yes: bool,
+    /// Ask in dialogs instead of the terminal (the Windows installer uses this).
+    #[arg(long, hide = true)]
+    pub uninstall: bool,
+}
+
+pub fn cleanup(args: CleanupArgs) -> Result<()> {
+    use crate::cleanup::Leftovers;
+    let l = Leftovers::find();
+    if args.uninstall {
+        return cleanup_dialogs(&l, &args);
+    }
+    let found = l.describe();
+    let captures = l.describe_captures();
+    if found.is_empty() && captures.is_empty() {
+        println!("Nothing to remove.");
+        if l.docker == crate::sandbox::DockerLeftovers::NotRunning {
+            println!(
+                "Docker is not running, so the sandbox was not checked. Start it and run this again."
+            );
+        }
+        return Ok(());
+    }
+    if !found.is_empty() {
+        println!("PromptScope left these on this computer:");
+        for f in &found {
+            println!("  {f}");
+        }
+    }
+    if !captures.is_empty() {
+        println!("Captures:");
+        for c in &captures {
+            println!("  {c}");
+        }
+    }
+    let with_captures = !captures.is_empty()
+        && (args.captures
+            || (!args.yes
+                && Confirm::new()
+                    .with_prompt("Delete the captures too?")
+                    .default(false)
+                    .interact()?));
+    if found.is_empty() && !with_captures {
+        return Ok(());
+    }
+    if !args.yes
+        && !Confirm::new()
+            .with_prompt(if with_captures {
+                "Remove all of this?"
+            } else {
+                "Remove these and keep the captures?"
+            })
+            .default(false)
+            .interact()?
+    {
+        println!("Nothing removed.");
+        return Ok(());
+    }
+    let problems = l.remove(with_captures);
+    for p in &problems {
+        eprintln!("Not removed: {p}");
+    }
+    if problems.is_empty() {
+        println!("Done.");
+    }
+    Ok(())
+}
+
+/// For the uninstaller: ask in dialogs, since there is no terminal.
+fn cleanup_dialogs(l: &crate::cleanup::Leftovers, args: &CleanupArgs) -> Result<()> {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let ask = |text: String| {
+        MessageDialog::new()
+            .set_title("Uninstall PromptScope")
+            .set_description(text)
+            .set_level(MessageLevel::Info)
+            .set_buttons(MessageButtons::YesNo)
+            .show()
+            == MessageDialogResult::Yes
+    };
+    let found = l.describe_short();
+    let mut remove = !found.is_empty() && args.yes;
+    if !found.is_empty() && !args.yes {
+        let list: Vec<String> = found.iter().map(|f| format!("•  {f}")).collect();
+        remove = ask(format!(
+            "Also remove PromptScope's settings and sandbox from this computer?\n\n{}",
+            list.join("\n")
+        ));
+    }
+    let mut with_captures = args.captures;
+    if !l.captures.is_empty() && !args.yes {
+        with_captures = ask(format!(
+            "Delete your captures too?\n\n{}\n\nOnly PromptScope's files are deleted. Choose No to keep them.",
+            l.describe_captures().join("\n")
+        ));
+    }
+    if !remove && !with_captures {
+        return Ok(());
+    }
+    let problems = if remove {
+        l.remove(with_captures)
+    } else {
+        l.remove_captures()
+    };
+    if !problems.is_empty() && !args.yes {
+        MessageDialog::new()
+            .set_title("Uninstall PromptScope")
+            .set_description(format!(
+                "Some things could not be removed:\n\n{}",
+                problems.join("\n\n")
+            ))
+            .set_level(MessageLevel::Warning)
+            .set_buttons(MessageButtons::Ok)
+            .show();
+    }
+    Ok(())
 }
 
 pub fn usage(args: UsageArgs) -> Result<()> {

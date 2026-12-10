@@ -54,6 +54,7 @@
         <li><a href="#usage">Usage and cost</a></li>
         <li><a href="#cli">Use the command line</a></li>
         <li><a href="#options">Options</a></li>
+        <li><a href="#uninstall">Uninstall</a></li>
       </ul>
       <h4>More</h4>
       <ul>
@@ -70,10 +71,12 @@
       <h2 id="download">Download<a class="anchor" href="#download" aria-label="Link to Download">#</a></h2>
       <p>Ready-made builds are on the <a href="https://github.com/miladganjali/PromptScope/releases">Releases</a> page:</p>
       <ul>
-        <li><strong>Windows:</strong> <code>promptscope-vX.Y.Z-x86_64-pc-windows-msvc.zip</code></li>
+        <li><strong>Windows installer:</strong> <code>promptscope-vX.Y.Z-x86_64-pc-windows-msvc.msi</code></li>
+        <li><strong>Windows, no installer:</strong> <code>promptscope-vX.Y.Z-x86_64-pc-windows-msvc.zip</code></li>
         <li><strong>Linux:</strong> <code>promptscope-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz</code></li>
       </ul>
-      <p>Unpack and run <code>promptscope</code> (<code>promptscope.exe</code> on Windows). Each file has a <code>.sha256</code> checksum next to it. It's a single program with no runtime to install.</p>
+      <p>The installer installs for your account only, with no administrator rights, in <code>%LOCALAPPDATA%\Programs\PromptScope</code>. It adds PromptScope to the Start menu and <code>promptscope</code> to your PATH, and a newer installer upgrades it in place. It is not signed, so Windows SmartScreen may ask you to confirm: <strong>More info → Run anyway</strong>.</p>
+      <p>Otherwise, unpack and run <code>promptscope</code> (<code>promptscope.exe</code> on Windows). Each file has a <code>.sha256</code> checksum next to it. It's a single program with no runtime to install.</p>
 
       <h2 id="build">Build from source<a class="anchor" href="#build" aria-label="Link to Build from source">#</a></h2>
       <p>You need <a href="https://rustup.rs">Rust</a> (stable) and a C compiler.</p>
@@ -126,6 +129,7 @@ promptscope run --company-proxy off
 promptscope run --force        <span class="c-cmt"># ask the setup questions again</span>
 promptscope agents             <span class="c-cmt"># list agents and provider ids</span>
 promptscope render path\to\capture.md   <span class="c-cmt"># print a capture's Markdown again</span>
+promptscope cleanup                    <span class="c-cmt"># remove settings, certificate, sandbox (asks about captures)</span>
 promptscope usage --days 7 --sessions   <span class="c-cmt"># tokens and API-price cost per project and session</span></pre></div>
       <p><code>promptscope run</code> prints the command to start your agent, then one line per call:</p>
       <div class="code"><div class="code-head"><span class="code-lang">output</span><button class="copy-btn" type="button">Copy</button></div><pre>● POST /v1/messages → 200 (3140 ms)  45708 in / 4 out  D:\logs\2026-12-06T21-11-14-587_claude-code.md</pre></div>
@@ -148,6 +152,15 @@ promptscope usage --days 7 --sessions   <span class="c-cmt"># tokens and API-pri
           </tbody>
         </table>
       </div>
+
+      <h2 id="uninstall">Uninstall<a class="anchor" href="#uninstall" aria-label="Link to Uninstall">#</a></h2>
+      <p>On Windows, uninstall PromptScope from <strong>Settings → Apps</strong>. It asks two questions:</p>
+      <ol>
+        <li>Whether to remove its settings, the sandbox certificate and the Docker sandbox: the container, its home volume with your sign-ins, and the images.</li>
+        <li>Whether to delete your captures. Only PromptScope's own files are deleted, so other files in a log folder you picked stay.</li>
+      </ol>
+      <p>Answer No to keep them. A silent uninstall (<code>msiexec /x … /qn</code>) removes the settings and sandbox and keeps the captures. Upgrades remove nothing.</p>
+      <p>With the <code>.zip</code> or on Linux, run <code>promptscope cleanup</code> before deleting the program. It lists what it found and asks the same questions (<code>--yes</code> to skip them, <code>--captures</code> to delete the captures too). If Docker isn't running, it prints the <code>docker</code> commands that remove the sandbox later.</p>
 
       <nav class="pager" aria-label="Pages">
         <a href="index.html"><small>Previous</small><strong>← Home</strong></a>

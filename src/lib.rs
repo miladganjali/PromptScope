@@ -6,6 +6,7 @@
 
 pub mod agents;
 pub mod capture;
+pub mod cleanup;
 pub mod cli;
 pub mod clipboard;
 pub mod compose;

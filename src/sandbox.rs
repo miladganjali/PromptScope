@@ -731,6 +731,113 @@ pub fn reset() -> Result<()> {
     }
 }
 
+/// What the sandbox left in Docker, for `promptscope cleanup`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockerLeftovers {
+    NotInstalled,
+    /// Docker is installed but its engine is not running, so nothing can be checked.
+    NotRunning,
+    Found {
+        container: bool,
+        volume: bool,
+        /// Sandbox images first, then the base images they are built on.
+        images: Vec<String>,
+    },
+}
+
+impl DockerLeftovers {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            DockerLeftovers::Found {
+                container,
+                volume,
+                images,
+            } => !container && !volume && images.is_empty(),
+            _ => true,
+        }
+    }
+}
+
+/// The commands that remove the sandbox by hand, for when Docker is not running.
+pub const MANUAL_CLEANUP: &str = "docker rm -f promptscope-sandbox\n\
+docker volume rm promptscope-home\n\
+docker image rm $(docker images -q promptscope-sandbox) $(docker images -q ghcr.io/miladganjali/promptscope-sandbox-base)";
+
+pub fn docker_leftovers() -> DockerLeftovers {
+    match docker()
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .stdin(Stdio::null())
+        .output()
+    {
+        Err(_) => return DockerLeftovers::NotInstalled,
+        Ok(o) if !o.status.success() => return DockerLeftovers::NotRunning,
+        Ok(_) => {}
+    }
+    let lines = |args: &[&str]| -> Vec<String> {
+        run(args)
+            .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+            .unwrap_or_default()
+    };
+    let container = lines(&["ps", "-a", "--format", "{{.Names}}"])
+        .iter()
+        .any(|n| n == CONTAINER);
+    let volume = lines(&["volume", "ls", "--format", "{{.Name}}"])
+        .iter()
+        .any(|n| n == HOME_VOLUME);
+    let mut ours = vec![];
+    let mut bases = vec![];
+    for l in lines(&["images", "--format", "{{.Repository}}\t{{.Tag}}\t{{.ID}}"]) {
+        let mut f = l.split('\t');
+        let (Some(repo), Some(tag), Some(id)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let name = if tag == "<none>" {
+            id.to_string()
+        } else {
+            format!("{repo}:{tag}")
+        };
+        if repo == IMAGE {
+            ours.push(name);
+        } else if repo == BASE_REPO {
+            bases.push(name);
+        }
+    }
+    ours.extend(bases);
+    DockerLeftovers::Found {
+        container,
+        volume,
+        images: ours,
+    }
+}
+
+/// Remove what `docker_leftovers` found. Returns what could not be removed.
+pub fn remove_docker_leftovers(l: &DockerLeftovers) -> Vec<String> {
+    let DockerLeftovers::Found {
+        container,
+        volume,
+        images,
+    } = l
+    else {
+        return vec![];
+    };
+    let mut problems = vec![];
+    let mut try_run = |args: &[&str]| {
+        if let Err(e) = run(args) {
+            problems.push(e.to_string());
+        }
+    };
+    if *container {
+        try_run(&["rm", "-f", CONTAINER]);
+    }
+    if *volume {
+        try_run(&["volume", "rm", HOME_VOLUME]);
+    }
+    for image in images {
+        try_run(&["image", "rm", image]);
+    }
+    problems
+}
+
 pub fn desktop_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/vnc.html?autoconnect=1&resize=remote&reconnect=1")
 }

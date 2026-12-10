@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Windows installer. The release workflow builds it with WiX 5 (the dotnet tool "wix",
+  version 5.0.2), passing the version and the path of promptscope.exe as the variables Version
+  and Exe. .github/workflows/release.yml has the exact command.
+
+  Installs for the current user only (no administrator rights needed), in
+  %LOCALAPPDATA%\Programs\PromptScope, with a Start menu entry and the folder on the user's PATH.
+  Uninstalling runs `promptscope cleanup`, which asks whether to remove the settings,
+  certificate and Docker sandbox, and separately the captures. Upgrades don't run it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="PromptScope" Manufacturer="Milad GanjAli" Version="$(Version)"
+           UpgradeCode="853C34C5-9D85-43F7-B233-7E22C0B1E3B7" Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PromptScope is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="PromptScope.ico" SourceFile="assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="PromptScope.ico" />
+    <Property Id="ARPHELPLINK" Value="https://miladganjali.github.io/PromptScope/" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/miladganjali/PromptScope" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="PromptScope" />
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Files in the user's profile need a registry key path and RemoveFolder entries. -->
+    <Component Id="App" Guid="3B16FCA6-10A0-403B-9F80-AF3BA5D47BB0" Directory="INSTALLFOLDER">
+      <File Id="PromptScopeExe" Source="$(Exe)" Name="promptscope.exe" />
+      <File Id="License" Source="LICENSE.md" />
+      <File Id="Commercial" Source="COMMERCIAL.md" />
+      <RegistryValue Root="HKCU" Key="Software\PromptScope" Name="InstallFolder" Type="string"
+                     Value="[INSTALLFOLDER]" KeyPath="yes" />
+      <Environment Id="UserPath" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set"
+                   System="no" Permanent="no" />
+      <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+      <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      <RemoveRegistryKey Root="HKCU" Key="Software\PromptScope" Action="removeOnUninstall" />
+    </Component>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="893D6C85-ADFD-48D3-9059-87E3F1C5B4A4">
+        <Shortcut Id="StartMenuShortcut" Name="PromptScope"
+                  Description="See what your AI coding agent sends to the model"
+                  Target="[INSTALLFOLDER]promptscope.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\PromptScope" Name="StartMenuShortcut"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+
+    <!-- On uninstall only, while promptscope.exe is still there. It asks in dialogs, unless the
+         uninstall is silent (UILevel 2), where it keeps the captures and removes the rest. -->
+    <CustomAction Id="CleanupAsk" FileRef="PromptScopeExe" ExeCommand="cleanup --uninstall"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="CleanupQuiet" FileRef="PromptScopeExe" ExeCommand="cleanup --uninstall --yes"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CleanupAsk" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel &lt;&gt; 2" />
+      <Custom Action="CleanupQuiet" Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel = 2" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>
