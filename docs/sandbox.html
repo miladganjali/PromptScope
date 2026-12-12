@@ -134,6 +134,7 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       <ul>
         <li><strong>Send clipboard</strong> puts the text or screenshot you copied (for example with Win+Shift+S) on the sandbox's clipboard. Press Ctrl+V in the sandbox. Claude Code pastes pictures with Ctrl+V too. Pictures are also saved in <code>~/Pictures/Clipboard</code>, so you can give an agent the file's path.</li>
         <li><strong>Get clipboard</strong> copies what is on the sandbox's clipboard to your machine.</li>
+        <li><strong>In the sandbox's terminals</strong> (<strong>Open terminal</strong>, and <strong>Agent terminal</strong> on the desktop), Ctrl+V pastes the text on the sandbox's clipboard, or hands Ctrl+V to the program when it holds a picture, so Claude Code takes either. Selecting text with the mouse and copying works as in any terminal and goes straight to your machine's clipboard (in the Windows console: select, then press Enter or right-click). Text a program copies (such as Claude Code's <code>/copy</code>) goes to the sandbox's clipboard: click <strong>Get clipboard</strong> to bring it to your machine. Windows line endings become Linux ones on the way in.</li>
         <li><strong>Send every copy automatically</strong> sends each new copy without a click. It is off by default.</li>
       </ul>
       <div class="callout warn">

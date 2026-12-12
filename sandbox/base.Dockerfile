@@ -218,7 +218,57 @@ exec runuser -u agent -- env -i HOME=/home/agent USER=agent SHELL=/bin/bash \
   '
 EOF
 
-RUN chmod +x /usr/local/bin/promptscope-entrypoint
+# Clipboard keys in the sandbox's terminals. Every shell runs in tmux, which turns Ctrl+V
+# into a paste of the text on the sandbox's clipboard, and passes Ctrl+V on to the program
+# when the clipboard holds a picture (Claude Code pastes pictures on Ctrl+V). The mouse is
+# left to the terminal on your computer, so selecting and copying there goes straight to
+# your clipboard. Text a program copies goes to the sandbox's clipboard (and, in terminals
+# that allow it, to yours), where PromptScope's Get clipboard picks it up.
+RUN apt-get update && apt-get install -y --no-install-recommends tmux \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY <<'EOF' /usr/local/bin/promptscope-paste
+#!/bin/sh
+# Ctrl+V in pane $1: paste text from the clipboard, or pass the key on for a picture.
+pane="$1"
+t=$(xclip -selection clipboard -o -t TARGETS 2>/dev/null)
+if printf '%s\n' "$t" | grep -qx 'image/png'; then
+  exec tmux send-keys -t "$pane" C-v
+fi
+if printf '%s\n' "$t" | grep -qxE 'UTF8_STRING|STRING|TEXT|text/plain.*'; then
+  xclip -selection clipboard -o | tr -d '\r' | tmux load-buffer -b promptscope-paste - \
+    && exec tmux paste-buffer -p -d -b promptscope-paste -t "$pane"
+fi
+exec tmux send-keys -t "$pane" C-v
+EOF
+
+COPY <<'EOF' /etc/promptscope/tmux.conf
+# PromptScope: tmux only for the clipboard keys; it should otherwise stay out of the way.
+set -g status off
+# The terminal on your computer keeps the mouse (select and copy as usual) and its own
+# scrollback: tmux draws on its normal screen, not an alternate one.
+set -g mouse off
+set -ga terminal-overrides ',*:smcup@:rmcup@'
+set -g history-limit 50000
+set -g default-terminal screen-256color
+set -g destroy-unattached on
+set -s escape-time 10
+set -s set-clipboard on
+set -s copy-command 'xclip -selection clipboard -i'
+set-hook -g pane-set-clipboard 'run-shell -b "tmux save-buffer - | xclip -selection clipboard -i"'
+bind -n C-v run-shell -b "promptscope-paste '#{pane_id}'"
+EOF
+
+COPY <<'EOF' /usr/local/bin/promptscope-shell
+#!/bin/sh
+# A login shell in /workspace inside tmux (see /etc/promptscope/tmux.conf). Closing the
+# terminal ends the shell, as it would without tmux.
+cd /workspace 2>/dev/null || cd
+exec tmux -f /etc/promptscope/tmux.conf new-session "bash -l"
+EOF
+
+RUN chmod +x /usr/local/bin/promptscope-entrypoint /usr/local/bin/promptscope-paste \
+        /usr/local/bin/promptscope-shell
 
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/promptscope-entrypoint"]
@@ -263,7 +313,7 @@ COPY <<'EOF' /usr/share/applications/agent-terminal.desktop
 Type=Application
 Name=Agent terminal
 Comment=A terminal in /workspace (claude, codex, gemini, copilot, opencode)
-Exec=xfce4-terminal --working-directory=/workspace
+Exec=xfce4-terminal --working-directory=/workspace -x promptscope-shell
 Icon=utilities-terminal
 Terminal=false
 EOF

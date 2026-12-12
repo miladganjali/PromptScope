@@ -448,6 +448,9 @@ pub fn start(o: &StartOptions) -> Result<()> {
         args.extend(["--add-host", "host.docker.internal:host-gateway"]);
     }
     args.extend([
+        // A small init as PID 1 reaps finished processes (tmux servers of closed
+        // terminals, xclip), which would otherwise stay as zombies.
+        "--init",
         "--name",
         CONTAINER,
         "--hostname",
@@ -853,12 +856,18 @@ fi"#;
 pub fn push_clip(clip: &crate::clipboard::Clip) -> Result<Option<String>> {
     use crate::clipboard::Clip;
     match clip {
-        Clip::Text(t) => exec_agent(PUSH_TEXT, t.as_bytes()).map(|_| None),
+        Clip::Text(t) => exec_agent(PUSH_TEXT, linux_lines(t).as_bytes()).map(|_| None),
         Clip::Image(png) => {
             let out = exec_agent(PUSH_IMAGE, png)?;
             Ok(Some(String::from_utf8_lossy(&out).trim().to_string()))
         }
     }
+}
+
+/// Windows line endings become Linux ones: a `\r` pasted into a shell or an agent ends up
+/// in the command or the prompt.
+fn linux_lines(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 /// What the sandbox desktop's clipboard holds: a picture, text, or `None`.
@@ -1050,8 +1059,10 @@ pub fn desktop_url(port: u16) -> String {
 }
 
 /// A shell in the sandbox, for a terminal window on the host.
+/// A shell in the sandbox, in tmux so Ctrl+V pastes text from the sandbox's clipboard (see
+/// `promptscope-shell` in base.Dockerfile).
 pub fn shell_command() -> String {
-    format!("docker exec -it -u agent -e DISPLAY=:1 -w /workspace {CONTAINER} bash -l")
+    format!("docker exec -it -u agent -e DISPLAY=:1 -w /workspace {CONTAINER} promptscope-shell")
 }
 
 /// Where the CA files are kept.
@@ -1171,6 +1182,25 @@ mod tests {
         assert!(at > r.find("htop"), "after the packages");
         assert!(check_script(&spec.build_script).is_ok());
         assert!(check_script("echo hi\n  PROMPTSCOPE_SCRIPT\nrm -rf /").is_err());
+    }
+
+    #[test]
+    fn text_for_the_sandbox_has_linux_line_endings() {
+        assert_eq!(linux_lines("a\r\nb\r\n"), "a\nb\n");
+        assert_eq!(linux_lines("one line"), "one line");
+    }
+
+    #[test]
+    fn shells_start_in_tmux_for_the_clipboard_keys() {
+        assert!(shell_command().ends_with(" promptscope-shell"));
+        for part in [
+            "/usr/local/bin/promptscope-shell",
+            "/usr/local/bin/promptscope-paste",
+            "bind -n C-v run-shell",
+            "-x promptscope-shell",
+        ] {
+            assert!(BASE_DOCKERFILE.contains(part), "{part}");
+        }
     }
 
     #[test]
