@@ -16,7 +16,7 @@ const PERIODS: [&str; 4] = ["Today", "7 days", "30 days", "All"];
 /// While the tab is open, new captures are added up at most this often.
 const REFRESH: Duration = Duration::from_secs(5);
 
-type Done = Result<(Vec<ProjectUsage>, usage::Chart), String>;
+type Done = Result<(Vec<ProjectUsage>, usage::Chart, Vec<usage::AccountUsage>), String>;
 
 pub(super) struct UsageState {
     period: usize,
@@ -28,8 +28,12 @@ pub(super) struct UsageState {
     /// Why the usage index could not be read, if it could not.
     error: Option<String>,
     /// Captures and settings the result was made from; a change makes it stale.
-    made_from: Option<(usize, usize, String)>,
+    made_from: Option<(usize, usize, String, Option<Option<String>>)>,
     last: Option<Instant>,
+    /// Only this account's calls (`Some(None)` is the usual sign-in); `None` is every account.
+    account: Option<Option<String>>,
+    /// Calls, tokens and cost per account in this period, before the account filter.
+    accounts: Vec<usage::AccountUsage>,
 }
 
 impl Default for UsageState {
@@ -44,6 +48,8 @@ impl Default for UsageState {
             error: None,
             made_from: None,
             last: None,
+            account: None,
+            accounts: vec![],
         }
     }
 }
@@ -128,9 +134,10 @@ impl App {
             match rx.try_recv() {
                 Ok(done) => {
                     match done {
-                        Ok((result, chart)) => {
+                        Ok((result, chart, accounts)) => {
                             st.result = Some(result);
                             st.chart = Some(chart);
+                            st.accounts = accounts;
                             st.error = None;
                         }
                         Err(e) => st.error = Some(e),
@@ -153,6 +160,7 @@ impl App {
             captures,
             st.period,
             serde_json::to_string(&self.settings.prices).unwrap_or_default(),
+            st.account.clone(),
         );
         let stale = st.made_from.as_ref() != Some(&key);
         let soon = st.last.is_some_and(|t| t.elapsed() < REFRESH);
@@ -160,7 +168,7 @@ impl App {
         let only_new_captures = st
             .made_from
             .as_ref()
-            .is_some_and(|(_, p, s)| *p == key.1 && *s == key.2);
+            .is_some_and(|(_, p, s, a)| *p == key.1 && *s == key.2 && *a == key.3);
         if !stale || st.pending.is_some() {
             return;
         }
@@ -170,17 +178,22 @@ impl App {
         }
         let prices = Prices::new(&self.settings.prices);
         let since = since(st.period);
+        let account = st.account.clone();
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             // The SQLite index in the log folder: only captures it does not have yet are read.
             let done = crate::usage_index::calls(&dir, since)
-                .map(|calls| {
+                .map(|mut calls| {
+                    let accounts = usage::by_account(&calls, &prices);
+                    if let Some(a) = &account {
+                        calls.retain(|c| &c.account == a);
+                    }
                     let projects = usage::summarize(&calls, None, &prices);
                     let order: Vec<Option<String>> =
                         projects.iter().map(|p| p.project.clone()).collect();
                     let chart = usage::chart(&calls, since, Utc::now(), &order, &prices);
-                    (projects, chart)
+                    (projects, chart, accounts)
                 })
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(done);
@@ -209,6 +222,7 @@ impl App {
             if let Some(i) = theme::segmented(ui, &PERIODS, self.usage.period, 64.0) {
                 self.usage.period = i;
             }
+            self.account_filter_ui(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Prices…")
@@ -268,6 +282,9 @@ impl App {
                     empty_state(ui, icon.as_ref(), "No usage yet", hint);
                     return;
                 }
+                if let Some(pick) = self.accounts_card(ui) {
+                    self.usage.account = Some(pick);
+                }
                 if let Some(chart) = &self.usage.chart {
                     let mut tokens = self.usage.chart_tokens;
                     charts_card(ui, chart, &mut tokens);
@@ -290,6 +307,106 @@ impl App {
             self.selected = None;
             self.viewer = None;
         }
+    }
+
+    /// Accounts seen in this period, or set up: the filter is shown when there is more than
+    /// the usual sign-in.
+    fn account_choices(&self) -> Vec<Option<String>> {
+        let mut out: Vec<Option<String>> = vec![None];
+        for a in &self.usage.accounts {
+            if !out.contains(&a.account) {
+                out.push(a.account.clone());
+            }
+        }
+        for a in &self.settings.accounts {
+            let s = Some(a.slug.clone());
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    fn account_filter_ui(&mut self, ui: &mut egui::Ui) {
+        let choices = self.account_choices();
+        if choices.len() < 2 {
+            return;
+        }
+        let label =
+            |a: &Option<String>| crate::accounts::label(&self.settings.accounts, a.as_deref());
+        let shown = match &self.usage.account {
+            None => "All accounts".to_string(),
+            Some(a) => label(a),
+        };
+        let mut pick: Option<Option<Option<String>>> = None;
+        ui.add_space(8.0);
+        egui::ComboBox::from_id_salt("usage-account")
+            .selected_text(shown)
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.usage.account.is_none(), "All accounts")
+                    .clicked()
+                {
+                    pick = Some(None);
+                }
+                for a in &choices {
+                    let on = self.usage.account.as_ref() == Some(a);
+                    if ui.selectable_label(on, label(a)).clicked() {
+                        pick = Some(Some(a.clone()));
+                    }
+                }
+            });
+        if let Some(p) = pick {
+            self.usage.account = p;
+        }
+    }
+
+    /// Calls, tokens and cost per account, when more than one account was used. Returns the
+    /// account clicked, to filter by it.
+    fn accounts_card(&self, ui: &mut egui::Ui) -> Option<Option<String>> {
+        let rows = &self.usage.accounts;
+        if rows.len() < 2 && rows.iter().all(|r| r.account.is_none()) {
+            return None;
+        }
+        let p = pal(ui);
+        let mut clicked = None;
+        theme::card(ui, |ui| {
+            ui.label(RichText::new("By account").strong().color(p.strong));
+            ui.label(
+                RichText::new("Every account in this period; click one to see only its usage.")
+                    .small()
+                    .color(p.muted),
+            );
+            ui.add_space(4.0);
+            egui::Grid::new("usage-by-account")
+                .num_columns(4)
+                .spacing([18.0, 4.0])
+                .show(ui, |ui| {
+                    for h in ["Account", "Calls", "Tokens", "At API price"] {
+                        ui.label(RichText::new(h).small().color(p.muted));
+                    }
+                    ui.end_row();
+                    for r in rows {
+                        let name =
+                            crate::accounts::label(&self.settings.accounts, r.account.as_deref());
+                        let on = self.usage.account.as_ref() == Some(&r.account);
+                        if ui
+                            .selectable_label(on, RichText::new(name).strong())
+                            .on_hover_text("See only this account's usage")
+                            .clicked()
+                        {
+                            clicked = Some(r.account.clone());
+                        }
+                        ui.label(r.calls.to_string());
+                        ui.label(count(r.tokens.total()));
+                        ui.label(money(r.cost));
+                        ui.end_row();
+                    }
+                });
+        });
+        ui.add_space(8.0);
+        clicked
     }
 
     /// The price list, in the Settings window.

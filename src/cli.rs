@@ -47,6 +47,26 @@ pub enum Cmd {
         #[command(subcommand)]
         action: SandboxCmd,
     },
+    /// Named Claude Code / Codex sign-ins, each kept in its own folders.
+    Accounts {
+        #[command(subcommand)]
+        action: AccountsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AccountsCmd {
+    /// List the accounts and where their sign-ins are kept.
+    List,
+    /// Add an account. Its first launch asks you to sign in (`/login`, `codex login`).
+    Add {
+        name: String,
+        /// Also copy your usual Claude Code and Codex settings (never the sign-in).
+        #[arg(long)]
+        copy_settings: bool,
+    },
+    /// Take an account off the list. Its folders, and so its sign-in, stay on disk.
+    Remove { name: String },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -84,7 +104,11 @@ pub enum SandboxCmd {
     /// Stop the sandbox.
     Stop,
     /// Open a shell in the running sandbox, in this terminal.
-    Shell,
+    Shell {
+        /// Claude Code / Codex account for this shell (see `promptscope accounts`).
+        #[arg(long)]
+        account: Option<String>,
+    },
     /// Open the sandbox desktop in the browser.
     Desktop,
     /// Send this computer's clipboard (text or a screenshot) to the sandbox, for Ctrl+V there.
@@ -163,6 +187,10 @@ pub struct RunArgs {
     /// Ask the setup questions again.
     #[arg(long)]
     pub force: bool,
+    /// Claude Code / Codex account to launch with (see `promptscope accounts`); `usual` for
+    /// the usual sign-in.
+    #[arg(long)]
+    pub account: Option<String>,
 }
 
 pub fn list_agents() {
@@ -576,7 +604,10 @@ pub fn run(args: RunArgs) -> Result<()> {
     let env = process_env();
     let mut settings = Settings::load();
     apply_args(&mut settings, &args);
-    let given = args.agent.is_some();
+    if let Some(name) = &args.account {
+        settings.account = choose_account(&settings, name)?;
+    }
+    let given = args.agent.is_some() || args.account.is_some();
     if (args.force && !given) || plan(&settings, &env).is_err() && !given {
         wizard(&mut settings)?;
         if Confirm::new()
@@ -627,6 +658,14 @@ pub fn run(args: RunArgs) -> Result<()> {
         "Agents read their base URL at startup, so restart the agent if it was already running."
             .into(),
     );
+    if let Some(a) = &p.account {
+        lines.push(format!(
+            "Account: {} (sign-in kept in {})",
+            a.name,
+            crate::accounts::host_dirs(&a.slug).claude
+        ));
+        p.prepare_account()?;
+    }
     if args.launch {
         let dir = settings
             .project_dir
@@ -709,22 +748,27 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
                 println!("Removed.");
             }
         }
-        SandboxCmd::Shell => {
-            let status = std::process::Command::new("docker")
-                .args([
-                    "exec",
-                    "-it",
-                    "-u",
-                    "agent",
-                    "-e",
-                    "DISPLAY=:1",
-                    "-w",
-                    "/workspace",
-                    sb::CONTAINER,
-                    "bash",
-                    "-l",
-                ])
-                .status()?;
+        SandboxCmd::Shell { account } => {
+            let settings = Settings::load();
+            let account = match account {
+                Some(name) => choose_account(&settings, &name)?,
+                None => None,
+            };
+            let mut args: Vec<String> = ["exec", "-it", "-u", "agent", "-e", "DISPLAY=:1"]
+                .map(String::from)
+                .into();
+            if let Some(slug) = &account {
+                // The account's folders and the PromptScope tools in them.
+                let _ = sb::register_mcp(&settings.containers(), &settings.accounts);
+                args.extend(["-e".into(), format!("PROMPTSCOPE_ACCOUNT={slug}")]);
+            }
+            args.extend(["-w", "/workspace", sb::CONTAINER].map(String::from));
+            if account.is_some() {
+                args.push("promptscope-shell".into());
+            } else {
+                args.extend(["bash", "-l"].map(String::from));
+            }
+            let status = std::process::Command::new("docker").args(&args).status()?;
             if !status.success() {
                 bail!("could not open a shell: is the sandbox running?");
             }
@@ -830,7 +874,9 @@ Press Ctrl+C to stop.
                 rt.block_on(handle.stop());
                 return Err(e);
             }
-            for note in sb::prepare_containers(&project_dir, &settings.containers()) {
+            for note in
+                sb::prepare_containers(&project_dir, &settings.containers(), &settings.accounts)
+            {
                 println!("{note}");
             }
             let desktop = spec.kind == sb::SandboxKind::Desktop;
@@ -880,7 +926,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 dir.display()
             );
             if running {
-                crate::sandbox::register_mcp(&pc)?;
+                crate::sandbox::register_mcp(&pc, &settings.accounts)?;
                 println!("Updated the agents in the running sandbox (start a new agent session).");
             }
         }
@@ -951,6 +997,72 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
             if !pc.enabled {
                 println!("(Project containers are off: `promptscope sandbox containers on`.)");
             }
+        }
+    }
+    Ok(())
+}
+
+/// The slug for `--account <name>`: `None` for the usual sign-in.
+fn choose_account(settings: &Settings, name: &str) -> Result<Option<String>> {
+    let n = name.trim();
+    if n.eq_ignore_ascii_case("usual") || n.eq_ignore_ascii_case(crate::accounts::USUAL) {
+        return Ok(None);
+    }
+    match crate::accounts::find(&settings.accounts, n) {
+        Some(a) => Ok(Some(a.slug.clone())),
+        None => bail!("no account called {n}: see `promptscope accounts list`"),
+    }
+}
+
+pub fn accounts(action: AccountsCmd) -> Result<()> {
+    let mut settings = Settings::load();
+    match action {
+        AccountsCmd::List => {
+            let current = settings.account.as_deref();
+            println!(
+                "{} {}  (~/.claude and ~/.codex)",
+                if current.is_none() { "*" } else { " " },
+                crate::accounts::USUAL
+            );
+            for a in &settings.accounts {
+                println!(
+                    "{} {}  ({})",
+                    if current == Some(a.slug.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    },
+                    a.name,
+                    crate::accounts::host_root().join(&a.slug).display()
+                );
+            }
+        }
+        AccountsCmd::Add {
+            name,
+            copy_settings,
+        } => {
+            let a = crate::accounts::add(&mut settings.accounts, &name)?;
+            let dirs = crate::accounts::create_host(&a.slug, copy_settings)?;
+            settings.save()?;
+            println!(
+                "Added {}. Launch with --account \"{}\" and sign in once (/login in Claude Code, `codex login`).\n  Claude Code: {}\n  Codex:       {}",
+                a.name, a.name, dirs.claude, dirs.codex
+            );
+        }
+        AccountsCmd::Remove { name } => {
+            let Some(a) = crate::accounts::find(&settings.accounts, &name).cloned() else {
+                bail!("no account called {name}");
+            };
+            settings.accounts.retain(|x| x.slug != a.slug);
+            if settings.account.as_deref() == Some(a.slug.as_str()) {
+                settings.account = None;
+            }
+            settings.save()?;
+            println!(
+                "Removed {} from the list. Its sign-in is still in {} (delete that folder yourself if you no longer need it).",
+                a.name,
+                crate::accounts::host_root().join(&a.slug).display()
+            );
         }
     }
     Ok(())

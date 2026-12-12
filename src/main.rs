@@ -23,6 +23,7 @@ fn main() -> anyhow::Result<()> {
             promptscope::cli::cleanup(args)
         }
         Some(Cmd::Sandbox { action }) => sandbox(action),
+        Some(Cmd::Accounts { action }) => promptscope::cli::accounts(action),
     }
 }
 

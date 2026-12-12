@@ -51,6 +51,7 @@
         <li><a href="#build">Build from source</a></li>
         <li><a href="#linux">Linux libraries</a></li>
         <li><a href="#window">Use the window</a></li>
+        <li><a href="#accounts">Several accounts</a></li>
         <li><a href="#usage">Usage and cost</a></li>
         <li><a href="#cli">Use the command line</a></li>
         <li><a href="#options">Options</a></li>
@@ -109,6 +110,18 @@
         <li><strong>Reset sandbox</strong>, and a link to the settings file.</li>
       </ul>
       <p>The header shows what is running: logging, the sandbox, or nothing.</p>
+
+      <h2 id="accounts">Several accounts<a class="anchor" href="#accounts" aria-label="Link to Several accounts">#</a></h2>
+      <p>If you use one computer for a company account and a personal one, PromptScope keeps both signed in, so you don't log out and in again. This works for <strong>Claude Code</strong> and <strong>Codex</strong>.</p>
+      <ul>
+        <li>Next to <strong>Launch agent</strong> (on this computer) and <strong>Open terminal</strong> (in the sandbox) there is an <strong>Account</strong> picker. <strong>Usual sign-in</strong> is Claude Code and Codex as you always use them (<code>~/.claude</code>, <code>~/.codex</code>); PromptScope never touches it.</li>
+        <li><strong>＋ Add account…</strong> creates a named account, for example <em>Company</em>, with its own folders: <code>CLAUDE_CONFIG_DIR</code> and <code>CODEX_HOME</code> point there when you launch with it. On this computer they are in your app-data folder under <code>accounts</code>; in the sandbox, in <code>~/.accounts</code>.</li>
+        <li>The first launch with an account asks you to sign in once (<code>/login</code> in Claude Code, <code>codex login</code>). After that each account stays signed in, and you can run them side by side.</li>
+        <li><strong>Copy my usual Claude Code and Codex settings</strong> copies <code>settings.json</code>, <code>CLAUDE.md</code>, your commands, agents and skills, and Codex's <code>config.toml</code>. It never copies a sign-in, history or project data.</li>
+        <li>Every call is recorded with its account: the <strong>From</strong> column shows it ("Claude Code · Company"), and the <strong>Usage</strong> tab has an <strong>Account</strong> filter and a <strong>By account</strong> breakdown.</li>
+        <li><strong>Remove</strong> takes an account off the list only. Its folders, and so its sign-in, stay on disk until you delete them.</li>
+      </ul>
+      <p>From the command line: <code>promptscope accounts add Company --copy-settings</code>, then <code>promptscope run --account Company --launch</code> or <code>promptscope sandbox shell --account Company</code>. <code>promptscope accounts list</code> shows them all.</p>
 
       <h2 id="usage">Usage and cost<a class="anchor" href="#usage" aria-label="Link to Usage and cost">#</a></h2>
       <p>The <strong>Usage</strong> tab, next to <strong>Requests</strong>, adds up the tokens of every captured call, per project and per session, for <strong>Today</strong>, <strong>7 days</strong>, <strong>30 days</strong> or <strong>All</strong>.</p>

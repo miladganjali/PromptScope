@@ -4,6 +4,7 @@
 //! provider, forwards everything unchanged (optionally through a company HTTP proxy) and
 //! writes a readable Markdown capture of every model call.
 
+pub mod accounts;
 pub mod agents;
 pub mod capture;
 pub mod cleanup;

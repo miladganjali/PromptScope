@@ -128,6 +128,8 @@ pub struct Call {
     /// The session id the agent sent, if any.
     pub session_id: Option<String>,
     pub tokens: Tokens,
+    /// The named account the call was made with; `None` is the usual sign-in.
+    pub account: Option<String>,
 }
 
 impl Call {
@@ -145,8 +147,42 @@ impl Call {
             model: m.model.clone(),
             session_id: session_id(m),
             tokens,
+            account: m.account.clone(),
         }
     }
+}
+
+/// One account's share of the calls.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AccountUsage {
+    /// `None` is the usual sign-in.
+    pub account: Option<String>,
+    pub calls: usize,
+    pub tokens: Tokens,
+    pub cost: f64,
+}
+
+/// Calls, tokens and cost per account, the most expensive first.
+pub fn by_account(calls: &[Call], prices: &Prices) -> Vec<AccountUsage> {
+    let mut map: BTreeMap<Option<String>, AccountUsage> = BTreeMap::new();
+    for c in calls {
+        let a = map
+            .entry(c.account.clone())
+            .or_insert_with(|| AccountUsage {
+                account: c.account.clone(),
+                ..Default::default()
+            });
+        a.calls += 1;
+        a.tokens.add(c.tokens);
+        a.cost += call_cost(prices, c.model.as_deref(), c.tokens).unwrap_or(0.0);
+    }
+    let mut out: Vec<AccountUsage> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        b.cost
+            .total_cmp(&a.cost)
+            .then(b.tokens.total().cmp(&a.tokens.total()))
+    });
+    out
 }
 
 /// The session key of each call, in the same order: the agent's session id, or, without
@@ -544,6 +580,7 @@ mod tests {
             request_headers: headers,
             project: project.map(String::from),
             usage: None,
+            account: None,
         }
     }
 
@@ -809,5 +846,39 @@ mod tests {
         assert_eq!(count(950), "950");
         assert_eq!(count(12_345), "12.3K");
         assert_eq!(count(4_560_000), "4.56M");
+    }
+
+    #[test]
+    fn usage_is_split_by_account() {
+        let prices = Prices::new(&[]);
+        let t = Tokens {
+            input: 1000,
+            cache_write: 0,
+            cache_read: 0,
+            output: 1000,
+        };
+        let mut a = call(
+            meta(
+                "2026-01-01T10:00:00Z",
+                "claude-code",
+                None,
+                None,
+                "claude-opus-5-5",
+            ),
+            t,
+        );
+        a.account = Some("work".into());
+        let mut b = a.clone();
+        b.base = "b".into();
+        let mut c = a.clone();
+        c.base = "c".into();
+        c.account = None;
+        let rows = by_account(&[a, b, c], &prices);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].account.as_deref(), Some("work"));
+        assert_eq!(rows[0].calls, 2);
+        assert_eq!(rows[0].tokens.total(), 4000);
+        assert!(rows[0].cost > rows[1].cost);
+        assert_eq!(rows[1].account, None);
     }
 }

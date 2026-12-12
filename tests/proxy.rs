@@ -333,3 +333,54 @@ async fn tunnels_https_and_hides_proxy_password() {
         "{body}\n{printed}"
     );
 }
+
+/// An agent launched with a named account reaches the proxy at `/@slug`: the prefix is not
+/// sent on, and the capture and the usage index name the account. The header the sandbox
+/// relay uses is not sent on either.
+#[tokio::test]
+async fn names_the_account_from_the_path_or_header_and_strips_it() {
+    let seen = Seen::default();
+    let up = fake_upstream(seen.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = start_proxy(local(up), None, dir.path()).await;
+    let body = r#"{"model":"m","messages":[{"role":"user","content":"ping"}]}"#;
+    client()
+        .post(format!("http://{}/@work/v1/messages?beta=true", h.addr))
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    wait_for_files(dir.path(), 4).await;
+    client()
+        .post(format!("http://{}/v1/messages", h.addr))
+        .header("x-promptscope-account", "home")
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    wait_for_files(dir.path(), 8).await;
+    {
+        let seen = seen.0.lock().unwrap();
+        assert_eq!(seen[0].0, "/v1/messages?beta=true");
+        assert_eq!(seen[1].0, "/v1/messages");
+        assert!(seen[1].1.get("x-promptscope-account").is_none());
+    }
+    let mut accounts: Vec<Option<String>> = promptscope::usage_index::calls(dir.path(), None)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.account)
+        .collect();
+    accounts.sort();
+    assert_eq!(
+        accounts,
+        [Some("home".to_string()), Some("work".to_string())]
+    );
+    let metas = promptscope::capture::list_captures(dir.path());
+    assert!(metas.iter().all(|m| !m.url.contains("/@")));
+}

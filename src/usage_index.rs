@@ -16,7 +16,7 @@ use crate::capture::Meta;
 use crate::usage::{Call, Tokens};
 
 pub const FILE: &str = "usage.db";
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 fn open(dir: &Path) -> Result<Connection> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -40,7 +40,8 @@ fn open(dir: &Path) -> Result<Connection> {
             input       INTEGER NOT NULL,
             cache_write INTEGER NOT NULL,
             cache_read  INTEGER NOT NULL,
-            output      INTEGER NOT NULL
+            output      INTEGER NOT NULL,
+            account     TEXT
         );
         CREATE INDEX IF NOT EXISTS calls_started_at ON calls (started_at);
         PRAGMA user_version = {VERSION};"
@@ -51,8 +52,8 @@ fn open(dir: &Path) -> Result<Connection> {
 fn insert(db: &Connection, c: &Call) -> Result<()> {
     db.execute(
         "INSERT OR REPLACE INTO calls
-         (base, started_at, agent, project, model, session_id, input, cache_write, cache_read, output)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (base, started_at, agent, project, model, session_id, input, cache_write, cache_read, output, account)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             c.base,
             c.started_at.timestamp_millis(),
@@ -64,6 +65,7 @@ fn insert(db: &Connection, c: &Call) -> Result<()> {
             c.tokens.cache_write as i64,
             c.tokens.cache_read as i64,
             c.tokens.output as i64,
+            c.account,
         ],
     )?;
     Ok(())
@@ -126,7 +128,7 @@ pub fn load(dir: &Path, since: Option<DateTime<Utc>>) -> Result<Vec<Call>> {
     let db = open(dir)?;
     let mut st = db.prepare(
         "SELECT base, started_at, agent, project, model, session_id,
-                input, cache_write, cache_read, output
+                input, cache_write, cache_read, output, account
          FROM calls WHERE started_at >= ?1 ORDER BY started_at",
     )?;
     let from = since.map_or(i64::MIN, |s| s.timestamp_millis());
@@ -145,6 +147,7 @@ pub fn load(dir: &Path, since: Option<DateTime<Utc>>) -> Result<Vec<Call>> {
                 cache_read: n(8)?,
                 output: n(9)?,
             },
+            account: r.get(10)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -190,6 +193,7 @@ mod tests {
                 serde_json::json!({"input_tokens": 10, "cache_creation_input_tokens": 20,
                 "cache_read_input_tokens": 30, "output_tokens": 40}),
             ),
+            account: None,
         };
         std::fs::write(
             dir.join(format!("{base}.meta.json")),

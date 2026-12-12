@@ -279,12 +279,23 @@ pub(crate) async fn forward(st: &Arc<Shared>, upstream_at: &Upstream, req: Reque
             .into_response();
     }
 
+    let mut parts = parts;
     let method = parts.method.to_string();
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "/".into());
+    let (path_account, path_and_query) = crate::accounts::split_path(
+        parts
+            .uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/"),
+    );
+    // Which account: `/@slug` in the base URL (agents on this computer), or the header the
+    // sandbox relay adds. Neither is sent on.
+    let header_account = parts
+        .headers
+        .remove(crate::accounts::HEADER)
+        .and_then(|v| v.to_str().ok().map(str::to_string))
+        .filter(|s| crate::accounts::valid_slug(s));
+    let account = path_account.or(header_account);
     let request_body = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(b) => b,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -389,6 +400,7 @@ pub(crate) async fn forward(st: &Arc<Shared>, upstream_at: &Upstream, req: Reque
                 response_headers: response_header_pairs,
                 request_body: request_body.to_vec(),
                 response_body: buf,
+                account,
             };
             on_complete(&shared, capture);
         }

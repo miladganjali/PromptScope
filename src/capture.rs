@@ -41,6 +41,10 @@ pub struct Meta {
     /// The response's usage object as the provider sent it: token counts only.
     #[serde(default)]
     pub usage: Option<serde_json::Value>,
+    /// The named account the call was made with; `None` is the usual sign-in (and every
+    /// capture made before accounts existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Meta {
@@ -119,6 +123,7 @@ pub fn write_capture(
             .collect(),
         project: project.map(|p| p.display().to_string()),
         usage: n.response.usage.clone(),
+        account: c.account.clone(),
     };
     std::fs::write(
         dir.join(format!("{base}.meta.json")),
@@ -167,6 +172,7 @@ pub fn load_capture(dir: &Path, meta: &Meta) -> Result<Capture> {
         response_headers: vec![],
         request_body: read("request.txt")?,
         response_body: read("response.txt")?,
+        account: meta.account.clone(),
     })
 }
 
@@ -193,4 +199,18 @@ pub fn meta_for_file(file: &Path) -> Result<(PathBuf, Meta)> {
     let text = std::fs::read_to_string(dir.join(format!("{base}.meta.json")))
         .with_context(|| format!("no {base}.meta.json next to that file"))?;
     Ok((dir, serde_json::from_str(&text)?))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn captures_from_before_accounts_still_load() {
+        let old = r#"{"base":"b","agent":"claude-code","method":"POST","url":"/v1/messages","status":200,
+            "duration_ms":1,"started_at":"2026-01-01T00:00:00Z","format":"anthropic","model":null,
+            "input_tokens":null,"output_tokens":null,"request_bytes":0,"request_headers":[]}"#;
+        let m: super::Meta = serde_json::from_str(old).unwrap();
+        assert_eq!(m.account, None);
+        // And the usual sign-in writes no account field at all.
+        assert!(!serde_json::to_string(&m).unwrap().contains("account"));
+    }
 }

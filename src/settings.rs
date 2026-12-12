@@ -44,6 +44,10 @@ pub struct Settings {
     pub run_in_sandbox: bool,
     /// Prices that win over the built-in ones, for the usage totals.
     pub prices: Vec<crate::prices::PriceOverride>,
+    /// Named Claude Code / Codex sign-ins, each with its own folders.
+    pub accounts: Vec<crate::accounts::Account>,
+    /// The slug of the account last chosen; `None` is the usual sign-in.
+    pub account: Option<String>,
 }
 
 impl Default for Settings {
@@ -67,6 +71,8 @@ impl Default for Settings {
             containers: Default::default(),
             run_in_sandbox: true,
             prices: vec![],
+            accounts: vec![],
+            account: None,
         }
     }
 }
@@ -157,6 +163,12 @@ impl Settings {
         if let Some(d) = &self.project_dir {
             self.containers.insert(crate::compose::key(d), pc);
         }
+    }
+
+    /// The chosen account, if it still exists.
+    pub fn current_account(&self) -> Option<&crate::accounts::Account> {
+        let slug = self.account.as_deref()?;
+        self.accounts.iter().find(|a| a.slug == slug)
     }
 
     pub fn log_dir(&self) -> PathBuf {

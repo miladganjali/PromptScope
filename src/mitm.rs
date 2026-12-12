@@ -426,6 +426,13 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
             return simple(StatusCode::BAD_REQUEST, "CONNECT needs host:port");
         };
         let (host, port) = split_authority(&authority, 443);
+        // The account the sandbox relay named for this tunnel: every request inside it.
+        let account = req
+            .headers()
+            .get(crate::accounts::HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| crate::accounts::valid_slug(s))
+            .map(str::to_string);
         tokio::spawn(async move {
             let upgraded = match hyper::upgrade::on(req).await {
                 Ok(u) => TokioIo::new(u),
@@ -434,7 +441,7 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
             if is_passthrough(&st.passthrough, &host) {
                 let _ = tunnel(upgraded, &host, port, st.company_proxy.as_deref()).await;
             } else {
-                intercept(st, upgraded, host, port).await;
+                intercept(st, upgraded, host, port, account).await;
             }
         });
         return Response::new(Body::empty());
@@ -573,8 +580,26 @@ async fn to_host_port(
     )
 }
 
+/// Name the tunnel's account on a request inside it, unless the request names one itself
+/// (Claude Code's `ANTHROPIC_CUSTOM_HEADERS`). `forward` reads the header and removes it.
+fn with_account(mut req: Request<Body>, account: Option<&str>) -> Request<Body> {
+    if let Some(a) = account
+        && !req.headers().contains_key(crate::accounts::HEADER)
+        && let Ok(v) = header::HeaderValue::from_str(a)
+    {
+        req.headers_mut().insert(crate::accounts::HEADER, v);
+    }
+    req
+}
+
 /// Decrypt the tunnel with a certificate for `host` and forward each request inside it.
-async fn intercept(st: Arc<State>, io: TokioIo<hyper::upgrade::Upgraded>, host: String, port: u16) {
+async fn intercept(
+    st: Arc<State>,
+    io: TokioIo<hyper::upgrade::Upgraded>,
+    host: String,
+    port: u16,
+    account: Option<String>,
+) {
     let config = match st.ca.server_config(&host) {
         Ok(c) => c,
         Err(_) => return,
@@ -591,7 +616,8 @@ async fn intercept(st: Arc<State>, io: TokioIo<hyper::upgrade::Upgraded>, host: 
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = st.clone();
         let upstream = upstream.clone();
-        async move { Ok::<_, Infallible>(forward(&st.shared, &upstream, req.map(Body::new)).await) }
+        let req = with_account(req.map(Body::new), account.as_deref());
+        async move { Ok::<_, Infallible>(forward(&st.shared, &upstream, req).await) }
     });
     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(tls), svc)

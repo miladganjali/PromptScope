@@ -62,12 +62,21 @@ LC_ALL=C.UTF-8
 DONT_PROMPT_WSL_INSTALL=1
 ENABLE_TOOL_SEARCH=true
 EOF
-RUN sed 's/^/export /' /etc/promptscope/agent.env > /etc/profile.d/promptscope.sh
+# A shell opened for a named account (PROMPTSCOPE_ACCOUNT, see promptscope-shell) names it
+# to the relay as the proxy user, so PromptScope can tag that account's calls. The password
+# is a fixed word, not a secret: Node sends no proxy credentials without one.
+RUN sed 's/^/export /' /etc/promptscope/agent.env > /etc/profile.d/promptscope.sh \
+    && printf '%s\n' \
+       'case "$PROMPTSCOPE_ACCOUNT" in' \
+       '  ""|*[!a-z0-9-]*) ;;' \
+       '  *) for v in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do' \
+       '       export "$v=http://$PROMPTSCOPE_ACCOUNT:account@127.0.0.1:3128"; done ;;' \
+       'esac' >> /etc/profile.d/promptscope.sh
 
 # The relay: listens on 127.0.0.1:3128 inside the sandbox and adds the proxy token on the
 # way to PromptScope, so apps need no credentials and never see the token.
 COPY <<'EOF' /usr/local/lib/promptscope-relay.py
-import asyncio, base64, os, sys
+import asyncio, base64, os, re, sys
 
 UP_HOST = os.environ["PS_HOST_IP"]
 UP_PORT = int(os.environ["PS_PROXY_PORT"])
@@ -87,6 +96,21 @@ async def pipe(r, w):
         except Exception:
             pass
 
+SLUG = re.compile(rb"[a-z0-9][a-z0-9-]{0,31}")
+
+def account(lines):
+    """The proxy user a client named (a shell opened for an account), if it is a slug."""
+    for l in lines:
+        if l.lower().startswith(b"proxy-authorization:"):
+            v = l.split(b":", 1)[1].strip()
+            if v[:6].lower() == b"basic ":
+                try:
+                    user = base64.b64decode(v[6:].strip()).split(b":", 1)[0]
+                except Exception:
+                    return None
+                return user if SLUG.fullmatch(user) and user != b"promptscope" else None
+    return None
+
 async def handle(cr, cw):
     try:
         head = await cr.readuntil(b"\r\n\r\n")
@@ -100,6 +124,10 @@ async def handle(cr, cw):
     if not connect:
         # One request per connection, so every request carries the token.
         keep.append(b"Connection: close")
+    keep = [l for l in keep if not l.lower().startswith(b"x-promptscope-account:")]
+    acct = account(lines[1:])
+    if acct:
+        keep.append(b"X-PromptScope-Account: " + acct)
     new_head = lines[0] + b"\r\n" + b"".join(l + b"\r\n" for l in keep) + AUTH + b"\r\n"
     try:
         ur, uw = await asyncio.open_connection(UP_HOST, UP_PORT)
@@ -263,8 +291,20 @@ COPY <<'EOF' /usr/local/bin/promptscope-shell
 #!/bin/sh
 # A login shell in /workspace inside tmux (see /etc/promptscope/tmux.conf). Closing the
 # terminal ends the shell, as it would without tmux.
+# With PROMPTSCOPE_ACCOUNT set (a-z, 0-9, -), Claude Code and Codex keep their sign-in in
+# that account's own folders, and its calls are tagged with it. Each account has its own
+# tmux server, so terminals of different accounts never share settings.
 cd /workspace 2>/dev/null || cd
-exec tmux -f /etc/promptscope/tmux.conf new-session "bash -l"
+case "$PROMPTSCOPE_ACCOUNT" in
+  ""|*[!a-z0-9-]*) exec tmux -f /etc/promptscope/tmux.conf new-session "bash -l" ;;
+esac
+a="$PROMPTSCOPE_ACCOUNT"
+claude="$HOME/.accounts/$a/claude"
+codex="$HOME/.accounts/$a/codex"
+mkdir -p "$claude" "$codex"
+exec tmux -L "acct-$a" -f /etc/promptscope/tmux.conf new-session \
+    -e "PROMPTSCOPE_ACCOUNT=$a" -e "CLAUDE_CONFIG_DIR=$claude" -e "CODEX_HOME=$codex" \
+    -e "ANTHROPIC_CUSTOM_HEADERS=X-PromptScope-Account: $a" "bash -l"
 EOF
 
 RUN chmod +x /usr/local/bin/promptscope-entrypoint /usr/local/bin/promptscope-paste \

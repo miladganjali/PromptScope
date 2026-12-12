@@ -68,9 +68,10 @@ impl App {
     pub(super) fn containers_register(&mut self, pc: compose::ProjectContainers) {
         let tx = self.sandbox.containers.tx.clone();
         let ctx = self.ctx.clone();
+        let accounts = self.settings.accounts.clone();
         std::thread::spawn(move || {
             let on = pc.offers_tools();
-            let r = sb::register_mcp(&pc)
+            let r = sb::register_mcp(&pc, &accounts)
                 .map(|_| {
                     if on {
                         "Agents in the sandbox are updated (start a new agent session to see the change)."

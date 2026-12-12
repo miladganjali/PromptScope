@@ -20,9 +20,19 @@ pub struct Plan {
     pub log_dir: PathBuf,
     pub port: u16,
     pub project: Option<PathBuf>,
+    /// The named account the agent is launched with, when the agent supports accounts.
+    pub account: Option<crate::accounts::Account>,
 }
 
 impl Plan {
+    /// Make the chosen account's folders, so the agent can write its sign-in there.
+    pub fn prepare_account(&self) -> Result<()> {
+        if let Some(a) = &self.account {
+            crate::accounts::create_host(&a.slug, false)?;
+        }
+        Ok(())
+    }
+
     pub fn proxy_config(&self) -> ProxyConfig {
         ProxyConfig {
             upstream: self.upstream.clone(),
@@ -56,7 +66,19 @@ pub fn plan(settings: &Settings, env: &EnvMap) -> Result<Plan> {
     let upstream = (provider.upstream)(&settings.values)?;
     let company_proxy = resolve_company_proxy(&settings.company_proxy, &upstream, env);
     let proxy_base = format!("http://127.0.0.1:{}", settings.port);
-    let mut setup = (provider.setup)(&proxy_base, &settings.values);
+    let account = settings
+        .current_account()
+        .filter(|_| crate::accounts::supports(agent.id))
+        .cloned();
+    // With an account, the agent reaches the logger at `/@slug` (so its calls are tagged)
+    // and keeps its sign-in in the account's own folders.
+    let base = crate::accounts::base_for(&proxy_base, account.as_ref().map(|a| a.slug.as_str()));
+    let mut setup = (provider.setup)(&base, &settings.values);
+    if let Some(a) = &account {
+        setup
+            .env
+            .extend(crate::accounts::env(&crate::accounts::host_dirs(&a.slug)));
+    }
     if company_proxy.is_some() {
         // The agent must reach the logger on 127.0.0.1 directly, not through the company proxy.
         setup.env.extend(agent_no_proxy_env(env));
@@ -71,5 +93,6 @@ pub fn plan(settings: &Settings, env: &EnvMap) -> Result<Plan> {
         log_dir: settings.log_dir(),
         port: settings.port,
         project: settings.project_dir.clone(),
+        account,
     })
 }

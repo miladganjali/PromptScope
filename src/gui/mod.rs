@@ -1,6 +1,7 @@
 //! The window: where the agent runs and its steps on the left, the live request list on
 //! the right with the request viewer below it, and a Settings window for what is set once.
 
+mod accounts_ui;
 mod chart_ui;
 mod containers_ui;
 mod host_ui;
@@ -158,6 +159,7 @@ struct App {
     usage: usage_ui::UsageState,
     session_filter: Option<usage_ui::SessionFilter>,
     host: host_ui::HostState,
+    accounts_ui: accounts_ui::AccountsState,
 }
 
 impl App {
@@ -198,6 +200,7 @@ impl App {
             usage: Default::default(),
             session_filter: None,
             host: Default::default(),
+            accounts_ui: Default::default(),
             icon: eframe::icon_data::from_png_bytes(ICON_PNG).ok().map(|i| {
                 let img = egui::ColorImage::from_rgba_unmultiplied(
                     [i.width as usize, i.height as usize],
@@ -806,6 +809,10 @@ impl App {
     }
 
     fn agent_ui(&mut self, ui: &mut egui::Ui, p: &Plan) {
+        if crate::accounts::supports(p.agent.id) {
+            self.account_picker(ui, "host", false);
+            ui.add_space(6.0);
+        }
         let (ps, sh) = setup_commands(&p.setup);
         for f in &p.setup.files {
             ui.label(RichText::new(format!("First add this to {}:", f.path)).strong());
@@ -853,7 +860,10 @@ impl App {
             && let Some(dir) = &self.settings.project_dir
         {
             self.message = Some(
-                match launch_agent(dir, &p.setup.env, p.setup.command.as_deref()) {
+                match p
+                    .prepare_account()
+                    .and_then(|()| launch_agent(dir, &p.setup.env, p.setup.command.as_deref()))
+                {
                     Ok(term) => (false, format!("Opened {term} in {}", dir.display())),
                     Err(e) => (true, format!("{e:#}")),
                 },
@@ -1087,6 +1097,14 @@ impl App {
                                         .unwrap_or_else(|| m.agent.clone()),
                                     p.slate,
                                 )
+                            };
+                            // The named account, after the agent: "Claude Code · Company".
+                            let from = match &m.account {
+                                Some(a) => format!(
+                                    "{from} · {}",
+                                    crate::accounts::label(&self.settings.accounts, Some(a))
+                                ),
+                                None => from,
                             };
                             text(c[1], from, &font, from_color);
                             text(

@@ -58,6 +58,17 @@ Run `promptscope` with no arguments, or double-click it.
 3. Use your agent. Each model call appears in **Requests** on the right. Click a row, or use ↑ and ↓, to see its system prompt, tools, messages, response, token usage and headers. The **From** column says whether it came from the sandbox or this computer. Captures from earlier runs in the same log folder are listed too.
 4. Things you set once are under **⚙ Settings** in the header: port, log folder (default: your app-data folder), **company proxy** (*Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file, *Manual* takes a URL such as `http://user:password@proxy:8080`, *Off* connects directly), **Prices** and **Reset sandbox**.
 
+### Several accounts
+
+If you use one computer for a company account and a personal one, PromptScope can keep both signed in, so you don't have to log out and in again. This works for **Claude Code** and **Codex**.
+
+- Next to **Launch agent** (on this computer) and **Open terminal** (in the sandbox) there is an **Account** picker. **Usual sign-in** is Claude Code and Codex as you always use them (`~/.claude`, `~/.codex`); PromptScope never touches it.
+- **＋ Add account…** creates a named account (for example *Company*) with its own folders: `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point there when you launch with it. On this computer they are in your app-data folder under `accounts\<name>`, in the sandbox in `~/.accounts/<name>`.
+- The first launch with an account asks you to sign in once (`/login` in Claude Code, `codex login`). After that each account stays signed in, and you can run them side by side.
+- **Copy my usual Claude Code and Codex settings** copies `settings.json`, `CLAUDE.md`, your commands, agents and skills, and Codex's `config.toml`, but never a sign-in, history or project data.
+- Every call is recorded with its account: the **From** column shows it ("Claude Code · Company"), and the **Usage** tab has an **Account** filter and a **By account** breakdown.
+- **Remove** takes an account off the list only. Its folders, and so its sign-in, stay on disk until you delete them.
+
 ### Usage and cost
 
 The **Usage** tab, next to **Requests**, adds up the tokens of every captured call, per project and per session, for **Today**, **7 days**, **30 days** or **All**:
@@ -83,6 +94,9 @@ promptscope agents                                 # list agents and provider id
 promptscope render path\to\capture.md              # print a capture's Markdown again
 promptscope cleanup                               # remove settings, certificate, sandbox (asks about captures)
 promptscope usage --days 7 --sessions              # tokens and API-price cost per project and session
+promptscope accounts add Company --copy-settings   # a second Claude Code / Codex sign-in
+promptscope run --agent claude-code --account Company --launch
+promptscope sandbox shell --account Company        # a sandbox shell with that account
 ```
 
 `promptscope run` prints the command to start your agent, then one line per call:
@@ -104,6 +118,7 @@ Press Ctrl+C to stop. The window and the command line share the same saved setti
 | `--company-proxy` | `auto`, `off`, or a proxy URL |
 | `--launch` | Also open a terminal in the project folder with the agent ready |
 | `--force` | Ask the setup questions again |
+| `--account` | Claude Code / Codex account to launch with (`usual` for the usual sign-in); see [Several accounts](#several-accounts) |
 
 ## Supported agents
 

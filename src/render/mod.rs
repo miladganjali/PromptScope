@@ -54,6 +54,8 @@ pub struct Capture {
     pub response_headers: Vec<(String, String)>,
     pub request_body: Vec<u8>,
     pub response_body: Vec<u8>,
+    /// The named account the call was made with (see `accounts`); `None` is the usual sign-in.
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

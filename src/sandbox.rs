@@ -550,10 +550,19 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
 const REGISTER_MCP: &str = r#"
 import base64, json, os, sys
 mode, url, name = sys.argv[1], sys.argv[2], "promptscope"
-note = base64.b64decode(sys.argv[3]).decode() if len(sys.argv) > 3 else ""
+note = base64.b64decode(sys.argv[3]).decode() if len(sys.argv) > 3 and sys.argv[3] != "-" else ""
 NL = chr(10)
 home = os.path.expanduser("~")
 changed = []
+# Named accounts keep Claude Code and Codex in their own folders: make the ones PromptScope
+# knows, then treat every account folder like the usual ones.
+ACCOUNTS = home + "/.accounts"
+for slug in (sys.argv[4].split(",") if len(sys.argv) > 4 and sys.argv[4] != "-" else []):
+    if slug:
+        for sub in ("claude", "codex"):
+            os.makedirs(ACCOUNTS + "/" + slug + "/" + sub, exist_ok=True)
+account_dirs = sorted(ACCOUNTS + "/" + d for d in (os.listdir(ACCOUNTS) if os.path.isdir(ACCOUNTS) else [])
+                      if os.path.isdir(ACCOUNTS + "/" + d))
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -591,31 +600,37 @@ def edit_json(path, key, entry):
     write(path, json.dumps(data, indent=2) + NL)
 
 edit_json(home + "/.claude.json", "mcpServers", {"type": "http", "url": url})
+for d in account_dirs:
+    edit_json(d + "/claude/.claude.json", "mcpServers", {"type": "http", "url": url})
 edit_json(home + "/.gemini/settings.json", "mcpServers", {"httpUrl": url})
 edit_json(home + "/.copilot/mcp-config.json", "mcpServers", {"type": "http", "url": url, "tools": ["*"]})
 edit_json(home + "/.config/Code/User/mcp.json", "servers", {"type": "http", "url": url})
 edit_json(home + "/.config/opencode/opencode.json", "mcp", {"type": "remote", "url": url, "enabled": True})
 
-path = home + "/.codex/config.toml"
-try:
-    with open(path) as f:
-        old = f.read()
-except FileNotFoundError:
-    old = ""
-header = "[mcp_servers." + name + "]"
-keep, skip = [], False
-for line in old.splitlines():
-    if line.strip().startswith("["):
-        skip = line.strip() == header
-    if not skip:
-        keep.append(line)
-new = NL.join(keep).rstrip(NL)
-if mode == "add":
-    new = (new + NL + NL if new else "") + header + NL + 'url = "' + url + '"' + NL
-elif new:
-    new += NL
-if new != old and (old or mode == "add"):
-    write(path, new)
+def edit_codex(path):
+    try:
+        with open(path) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    header = "[mcp_servers." + name + "]"
+    keep, skip = [], False
+    for line in old.splitlines():
+        if line.strip().startswith("["):
+            skip = line.strip() == header
+        if not skip:
+            keep.append(line)
+    new = NL.join(keep).rstrip(NL)
+    if mode == "add":
+        new = (new + NL + NL if new else "") + header + NL + 'url = "' + url + '"' + NL
+    elif new:
+        new += NL
+    if new != old and (old or mode == "add"):
+        write(path, new)
+
+edit_codex(home + "/.codex/config.toml")
+for d in account_dirs:
+    edit_codex(d + "/codex/config.toml")
 
 # A note in each agent's own instructions file, between markers, so the user's text stays.
 START, END = "<!-- promptscope:start -->", "<!-- promptscope:end -->"
@@ -646,21 +661,39 @@ def edit_note(path):
 for p in ["/.claude/CLAUDE.md", "/.codex/AGENTS.md", "/.gemini/GEMINI.md",
           "/.config/opencode/AGENTS.md", "/.copilot/copilot-instructions.md"]:
     edit_note(home + p)
+for d in account_dirs:
+    edit_note(d + "/claude/CLAUDE.md")
+    edit_note(d + "/codex/AGENTS.md")
 print(", ".join(changed))
 "#;
 
 /// Offer the promptscope MCP tools to the agents in the sandbox when the project has
 /// something to offer (containers, programs or ports on this computer), or take them away,
 /// and tell the agents in their instructions files. Returns the files changed.
-pub fn register_mcp(pc: &crate::compose::ProjectContainers) -> Result<String> {
+pub fn register_mcp(
+    pc: &crate::compose::ProjectContainers,
+    accounts: &[crate::accounts::Account],
+) -> Result<String> {
     let on = pc.offers_tools();
     let mode = if on { "add" } else { "remove" };
     let note = if on { agent_note(pc) } else { String::new() };
+    let note = crate::mitm::base64_encode(note.as_bytes());
+    // Slugs are a-z, 0-9 and -, so they are safe on the command line.
+    let slugs: Vec<&str> = accounts
+        .iter()
+        .map(|a| a.slug.as_str())
+        .filter(|s| crate::accounts::valid_slug(s))
+        .collect();
     let out = exec_agent(
         &format!(
-            "python3 - {mode} {} {}",
+            "python3 - {mode} {} {} {}",
             crate::mcp::URL,
-            crate::mitm::base64_encode(note.as_bytes())
+            if note.is_empty() { "-" } else { &note },
+            if slugs.is_empty() {
+                "-".into()
+            } else {
+                slugs.join(",")
+            }
         ),
         REGISTER_MCP.as_bytes(),
     )?;
@@ -802,9 +835,10 @@ fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
 pub fn prepare_containers(
     project_dir: &Path,
     pc: &crate::compose::ProjectContainers,
+    accounts: &[crate::accounts::Account],
 ) -> Vec<String> {
     let mut notes = vec![];
-    match register_mcp(pc) {
+    match register_mcp(pc, accounts) {
         Ok(files) if !files.is_empty() => notes.push(format!("PromptScope tools: updated {files}")),
         Ok(_) => {}
         Err(e) => notes.push(format!(
@@ -1061,8 +1095,15 @@ pub fn desktop_url(port: u16) -> String {
 /// A shell in the sandbox, for a terminal window on the host.
 /// A shell in the sandbox, in tmux so Ctrl+V pastes text from the sandbox's clipboard (see
 /// `promptscope-shell` in base.Dockerfile).
-pub fn shell_command() -> String {
-    format!("docker exec -it -u agent -e DISPLAY=:1 -w /workspace {CONTAINER} promptscope-shell")
+pub fn shell_command(account: Option<&str>) -> String {
+    // A slug is a-z, 0-9 and -, so it needs no quoting.
+    let account = account
+        .filter(|a| crate::accounts::valid_slug(a))
+        .map(|a| format!("-e PROMPTSCOPE_ACCOUNT={a} "))
+        .unwrap_or_default();
+    format!(
+        "docker exec -it -u agent -e DISPLAY=:1 {account}-w /workspace {CONTAINER} promptscope-shell"
+    )
 }
 
 /// Where the CA files are kept.
@@ -1192,7 +1233,10 @@ mod tests {
 
     #[test]
     fn shells_start_in_tmux_for_the_clipboard_keys() {
-        assert!(shell_command().ends_with(" promptscope-shell"));
+        assert!(shell_command(None).ends_with(" promptscope-shell"));
+        assert!(!shell_command(None).contains("PROMPTSCOPE_ACCOUNT"));
+        assert!(shell_command(Some("work")).contains(" -e PROMPTSCOPE_ACCOUNT=work -w "));
+        assert!(!shell_command(Some("bad; rm")).contains("PROMPTSCOPE_ACCOUNT"));
         for part in [
             "/usr/local/bin/promptscope-shell",
             "/usr/local/bin/promptscope-paste",
@@ -1271,7 +1315,9 @@ mod tests {
         std::fs::write(h.join(".config/Code/User/mcp.json"), "// comments\n{}").unwrap();
         let run = |mode: &str| {
             let mut c = Command::new(python);
-            c.args(["-", mode, crate::mcp::URL])
+            // add: with a note ("TEST") and the account "work"; remove: neither.
+            let note = if mode == "add" { "VEVTVA==" } else { "-" };
+            c.args(["-", mode, crate::mcp::URL, note, "work"])
                 .env("HOME", h)
                 .env("USERPROFILE", h)
                 .stdin(Stdio::piped())
@@ -1323,11 +1369,39 @@ mod tests {
             std::fs::read_to_string(h.join(".config/Code/User/mcp.json")).unwrap(),
             "// comments\n{}"
         );
+        // The account's own folders get the same, made if missing.
+        assert_eq!(
+            read_json(".accounts/work/claude/.claude.json")["mcpServers"]["promptscope"]["url"],
+            crate::mcp::URL
+        );
+        assert!(
+            std::fs::read_to_string(h.join(".accounts/work/codex/config.toml"))
+                .unwrap()
+                .contains("[mcp_servers.promptscope]")
+        );
+        for note in [
+            ".claude/CLAUDE.md",
+            ".accounts/work/claude/CLAUDE.md",
+            ".accounts/work/codex/AGENTS.md",
+        ] {
+            assert!(
+                std::fs::read_to_string(h.join(note))
+                    .unwrap()
+                    .contains("TEST"),
+                "{note}"
+            );
+        }
         // Adding again changes nothing.
         assert_eq!(run("add").trim(), "");
         run("remove");
         let claude = read_json(".claude.json");
         assert!(claude["mcpServers"].get("promptscope").is_none());
+        assert!(
+            read_json(".accounts/work/claude/.claude.json")["mcpServers"]
+                .get("promptscope")
+                .is_none()
+        );
+        assert!(!h.join(".accounts/work/claude/CLAUDE.md").exists());
         assert_eq!(claude["mcpServers"]["other"]["type"], "stdio");
         let toml = std::fs::read_to_string(h.join(".codex/config.toml")).unwrap();
         assert_eq!(

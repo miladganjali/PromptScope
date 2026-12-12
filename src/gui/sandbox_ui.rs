@@ -321,6 +321,7 @@ impl App {
         let spec = self.settings.image_spec();
         let desktop_port = self.settings.sandbox_desktop_port;
         let containers = self.settings.containers();
+        let accounts = self.settings.accounts.clone();
         self.sandbox_job("Starting", move |tx| {
             sb::start(&sb::StartOptions {
                 spec: &spec,
@@ -330,7 +331,7 @@ impl App {
                 desktop_port,
                 token: &token,
             })?;
-            for line in sb::prepare_containers(&project, &containers) {
+            for line in sb::prepare_containers(&project, &containers, &accounts) {
                 let _ = tx.send(Msg::Line(line));
             }
             Ok(())
@@ -614,6 +615,9 @@ impl App {
             ui.label(RichText::new(text).small().color(p.muted));
             return;
         }
+        // Which sign-in Claude Code and Codex use in the terminal opened below.
+        self.account_picker(ui, "sandbox", true);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let desktop = kind == sb::SandboxKind::Desktop;
             let w = if desktop {
@@ -644,7 +648,12 @@ impl App {
                 .clicked()
             {
                 let dir = std::env::temp_dir();
-                self.sandbox.message = match launch_agent(&dir, &[], Some(&sb::shell_command())) {
+                let account = self.settings.current_account().map(|a| a.slug.clone());
+                if account.is_some() {
+                    // Make the account's folders and give the agents in them the tools.
+                    let _ = sb::register_mcp(&self.settings.containers(), &self.settings.accounts);
+                }
+                self.sandbox.message = match launch_agent(&dir, &[], Some(&sb::shell_command(account.as_deref()))) {
                     Ok(_) => None,
                     Err(e) => Some((true, format!("{e:#}"))),
                 };

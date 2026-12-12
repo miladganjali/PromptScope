@@ -324,6 +324,7 @@ mod tests {
                 request_headers: vec![],
                 project: None,
                 usage: None,
+                account: None,
             };
             let json = serde_json::to_string(&meta).unwrap();
             std::fs::write(dir.join(format!("{base}.meta.json")), json).unwrap();

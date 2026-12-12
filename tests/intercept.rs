@@ -182,3 +182,41 @@ async fn also_listens_on_extra_addresses_and_still_wants_the_token() {
     assert_eq!(res.status(), StatusCode::OK);
     h.stop().await;
 }
+
+/// The sandbox relay names the account in a header: the capture gets it, the provider
+/// never sees it.
+#[tokio::test]
+async fn tags_sandbox_calls_with_the_relay_account_header() {
+    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let s = seen.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let s = s.clone();
+        async move {
+            s.lock()
+                .unwrap()
+                .push(req.headers().contains_key("x-promptscope-account"));
+            Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap()
+        }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = start_intercept(dir.path()).await;
+    let res = client(&format!("http://{PROXY_USER}:tok123@{}", h.addr), None)
+        .post(format!("http://127.0.0.1:{up}/v1/messages"))
+        .header("x-promptscope-account", "work")
+        .body(r#"{"model":"m","messages":[{"role":"user","content":"ping"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    wait_for_md(&dir.path().join("logs")).await;
+    assert_eq!(*seen.lock().unwrap(), [false]);
+    let metas = promptscope::capture::list_captures(&dir.path().join("logs"));
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].account.as_deref(), Some("work"));
+}

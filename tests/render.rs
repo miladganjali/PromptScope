@@ -30,6 +30,7 @@ fn capture(url: &str, request: &Value, response: &str) -> Capture {
         response_headers: vec![],
         request_body: request.to_string().into_bytes(),
         response_body: response.as_bytes().to_vec(),
+        account: None,
     }
 }
 
