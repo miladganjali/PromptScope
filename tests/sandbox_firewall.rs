@@ -1,0 +1,325 @@
+//! The sandbox firewall, tested against a real sandbox container: nothing leaves it except
+//! through the relay and PromptScope, and when the company proxy or PromptScope is down,
+//! requests fail instead of going out another way.
+//!
+//! Needs Docker and the sandbox base image, so it is ignored by default. Run it with
+//!
+//! ```text
+//! cargo test --test sandbox_firewall -- --ignored
+//! ```
+//!
+//! The image is this version's base image (pulled if it is not here yet), or the one named in
+//! `PROMPTSCOPE_SANDBOX_IMAGE`. The test uses its own container name, so a running sandbox is
+//! not touched.
+
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::Request;
+use promptscope::mitm::{Ca, InterceptConfig, InterceptHandle, new_token, start};
+use promptscope::sandbox::{SandboxKind, base_image, engine_gateway};
+use tokio::net::TcpListener;
+
+/// A port where nothing listens: a company proxy that is down.
+const DEAD_PROXY: &str = "http://127.0.0.1:9";
+const RELAY: &str = "http://127.0.0.1:3128";
+
+fn docker(args: &[&str]) -> Output {
+    Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("running docker (is Docker installed?)")
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+    .trim()
+    .to_string()
+}
+
+/// Removes the test container however the test ends.
+struct Container(String);
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        let _ = docker(&["rm", "-f", &self.0]);
+    }
+}
+
+impl Container {
+    fn exec(&self, user: &str, cmd: &[&str]) -> Output {
+        let mut args = vec!["exec", "-u", user, self.0.as_str()];
+        args.extend_from_slice(cmd);
+        docker(&args)
+    }
+
+    /// curl as the agent user, with no proxy from the environment. Returns curl's exit code
+    /// and the HTTP status it got ("000" when it got none).
+    fn curl(&self, extra: &[&str], url: &str) -> (i32, String) {
+        let mut cmd = vec![
+            "curl",
+            "-s",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--noproxy",
+            "",
+        ];
+        cmd.extend_from_slice(extra);
+        cmd.push(url);
+        let out = self.exec("agent", &cmd);
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )
+    }
+}
+
+/// A web server on this computer that counts the requests that reach it.
+async fn counting_server(addrs: &[std::net::IpAddr]) -> (u16, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = first.local_addr().unwrap().port();
+    let mut listeners = vec![first];
+    for ip in addrs {
+        listeners.push(TcpListener::bind(SocketAddr::new(*ip, port)).await.unwrap());
+    }
+    for l in listeners {
+        let h = hits.clone();
+        let app = Router::new().fallback(move |_req: Request| {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                "reached"
+            }
+        });
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    }
+    (port, hits)
+}
+
+async fn start_promptscope(
+    dir: &Path,
+    port: u16,
+    token: &str,
+    company_proxy: Option<&str>,
+) -> InterceptHandle {
+    let cfg = InterceptConfig {
+        also_listen: engine_gateway().into_iter().collect(),
+        containers: None,
+        project: None,
+        log_dir: dir.join("logs"),
+        ca_dir: dir.to_path_buf(),
+        company_proxy: company_proxy.map(str::to_string),
+        port,
+        token: token.to_string(),
+        passthrough: vec![],
+    };
+    start(cfg, Arc::new(|_| {})).await.unwrap()
+}
+
+fn sandbox_image() -> String {
+    let image = std::env::var("PROMPTSCOPE_SANDBOX_IMAGE")
+        .unwrap_or_else(|_| base_image(SandboxKind::Terminal));
+    if !docker(&["image", "inspect", &image]).status.success() {
+        let pulled = docker(&["pull", &image]);
+        assert!(
+            pulled.status.success(),
+            "sandbox image {image} is not here and could not be pulled: {}\n\
+             Build the sandbox once (promptscope sandbox build), or set PROMPTSCOPE_SANDBOX_IMAGE.",
+            text(&pulled)
+        );
+    }
+    image
+}
+
+/// Starts the sandbox image the way PromptScope does (same entrypoint, firewall and relay),
+/// under a test name, and waits until the relay answers.
+async fn start_sandbox(image: &str, proxy_port: u16, token: &str, ca_pem: &str) -> Container {
+    let name = format!(
+        "promptscope-firewall-test-{}",
+        token[..8].to_ascii_lowercase()
+    );
+    let _ = docker(&["rm", "-f", &name]);
+    let port_env = format!("PS_PROXY_PORT={proxy_port}");
+    let ca_env = format!("PS_CA_PEM={ca_pem}");
+    let mut args = vec![
+        "run",
+        "-d",
+        "--init",
+        "--name",
+        &name,
+        "--cap-add",
+        "NET_ADMIN",
+    ];
+    if engine_gateway().is_some() {
+        args.extend(["--add-host", "host.docker.internal:host-gateway"]);
+    }
+    args.extend(["-e", &port_env, "-e", &ca_env, image]);
+    let run = docker(&args);
+    assert!(run.status.success(), "docker run: {}", text(&run));
+    let c = Container(name);
+
+    // The token goes in as PromptScope hands it over: a root-only file.
+    let mut child = Command::new("docker")
+        .args([
+            "exec", "-i", "-u", "root", &c.0, "sh", "-c",
+            "umask 077; cat > /run/promptscope-token.tmp && mv /run/promptscope-token.tmp /run/promptscope-token",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(token.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "handing over the token");
+
+    // Wait for the firewall and the relay.
+    for _ in 0..60 {
+        let rules = text(&c.exec("root", &["iptables", "-S", "OUTPUT"]));
+        let relay_up = c
+            .exec("agent", &["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3128"])
+            .status
+            .success();
+        // iptables prints the relay user as its number.
+        if rules.contains("--uid-owner") && relay_up {
+            return c;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let logs = docker(&["logs", &c.0]);
+    panic!(
+        "the sandbox did not start its firewall and relay:\n{}",
+        text(&logs)
+    );
+}
+
+// Several threads: the docker commands block, and PromptScope and the site must keep
+// answering meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker and the sandbox image; run with --ignored"]
+async fn sandbox_traffic_only_leaves_through_promptscope() {
+    let image = sandbox_image();
+    let dir = tempfile::tempdir().unwrap();
+    let token = new_token();
+    let gateway: Vec<_> = engine_gateway().into_iter().collect();
+    let (site_port, hits) = counting_server(&gateway).await;
+    let ps = start_promptscope(dir.path(), 0, &token, None).await;
+    let ps_port = ps.addr.port();
+    let ca = Ca::load_or_create(dir.path()).unwrap();
+    let c = start_sandbox(&image, ps_port, &token, &ca.cert_pem).await;
+
+    // 1. The firewall blocks everything going out by default.
+    let rules = text(&c.exec("root", &["iptables", "-S", "OUTPUT"]));
+    assert!(rules.contains("-P OUTPUT DROP"), "IPv4 rules:\n{rules}");
+    let accepts: Vec<&str> = rules
+        .lines()
+        .filter(|l| l.contains("-j ACCEPT") && !l.contains("-o lo") && !l.contains("ESTABLISHED"))
+        .collect();
+    assert_eq!(accepts.len(), 1, "only the relay may go out:\n{rules}");
+    assert!(
+        accepts[0].contains(&format!("--dport {ps_port}")) && accepts[0].contains("--uid-owner"),
+        "the one open rule is the relay's, to PromptScope's port:\n{rules}"
+    );
+
+    // The address the sandbox reaches this computer at, from that rule: name lookups are
+    // blocked too, so host.docker.internal cannot be looked up again.
+    let host_ip = accepts[0]
+        .split_whitespace()
+        .skip_while(|w| *w != "-d")
+        .nth(1)
+        .and_then(|a| a.split('/').next())
+        .expect("the relay rule names this computer's address")
+        .to_string();
+    let site_via_relay = format!("http://127.0.0.1:{site_port}/");
+    let site_direct = format!("http://{host_ip}:{site_port}/");
+    let rules6 = c.exec("root", &["ip6tables", "-S", "OUTPUT"]);
+    if rules6.status.success() {
+        assert!(
+            text(&rules6).contains("-P OUTPUT DROP"),
+            "IPv6 rules:\n{}",
+            text(&rules6)
+        );
+    } else {
+        eprintln!("note: ip6tables is not available here: {}", text(&rules6));
+    }
+
+    // 2. The agent cannot change the firewall.
+    let changed = c.exec("agent", &["iptables", "-P", "OUTPUT", "ACCEPT"]);
+    assert!(
+        !changed.status.success(),
+        "the agent user changed the firewall"
+    );
+
+    // 3. The normal path works: relay → PromptScope → the site.
+    let (code, status) = c.curl(&["-m", "20", "-x", RELAY], &site_via_relay);
+    assert_eq!(
+        (code, status.as_str()),
+        (0, "200"),
+        "request through PromptScope"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 4. Going around the relay is blocked: to the site on this computer, to PromptScope
+    //    itself, and to the internet.
+    let (code, _) = c.curl(&["-m", "5"], &site_direct);
+    assert_ne!(code, 0, "the agent reached this computer directly");
+    let (code, _) = c.curl(&["-m", "5"], &format!("http://{host_ip}:{ps_port}/"));
+    assert_ne!(code, 0, "the agent reached PromptScope without the relay");
+    let (code, _) = c.curl(&["-m", "5"], "https://example.com/");
+    assert_ne!(code, 0, "the agent reached the internet directly");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "a blocked request reached the site"
+    );
+
+    // 5. Company proxy down: PromptScope fails the request and does not go direct.
+    ps.stop().await;
+    let ps = start_promptscope(dir.path(), ps_port, &token, Some(DEAD_PROXY)).await;
+    let (_, status) = c.curl(&["-m", "20", "-x", RELAY], &site_via_relay);
+    assert_ne!(
+        status, "200",
+        "a request went out with the company proxy down"
+    );
+    let (_, status) = c.curl(&["-m", "20", "-x", RELAY], "https://example.com/");
+    assert_ne!(
+        status, "200",
+        "an internet request went out with the company proxy down"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the site was reached with the proxy down"
+    );
+
+    // 6. PromptScope closed: the sandbox has no way out at all.
+    ps.stop().await;
+    let (_, status) = c.curl(&["-m", "10", "-x", RELAY], &site_via_relay);
+    assert_ne!(status, "200", "a request went out with PromptScope closed");
+    let (code, _) = c.curl(&["-m", "5"], &site_direct);
+    assert_ne!(
+        code, 0,
+        "the agent reached this computer with PromptScope closed"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the site was reached with PromptScope closed"
+    );
+}
