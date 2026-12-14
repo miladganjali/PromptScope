@@ -45,6 +45,7 @@ async fn start_intercept(dir: &Path) -> (InterceptHandle, Events) {
         port: 0,
         token: "tok123".into(),
         passthrough: vec![],
+        allow_own_addresses: true,
     };
     let h = start(cfg, Arc::new(move |ev| e.lock().unwrap().push(ev)))
         .await
@@ -163,6 +164,7 @@ async fn also_listens_on_extra_addresses_and_still_wants_the_token() {
         port: 0,
         token: "tok123".into(),
         passthrough: vec![],
+        allow_own_addresses: true,
     };
     let h = start(cfg, Arc::new(|_| {})).await.unwrap();
     let at = std::net::SocketAddr::new(extra, h.addr.port());
@@ -180,6 +182,59 @@ async fn also_listens_on_extra_addresses_and_still_wants_the_token() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    h.stop().await;
+}
+
+/// As PromptScope runs it, the sandbox cannot reach this computer's own services by
+/// `127.0.0.1`, `localhost` or `[::1]`, in plain HTTP or through a tunnel.
+#[tokio::test]
+async fn refuses_this_computers_own_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = InterceptConfig {
+        also_listen: vec![],
+        containers: None,
+        project: None,
+        log_dir: dir.path().join("logs"),
+        ca_dir: dir.path().to_path_buf(),
+        company_proxy: None,
+        port: 0,
+        token: "tok123".into(),
+        passthrough: vec!["localhost".into()],
+        allow_own_addresses: false,
+    };
+    let h = start(cfg, Arc::new(|_| {})).await.unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = Router::new().fallback(move |_req: Request| {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            "reached"
+        }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let proxy = format!("http://{PROXY_USER}:tok123@{}", h.addr);
+    for url in [
+        format!("http://127.0.0.1:{port}/"),
+        format!("http://localhost:{port}/"),
+        format!("http://[::1]:{port}/"),
+        format!("http://0.0.0.0:{port}/"),
+    ] {
+        let res = client(&proxy, None).get(&url).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{url}");
+    }
+    // A tunnel (CONNECT), decrypted or passed through, is refused the same way.
+    for host in ["127.0.0.1", "localhost"] {
+        let err = client(&proxy, None)
+            .get(format!("https://{host}:{port}/"))
+            .send()
+            .await;
+        assert!(err.is_err(), "https://{host}:{port} was not refused");
+    }
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     h.stop().await;
 }
 

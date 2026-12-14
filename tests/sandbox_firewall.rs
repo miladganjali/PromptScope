@@ -1,6 +1,7 @@
 //! The sandbox firewall, tested against a real sandbox container: nothing leaves it except
-//! through the relay and PromptScope, and when the company proxy or PromptScope is down,
-//! requests fail instead of going out another way.
+//! through the relay and PromptScope, it cannot reach this computer's own services, and
+//! when the company proxy or PromptScope is down, requests fail instead of going out
+//! another way.
 //!
 //! Needs Docker and the sandbox base image, so it is ignored by default. Run it with
 //!
@@ -115,6 +116,7 @@ async fn start_promptscope(
     port: u16,
     token: &str,
     company_proxy: Option<&str>,
+    allow_own_addresses: bool,
 ) -> InterceptHandle {
     let cfg = InterceptConfig {
         also_listen: engine_gateway().into_iter().collect(),
@@ -126,22 +128,38 @@ async fn start_promptscope(
         port,
         token: token.to_string(),
         passthrough: vec![],
+        allow_own_addresses,
     };
     start(cfg, Arc::new(|_| {})).await.unwrap()
 }
 
-fn sandbox_image() -> String {
-    let image = std::env::var("PROMPTSCOPE_SANDBOX_IMAGE")
-        .unwrap_or_else(|_| base_image(SandboxKind::Terminal));
-    if !docker(&["image", "inspect", &image]).status.success() {
-        let pulled = docker(&["pull", &image]);
-        assert!(
-            pulled.status.success(),
-            "sandbox image {image} is not here and could not be pulled: {}\n\
-             Build the sandbox once (promptscope sandbox build), or set PROMPTSCOPE_SANDBOX_IMAGE.",
-            text(&pulled)
-        );
+/// This version's base image of that kind: here already, downloaded, or built here from
+/// `sandbox/base.Dockerfile` (a few minutes). `PROMPTSCOPE_SANDBOX_IMAGE` names another
+/// image for the terminal kind.
+fn sandbox_image(kind: SandboxKind) -> String {
+    let image = match (kind, std::env::var("PROMPTSCOPE_SANDBOX_IMAGE")) {
+        (SandboxKind::Terminal, Ok(i)) => i,
+        _ => base_image(kind),
+    };
+    if docker(&["image", "inspect", &image]).status.success()
+        || docker(&["pull", &image]).status.success()
+    {
+        return image;
     }
+    let target = match kind {
+        SandboxKind::Terminal => "terminal",
+        SandboxKind::Desktop => "desktop",
+    };
+    let built = Command::new("docker")
+        .args(["build", "--target", target, "-t", &image, "-"])
+        .stdin(std::fs::File::open("sandbox/base.Dockerfile").expect("sandbox/base.Dockerfile"))
+        .output()
+        .expect("running docker build");
+    assert!(
+        built.status.success(),
+        "sandbox image {image} is not here, could not be pulled, and did not build: {}",
+        text(&built)
+    );
     image
 }
 
@@ -214,12 +232,14 @@ async fn start_sandbox(image: &str, proxy_port: u16, token: &str, ca_pem: &str) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Docker and the sandbox image; run with --ignored"]
 async fn sandbox_traffic_only_leaves_through_promptscope() {
-    let image = sandbox_image();
+    let image = sandbox_image(SandboxKind::Terminal);
     let dir = tempfile::tempdir().unwrap();
     let token = new_token();
     let gateway: Vec<_> = engine_gateway().into_iter().collect();
     let (site_port, hits) = counting_server(&gateway).await;
-    let ps = start_promptscope(dir.path(), 0, &token, None).await;
+    // The test's site runs on this computer, which PromptScope normally refuses (step 5),
+    // so these first steps let it through.
+    let ps = start_promptscope(dir.path(), 0, &token, None, true).await;
     let ps_port = ps.addr.port();
     let ca = Ca::load_or_create(dir.path()).unwrap();
     let c = start_sandbox(&image, ps_port, &token, &ca.cert_pem).await;
@@ -289,9 +309,27 @@ async fn sandbox_traffic_only_leaves_through_promptscope() {
         "a blocked request reached the site"
     );
 
-    // 5. Company proxy down: PromptScope fails the request and does not go direct.
+    // 5. As PromptScope runs: this computer's own addresses are refused, by address and
+    //    by name.
     ps.stop().await;
-    let ps = start_promptscope(dir.path(), ps_port, &token, Some(DEAD_PROXY)).await;
+    let ps = start_promptscope(dir.path(), ps_port, &token, None, false).await;
+    for url in [
+        site_via_relay.clone(),
+        format!("http://localhost:{site_port}/"),
+    ] {
+        let (_, status) = c.curl(&["-m", "20", "-x", RELAY], &url);
+        assert_eq!(status, "403", "{url} through PromptScope");
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the sandbox reached a service on this computer"
+    );
+
+    // 6. Company proxy down: PromptScope fails the request and does not go direct. (The
+    //    site is let through again, so the dead proxy is what stops it.)
+    ps.stop().await;
+    let ps = start_promptscope(dir.path(), ps_port, &token, Some(DEAD_PROXY), true).await;
     let (_, status) = c.curl(&["-m", "20", "-x", RELAY], &site_via_relay);
     assert_ne!(
         status, "200",
@@ -308,7 +346,7 @@ async fn sandbox_traffic_only_leaves_through_promptscope() {
         "the site was reached with the proxy down"
     );
 
-    // 6. PromptScope closed: the sandbox has no way out at all.
+    // 7. PromptScope closed: the sandbox has no way out at all.
     ps.stop().await;
     let (_, status) = c.curl(&["-m", "10", "-x", RELAY], &site_via_relay);
     assert_ne!(status, "200", "a request went out with PromptScope closed");
@@ -322,4 +360,61 @@ async fn sandbox_traffic_only_leaves_through_promptscope() {
         1,
         "the site was reached with PromptScope closed"
     );
+}
+
+/// The desktop's VNC server asks for a password (new for each start), so a web page that
+/// connects to it from the user's browser cannot open the desktop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker and the desktop sandbox image; run with --ignored"]
+async fn desktop_needs_its_password() {
+    let image = sandbox_image(SandboxKind::Desktop);
+    let dir = tempfile::tempdir().unwrap();
+    let token = new_token();
+    let ps = start_promptscope(dir.path(), 0, &token, None, false).await;
+    let ca = Ca::load_or_create(dir.path()).unwrap();
+    let c = start_sandbox(&image, ps.addr.port(), &token, &ca.cert_pem).await;
+
+    // The password PromptScope puts in the link: root's only.
+    let mut password = String::new();
+    for _ in 0..40 {
+        password = text(&c.exec("root", &["cat", "/run/promptscope-vnc-password"]));
+        if password.len() == 8 && !password.contains(' ') {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(password.len(), 8, "no VNC password: {password}");
+    let as_agent = c.exec("agent", &["cat", "/run/promptscope-vnc-password"]);
+    assert!(
+        !as_agent.status.success(),
+        "the agent user can read the password file"
+    );
+
+    // Ask the VNC server which kinds of login it offers: 2 is a password, 1 is none.
+    let ask = r#"
+import socket, sys, time
+for _ in range(40):
+    try:
+        s = socket.create_connection(("127.0.0.1", 5900), 2)
+        break
+    except OSError:
+        time.sleep(0.5)
+else:
+    sys.exit("the VNC server did not start")
+version = s.recv(12)
+s.sendall(version)
+n = s.recv(1)[0]
+print(" ".join(str(b) for b in s.recv(n)))
+"#;
+    let offered = text(&c.exec("agent", &["python3", "-c", ask]));
+    let kinds: Vec<&str> = offered.split_whitespace().collect();
+    assert!(
+        kinds.contains(&"2"),
+        "VNC offers no password login: {offered}"
+    );
+    assert!(
+        !kinds.contains(&"1"),
+        "VNC lets anyone in without a password: {offered}"
+    );
+    ps.stop().await;
 }

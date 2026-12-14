@@ -143,8 +143,15 @@ impl Shared {
         company_proxy: Option<&str>,
         sink: EventSink,
         full_url: bool,
+        block_own_addresses: bool,
     ) -> Result<Arc<Self>> {
-        let client = build_client(company_proxy)?;
+        // With a company proxy the client only connects to the proxy (which may itself be
+        // on this computer); the sandbox's targets are checked before forwarding instead.
+        let client = if block_own_addresses && company_proxy.is_none() {
+            build_client_with(None, Some(crate::egress::OwnAddressFilter))?
+        } else {
+            build_client(company_proxy)?
+        };
         std::fs::create_dir_all(&log_dir)
             .with_context(|| format!("creating log folder {}", log_dir.display()))?;
         Ok(Arc::new(Self {
@@ -190,10 +197,20 @@ pub fn install_crypto() {
 }
 
 pub fn build_client(company_proxy: Option<&str>) -> Result<reqwest::Client> {
+    build_client_with(company_proxy, None)
+}
+
+fn build_client_with(
+    company_proxy: Option<&str>,
+    resolver: Option<crate::egress::OwnAddressFilter>,
+) -> Result<reqwest::Client> {
     install_crypto();
     let mut b = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
+    if let Some(r) = resolver {
+        b = b.dns_resolver(r);
+    }
     if let Some(p) = company_proxy {
         b = b.proxy(reqwest::Proxy::all(p).map_err(|e| {
             anyhow::anyhow!("invalid company proxy URL {}: {e}", redact_proxy_url(p))
@@ -209,6 +226,7 @@ pub async fn start(cfg: ProxyConfig, sink: EventSink) -> Result<ProxyHandle> {
         cfg.project.clone(),
         cfg.company_proxy.as_deref(),
         sink,
+        false,
         false,
     )?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port))

@@ -219,6 +219,9 @@ pub struct InterceptConfig {
     pub containers: Option<crate::mcp::Setup>,
     /// The project folder mounted as /workspace, recorded with each capture.
     pub project: Option<PathBuf>,
+    /// Only for tests, whose fake servers run on this computer: let the sandbox reach this
+    /// computer's own addresses (`egress.rs`). Always false in PromptScope.
+    pub allow_own_addresses: bool,
 }
 
 struct State {
@@ -227,6 +230,7 @@ struct State {
     expected_auth: String,
     passthrough: Vec<String>,
     company_proxy: Option<String>,
+    allow_own_addresses: bool,
     mcp: Option<Arc<crate::mcp::Server>>,
     /// For ports on this computer the user opened to the sandbox: never through the
     /// company proxy.
@@ -261,6 +265,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
         cfg.company_proxy.as_deref(),
         sink,
         true,
+        !cfg.allow_own_addresses,
     )?;
     let ca = Ca::load_or_create(&cfg.ca_dir)?;
     // Docker Desktop forwards host.docker.internal to the host's loopback, so there the
@@ -293,6 +298,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
             .filter(|h| !h.is_empty())
             .collect(),
         company_proxy: cfg.company_proxy,
+        allow_own_addresses: cfg.allow_own_addresses,
         mcp,
         direct: crate::proxy::build_client(None)?,
     });
@@ -421,6 +427,18 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
         }
     }
 
+    // This computer is reachable only as host.docker.internal (above), never by its own
+    // addresses: those would open every service on it to the sandbox.
+    if !st.allow_own_addresses
+        && let Some(authority) = req.uri().authority().map(|a| a.to_string())
+    {
+        let connect = req.method() == Method::CONNECT;
+        let (host, port) = split_authority(&authority, if connect { 443 } else { 80 });
+        if let Some(why) = crate::egress::refusal(&host, port).await {
+            return simple(StatusCode::FORBIDDEN, &why);
+        }
+    }
+
     if req.method() == Method::CONNECT {
         let Some(authority) = req.uri().authority().map(|a| a.to_string()) else {
             return simple(StatusCode::BAD_REQUEST, "CONNECT needs host:port");
@@ -439,7 +457,14 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
                 Err(_) => return,
             };
             if is_passthrough(&st.passthrough, &host) {
-                let _ = tunnel(upgraded, &host, port, st.company_proxy.as_deref()).await;
+                let _ = tunnel(
+                    upgraded,
+                    &host,
+                    port,
+                    st.company_proxy.as_deref(),
+                    !st.allow_own_addresses,
+                )
+                .await;
             } else {
                 intercept(st, upgraded, host, port, account).await;
             }
@@ -630,8 +655,18 @@ async fn tunnel(
     host: &str,
     port: u16,
     company_proxy: Option<&str>,
+    block_own_addresses: bool,
 ) -> Result<()> {
     let mut server = match company_proxy {
+        // Connect to the addresses checked here, so the name cannot point at this
+        // computer the second time it is looked up.
+        None if block_own_addresses => {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+                .await?
+                .filter(|a| !crate::egress::is_own_address(a.ip()))
+                .collect();
+            TcpStream::connect(&addrs[..]).await?
+        }
         None => TcpStream::connect((host, port)).await?,
         Some(p) => connect_via(p, host, port).await?,
     };
