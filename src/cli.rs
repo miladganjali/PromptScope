@@ -807,7 +807,7 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
                     "the sandbox is the terminal-only kind, which has no desktop: use `promptscope sandbox shell`, or switch with `promptscope sandbox kind desktop`"
                 );
             }
-            crate::launch::open_url(&sb::desktop_url(settings.sandbox_desktop_port))?;
+            crate::launch::open_url(&sb::desktop_link(settings.sandbox_desktop_port)?)?;
         }
         SandboxCmd::Proxy => {
             load_dotenv();
@@ -885,7 +885,9 @@ Press Ctrl+C to stop.
                 "\nSandbox running ({}).\n{}  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
                 spec.kind.label(),
                 if desktop {
-                    format!("  desktop:   {url}\n")
+                    format!(
+                        "  desktop:   {url}\n             (it has a password: open it with `promptscope sandbox desktop`)\n"
+                    )
                 } else {
                     String::new()
                 },
@@ -896,7 +898,12 @@ Press Ctrl+C to stop.
             if open && desktop {
                 // The desktop needs a moment to come up.
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                let _ = crate::launch::open_url(&url);
+                match sb::desktop_link(settings.sandbox_desktop_port) {
+                    Ok(link) => {
+                        let _ = crate::launch::open_url(&link);
+                    }
+                    Err(e) => eprintln!("Could not open the desktop: {e:#}"),
+                }
             }
             rt.block_on(async {
                 let _ = tokio::signal::ctrl_c().await;

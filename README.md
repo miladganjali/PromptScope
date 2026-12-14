@@ -150,10 +150,11 @@ sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept p
   - **Full desktop**: everything above plus a Linux desktop in the browser with VS Code and Firefox, for the GUI agents.
   - Switching deletes nothing: both images stay on disk, and the project folder and the home volume (sign-ins, files in `~`) are shared, so switching back starts at once. Agents whose sign-in needs a browser inside the sandbox use their copy-the-code sign-in in the terminal image.
 - **Image:** the base and the open-source agents come ready-made from GitHub (`ghcr.io/miladganjali/promptscope-sandbox-base`). VS Code, Claude Code and Copilot may not be republished, so PromptScope installs them on your machine from their vendors, on top. If the download fails, it builds everything locally instead. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
-- **Desktop:** the desktop kind opens in the browser at `http://127.0.0.1:6080`. Your project folder is mounted as `/workspace` in both kinds.
+- **Desktop:** the desktop kind opens in the browser at `http://127.0.0.1:6080`. It has a password, new for each start, so other web pages can't open it; **Open desktop** (or `promptscope sandbox desktop`) opens it with the password. Your project folder is mounted as `/workspace` in both kinds.
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
 - **Password:** the relay adds a random password, new for each start, that the apps inside never see.
+- **Your computer:** the sandbox reaches your computer only as `host.docker.internal`, on the ports you open. Requests to `localhost`, `127.0.0.1` and other addresses of your computer are refused.
 - **Sign-ins:** you sign in inside the sandbox, and the sign-ins are kept in a Docker volume. **Reset sandbox** (under ⚙ Settings) removes them.
 - **Included:**
   - CLI agents: Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode and Mistral Vibe.

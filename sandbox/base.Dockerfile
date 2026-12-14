@@ -232,7 +232,16 @@ if ! command -v startxfce4 >/dev/null; then
     '
 fi
 
-# Desktop.
+# Desktop. Its VNC password is new for each start: web pages in the user's browser may
+# connect to 127.0.0.1, so without one any of them could open the desktop. PromptScope
+# reads it from the root-only file and puts it in the link it opens.
+VNC_PASS="$(head -c 6 /dev/urandom | base64 | tr '+/' 'xy')"
+( umask 077; printf '%s' "$VNC_PASS" > /run/promptscope-vnc-password )
+install -d -o agent -g agent -m 700 /run/promptscope-vnc
+x11vnc -storepasswd "$VNC_PASS" /run/promptscope-vnc/passwd >/dev/null 2>&1
+chown agent:agent /run/promptscope-vnc/passwd
+chmod 600 /run/promptscope-vnc/passwd
+unset VNC_PASS
 exec runuser -u agent -- env -i HOME=/home/agent USER=agent SHELL=/bin/bash \
   PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin DISPLAY=:1 \
   $(cat /etc/promptscope/agent.env | xargs) \
@@ -241,7 +250,7 @@ exec runuser -u agent -- env -i HOME=/home/agent USER=agent SHELL=/bin/bash \
     Xvfb :1 -screen 0 1600x900x24 -nolisten tcp &
     sleep 1
     dbus-launch --exit-with-session startxfce4 >/tmp/xfce.log 2>&1 &
-    x11vnc -display :1 -forever -shared -nopw -localhost -rfbport 5900 -quiet >/tmp/x11vnc.log 2>&1 &
+    x11vnc -display :1 -forever -shared -rfbauth /run/promptscope-vnc/passwd -localhost -rfbport 5900 -quiet >/tmp/x11vnc.log 2>&1 &
     exec websockify --web /usr/share/novnc 6080 127.0.0.1:5900
   '
 EOF

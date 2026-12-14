@@ -76,7 +76,7 @@
       <h2 id="how">How it works<a class="anchor" href="#how" aria-label="Link to How it works">#</a></h2>
       <div class="code"><div class="code-head"><span class="code-lang">route</span><button class="copy-btn" type="button">Copy</button></div><pre>sandbox app ──▶ relay (127.0.0.1:3128) ──▶ PromptScope intercept proxy (host, 127.0.0.1:8899) ──▶ AI provider</pre></div>
       <ul>
-        <li>The sandbox is a Linux terminal with the CLI agents or, if you choose, a whole Linux desktop that you open in your browser at <code>http://127.0.0.1:6080</code>. See <a href="#kinds">Terminal or desktop</a>.</li>
+        <li>The sandbox is a Linux terminal with the CLI agents or, if you choose, a whole Linux desktop that you open in your browser at <code>http://127.0.0.1:6080</code>. The desktop has a password, new for each start, so other web pages can't open it: <b>Open desktop</b> opens it with the password. See <a href="#kinds">Terminal or desktop</a>.</li>
         <li>A firewall inside the container drops all outgoing traffic, except the relay's connection to PromptScope on your machine.</li>
         <li>PromptScope decrypts HTTPS with a certificate authority of its own. It forwards each request unchanged, optionally through your company proxy, and captures model calls like any other agent's. Captures are listed with the agent <code>sandbox</code> and the full URL.</li>
         <li>The relay adds a random password to each request, new for every start. Only the relay knows it, so apps inside the sandbox never see it and need no proxy settings of their own.</li>

@@ -273,10 +273,12 @@ impl App {
                                 && self.settings.image_spec().kind == sb::SandboxKind::Desktop
                             {
                                 // Give the desktop a moment, then open it.
-                                let url = sb::desktop_url(self.settings.sandbox_desktop_port);
+                                let port = self.settings.sandbox_desktop_port;
                                 std::thread::spawn(move || {
                                     std::thread::sleep(Duration::from_secs(3));
-                                    let _ = open_url(&url);
+                                    if let Ok(link) = sb::desktop_link(port) {
+                                        let _ = open_url(&link);
+                                    }
                                 });
                             }
                         }
@@ -633,7 +635,8 @@ impl App {
                     )
                     .on_hover_text(sb::desktop_url(self.settings.sandbox_desktop_port))
                     .clicked()
-                && let Err(e) = open_url(&sb::desktop_url(self.settings.sandbox_desktop_port))
+                && let Err(e) = sb::desktop_link(self.settings.sandbox_desktop_port)
+                    .and_then(|link| open_url(&link))
             {
                 self.sandbox.message = Some((true, format!("{e:#}")));
             }

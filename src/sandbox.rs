@@ -1088,8 +1088,36 @@ pub fn remove_docker_leftovers(l: &DockerLeftovers) -> Vec<String> {
     problems
 }
 
+/// The desktop's address, without its password: to show, not to open.
 pub fn desktop_url(port: u16) -> String {
     format!("http://127.0.0.1:{port}/vnc.html?autoconnect=1&resize=remote&reconnect=1")
+}
+
+/// The desktop's address with this start's VNC password, to open in the browser. The
+/// password is in the part after `#`, which the browser never sends to the server.
+/// Waits a little for a desktop that is still starting.
+pub fn desktop_link(port: u16) -> Result<String> {
+    let mut last = String::new();
+    for _ in 0..20 {
+        match run(&[
+            "exec",
+            "-u",
+            "root",
+            CONTAINER,
+            "cat",
+            "/run/promptscope-vnc-password",
+        ]) {
+            Ok(p) if !p.is_empty() => {
+                return Ok(format!("{}#password={p}", desktop_url(port)));
+            }
+            Ok(_) => {}
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    bail!(
+        "the sandbox desktop has no password yet ({last}). If the sandbox image is older than this version of PromptScope, set it up again."
+    )
 }
 
 /// A shell in the sandbox, for a terminal window on the host.
@@ -1136,6 +1164,7 @@ pub fn intercept_config(
         port: settings.sandbox_proxy_port,
         token: token.to_string(),
         passthrough: settings.passthrough_hosts.clone(),
+        allow_own_addresses: false,
         also_listen: engine_gateway().into_iter().collect(),
         project: settings.project_dir.clone(),
         containers: settings.project_dir.clone().map(|dir| {
