@@ -1417,14 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn the_example_jira_plugin_is_valid() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins/jira");
-        let m = read_manifest(&dir).unwrap();
-        assert_eq!(m.name, "jira");
-        let skills = read_skills(&dir).unwrap();
-        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["jira-create-ticket", "jira-work-on-ticket"]);
-        assert!(skills.iter().all(|s| !s.description.is_empty()));
+    fn skill_folders_are_named_after_the_plugin() {
         assert_eq!(
             skill_dir_name("jira", "jira-create-ticket"),
             "jira-create-ticket"

@@ -240,7 +240,7 @@ promptscope plugins set jira JIRA_API_TOKEN                               # aske
 promptscope plugins list | update | enable | disable | approve | remove
 ```
 
-The window has the same under **Plugins**. A ready Jira plugin is in [`examples/plugins/jira`](examples/plugins/jira). See [the plugins page](https://miladganjali.github.io/PromptScope/plugins.html).
+The window has the same under **Plugins**. Each plugin is its own repository, which you install by its git URL, for example the Jira plugin (`promptscope-jira-plugin`). See [the plugins page](https://miladganjali.github.io/PromptScope/plugins.html).
 
 ## Company proxy
 
