@@ -53,7 +53,7 @@ impl Default for PluginsState {
     fn default() -> Self {
         let (tx, rx) = channel();
         Self {
-            open: false,
+            open: true,
             source: String::new(),
             busy: false,
             infos: None,

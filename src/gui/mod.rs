@@ -468,9 +468,10 @@ impl App {
             if self.sandbox_ready() {
                 ui.add_space(10.0);
                 card(ui, |ui| self.containers_ui(ui));
-                ui.add_space(10.0);
-                card(ui, |ui| self.plugins_ui(ui));
             }
+            // Installing plugins and their settings need no sandbox yet.
+            ui.add_space(10.0);
+            card(ui, |ui| self.plugins_ui(ui));
             if self.settings.project_dir.is_some() {
                 ui.add_space(10.0);
                 card(ui, |ui| self.host_ui(ui));
