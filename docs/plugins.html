@@ -90,7 +90,7 @@
 
       <h2 id="install">Install one<a class="anchor" href="#install" aria-label="Link to Install one">#</a></h2>
       <p>In the window, open <strong>Plugins</strong> below the sandbox steps, paste a git URL or pick a folder, and click <strong>Get</strong>. From a terminal:</p>
-      <pre><code>promptscope plugins add https://github.com/you/promptscope-jira-plugin</code></pre>
+      <pre><code>promptscope plugins add https://github.com/miladganjali/promptscope-jira-plugin</code></pre>
       <p>PromptScope shows what the plugin runs on your computer and asks you to approve it. It installs nothing before you say yes.</p>
 
       <h2 id="settings">Settings and secrets<a class="anchor" href="#settings" aria-label="Link to Settings and secrets">#</a></h2>
@@ -121,7 +121,9 @@ promptscope plugins set jira JIRA_API_TOKEN</code></pre>
       </ul>
 
       <h2 id="jira">Example: Jira<a class="anchor" href="#jira" aria-label="Link to Example: Jira">#</a></h2>
-      <p>The Jira plugin is its own repository, <code>promptscope-jira-plugin</code>, which you install by its git URL like any plugin. It runs <code>uvx mcp-atlassian</code>, so it needs <a href="https://docs.astral.sh/uv/">uv</a> on your computer. It works with:</p>
+      <p>The Jira plugin is its own repository, <a href="https://github.com/miladganjali/promptscope-jira-plugin"><code>promptscope-jira-plugin</code></a>:</p>
+      <pre><code>promptscope plugins add https://github.com/miladganjali/promptscope-jira-plugin</code></pre>
+      <p>It runs <code>uvx mcp-atlassian</code>, so it needs <a href="https://docs.astral.sh/uv/">uv</a> on your computer. It works with:</p>
       <ul>
         <li><strong>Jira Cloud:</strong> <code>JIRA_URL</code>, <code>JIRA_USERNAME</code> (your email) and <code>JIRA_API_TOKEN</code>.</li>
         <li><strong>Jira Server / Data Center:</strong> <code>JIRA_URL</code> and <code>JIRA_PERSONAL_TOKEN</code>.</li>

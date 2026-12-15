@@ -234,13 +234,13 @@ A plugin adds MCP servers and skills to every agent in the sandbox (Claude Code,
 - **Secrets** go to the OS credential store, never to `settings.json`.
 
 ```bash
-promptscope plugins add https://github.com/you/promptscope-jira-plugin   # or a folder
+promptscope plugins add https://github.com/miladganjali/promptscope-jira-plugin   # or a folder
 promptscope plugins set jira JIRA_URL https://yourcompany.atlassian.net
 promptscope plugins set jira JIRA_API_TOKEN                               # asked hidden
 promptscope plugins list | update | enable | disable | approve | remove
 ```
 
-The window has the same under **Plugins**. Each plugin is its own repository, which you install by its git URL, for example the Jira plugin (`promptscope-jira-plugin`). See [the plugins page](https://miladganjali.github.io/PromptScope/plugins.html).
+The window has the same under **Plugins**. Each plugin is its own repository, which you install by its git URL, for example the [Jira plugin](https://github.com/miladganjali/promptscope-jira-plugin). See [the plugins page](https://miladganjali.github.io/PromptScope/plugins.html).
 
 ## Company proxy
 
