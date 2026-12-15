@@ -227,133 +227,170 @@ impl App {
             for i in 0..self.settings.plugins.len() {
                 let name = self.settings.plugins[i].name.clone();
                 let info = infos.get(&name).cloned();
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let mut on = self.settings.plugins[i].enabled;
-                    if ui.checkbox(&mut on, RichText::new(&name).strong()).changed() {
-                        self.settings.plugins[i].enabled = on;
-                        changed = true;
-                    }
-                    match info.as_ref().map(|i| i.problem.clone()) {
-                        None => {
-                            ui.label(RichText::new("…").color(p.muted));
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(theme::mix(p.surface, p.raised, 0.6))
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let missing: Vec<String> = match (&info, info.as_ref().and_then(|i| i.manifest.as_ref())) {
+                            (Some(inf), Some(m)) => m
+                                .settings
+                                .iter()
+                                .filter(|s| !s.optional)
+                                .filter(|s| {
+                                    if s.secret {
+                                        !inf.saved.contains(&s.name)
+                                    } else {
+                                        self.settings.plugins[i].values.get(&s.name).is_none_or(|v| v.is_empty())
+                                    }
+                                })
+                                .map(|s| s.name.clone())
+                                .collect(),
+                            _ => vec![],
+                        };
+                        // Name, version, state, and the actions.
+                        ui.horizontal(|ui| {
+                            let mut on = self.settings.plugins[i].enabled;
+                            if ui.checkbox(&mut on, "").on_hover_text("On or off for the agents").changed() {
+                                self.settings.plugins[i].enabled = on;
+                                changed = true;
+                            }
+                            ui.label(RichText::new(&name).strong().size(15.0));
+                            if let Some(v) = info.as_ref().and_then(|i| i.manifest.as_ref()).map(|m| m.version.clone())
+                                && !v.is_empty()
+                            {
+                                ui.label(RichText::new(format!("v{v}")).small().color(p.muted));
+                            }
+                            let (text, color) = match info.as_ref().map(|i| i.problem.is_some()) {
+                                None => ("checking…", p.muted),
+                                Some(false) => ("● Ready", p.success),
+                                Some(true) if !self.settings.plugins[i].enabled => ("○ Off", p.muted),
+                                Some(true) => ("● Needs attention", p.warn),
+                            };
+                            egui::Frame::new()
+                                .fill(theme::mix(p.surface, color, 0.15))
+                                .corner_radius(10)
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| ui.label(RichText::new(text).small().color(color)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let removing = self.sandbox.plugins.removing.as_deref() == Some(&name);
+                                let label = if removing { "Really remove?" } else { "Remove" };
+                                if ui.button(label).clicked() {
+                                    if removing {
+                                        action = Some((name.clone(), "remove"));
+                                    } else {
+                                        self.sandbox.plugins.removing = Some(name.clone());
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(!self.sandbox.plugins.busy, egui::Button::new("⟳  Update"))
+                                    .on_hover_text(format!("Get it again from {}", self.settings.plugins[i].source))
+                                    .clicked()
+                                {
+                                    action = Some((name.clone(), "update"));
+                                }
+                            });
+                        });
+                        let Some(info) = info.clone() else { return };
+                        if let Some(m) = &info.manifest
+                            && !m.description.is_empty()
+                        {
+                            ui.label(RichText::new(&m.description).color(p.muted));
                         }
-                        Some(None) => {
-                            ui.label(RichText::new("ready").color(p.success));
-                        }
-                        Some(Some(_)) => {
-                            ui.label(RichText::new("not ready").color(p.warn));
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let removing = self.sandbox.plugins.removing.as_deref() == Some(&name);
-                        let label = if removing { "Really remove?" } else { "Remove" };
-                        if ui.small_button(label).clicked() {
-                            if removing {
-                                action = Some((name.clone(), "remove"));
-                            } else {
-                                self.sandbox.plugins.removing = Some(name.clone());
+                        // What to do, in words for this window.
+                        if self.settings.plugins[i].enabled {
+                            if !missing.is_empty() {
+                                ui.add_space(4.0);
+                                theme::note(
+                                    ui,
+                                    &format!("Fill in {} below to use it.", missing.join(", ")),
+                                    p.warn,
+                                    p.text,
+                                );
+                            } else if let Some(problem) = &info.problem {
+                                ui.add_space(4.0);
+                                if problem.contains("approve") {
+                                    theme::note(ui, "What it runs on this computer changed since you approved it.", p.warn, p.text);
+                                    if ui.button("Review and approve…").clicked() {
+                                        action = Some((name.clone(), "approve"));
+                                    }
+                                } else {
+                                    let first = problem[..1].to_uppercase() + &problem[1..];
+                                    theme::note(ui, &format!("{first}."), p.warn, p.text);
+                                }
                             }
                         }
-                        if ui
-                            .add_enabled(!self.sandbox.plugins.busy, egui::Button::new("Update").small())
-                            .on_hover_text(&self.settings.plugins[i].source)
-                            .clicked()
-                        {
-                            action = Some((name.clone(), "update"));
+                        let Some(m) = info.manifest.clone() else { return };
+                        if m.settings.is_empty() {
+                            return;
                         }
-                    });
-                });
-                let Some(info) = info else { continue };
-                if let Some(m) = &info.manifest
-                    && !m.description.is_empty()
-                {
-                    ui.label(RichText::new(&m.description).small().color(p.muted));
-                }
-                if let Some(problem) = &info.problem {
-                    theme::note(ui, problem, p.warn, p.text);
-                    if problem.contains("approve") && ui.button("Review and approve…").clicked() {
-                        action = Some((name.clone(), "approve"));
-                    }
-                }
-                let Some(m) = info.manifest.clone() else { continue };
-                if m.settings.is_empty() {
-                    continue;
-                }
-                egui::CollapsingHeader::new("Settings")
-                    .id_salt(("plugin-settings", &name))
-                    .show(ui, |ui| {
-                        egui::Grid::new(("plugin-grid", &name))
-                            .num_columns(3)
-                            .spacing([8.0, 4.0])
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new(RichText::new(format!("Settings ({})", m.settings.len())).strong())
+                            .id_salt(("plugin-settings", &name))
+                            .default_open(!missing.is_empty())
                             .show(ui, |ui| {
                                 for s in &m.settings {
-                                    let label = ui.label(&s.name);
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&s.name).monospace().strong());
+                                        if s.secret {
+                                            ui.label(RichText::new("🔒 secret").small().color(p.muted));
+                                            if info.saved.contains(&s.name) {
+                                                ui.label(RichText::new("✔ saved").small().color(p.success));
+                                            }
+                                        }
+                                        if s.optional {
+                                            ui.label(RichText::new("optional").small().color(p.muted));
+                                        } else if missing.contains(&s.name) {
+                                            ui.label(RichText::new("required").small().color(p.warn));
+                                        }
+                                    });
                                     if !s.description.is_empty() {
-                                        label.on_hover_text(&s.description);
+                                        ui.label(RichText::new(&s.description).small().color(p.muted));
                                     }
                                     let key = (name.clone(), s.name.clone());
                                     let current = if s.secret {
                                         String::new()
                                     } else {
-                                        self.settings.plugins[i]
-                                            .values
-                                            .get(&s.name)
-                                            .cloned()
-                                            .unwrap_or_default()
+                                        self.settings.plugins[i].values.get(&s.name).cloned().unwrap_or_default()
                                     };
-                                    let text = self
-                                        .sandbox
-                                        .plugins
-                                        .edits
-                                        .entry(key.clone())
-                                        .or_insert(current);
-                                    let hint = if s.secret && info.saved.contains(&s.name) {
-                                        "saved (type to replace)"
-                                    } else if s.optional {
-                                        "optional"
-                                    } else {
-                                        ""
-                                    };
-                                    ui.add(
-                                        egui::TextEdit::singleline(text)
-                                            .password(s.secret)
-                                            .hint_text(hint)
-                                            .desired_width(260.0),
-                                    );
-                                    if ui.small_button("Save").clicked() {
-                                        let value = text.trim().to_string();
-                                        let r = pl::set_value(
-                                            &crate::settings::plugins_dir(),
-                                            &mut self.settings.plugins[i],
-                                            &s.name,
-                                            &value,
+                                    let saved_secret = s.secret && info.saved.contains(&s.name);
+                                    ui.horizontal(|ui| {
+                                        let text = self.sandbox.plugins.edits.entry(key.clone()).or_insert(current);
+                                        let hint = if saved_secret { "Saved. Type a new one to replace it" } else { "" };
+                                        let width = (ui.available_width() - 80.0).max(180.0);
+                                        let edit = ui.add(
+                                            egui::TextEdit::singleline(text)
+                                                .password(s.secret)
+                                                .hint_text(hint)
+                                                .desired_width(width),
                                         );
-                                        match r {
-                                            Ok(()) => {
-                                                if s.secret {
-                                                    self.sandbox.plugins.edits.remove(&key);
+                                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        if ui.button("Save").clicked() || enter {
+                                            let value = text.trim().to_string();
+                                            match pl::set_value(&crate::settings::plugins_dir(), &mut self.settings.plugins[i], &s.name, &value) {
+                                                Ok(()) => {
+                                                    if s.secret {
+                                                        self.sandbox.plugins.edits.remove(&key);
+                                                    }
+                                                    self.sandbox.plugins.note = Some((false, format!("{} saved.", s.name)));
+                                                    changed = true;
                                                 }
-                                                self.sandbox.plugins.note = Some((
-                                                    false,
-                                                    format!("{} saved.", s.name),
-                                                ));
-                                                changed = true;
-                                            }
-                                            Err(e) => {
-                                                self.sandbox.plugins.note =
-                                                    Some((true, format!("{e:#}")))
+                                                Err(e) => self.sandbox.plugins.note = Some((true, format!("{e:#}"))),
                                             }
                                         }
-                                    }
-                                    ui.end_row();
+                                    });
                                 }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("🔒 Secrets are kept in this computer's credential store. They never enter the sandbox.")
+                                        .small()
+                                        .color(p.muted),
+                                );
                             });
-                        ui.label(
-                            RichText::new("Secrets are kept in this computer's credential store, never in the sandbox.")
-                                .small()
-                                .color(p.muted),
-                        );
                     });
             }
             if let Some((name, what)) = action {
