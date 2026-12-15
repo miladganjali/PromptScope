@@ -107,6 +107,7 @@ promptscope plugins set jira JIRA_API_TOKEN</code></pre>
         <tr><td><code>promptscope plugins update &lt;name&gt;</code></td><td>Get it again from where it came from.</td></tr>
         <tr><td><code>promptscope plugins set &lt;name&gt; &lt;SETTING&gt; [value]</code></td><td>Set a setting. An empty value clears it.</td></tr>
         <tr><td><code>promptscope plugins enable|disable &lt;name&gt;</code></td><td>Turn it on or off.</td></tr>
+        <tr><td><code>promptscope plugins direct &lt;name&gt; [--off]</code></td><td>Connect straight from your computer, not through the company proxy.</td></tr>
         <tr><td><code>promptscope plugins approve &lt;name&gt;</code></td><td>Approve what it runs now, after a change.</td></tr>
         <tr><td><code>promptscope plugins remove &lt;name&gt;</code></td><td>Remove it, with its settings and secrets.</td></tr>
       </table>
@@ -116,7 +117,8 @@ promptscope plugins set jira JIRA_API_TOKEN</code></pre>
         <li><strong>A plugin runs code on your computer.</strong> Install only plugins you trust, as you would any program.</li>
         <li><strong>You approve what it runs.</strong> If an update changes those commands, the plugin stops until you approve again. A change to its skills or description doesn't need a new approval.</li>
         <li><strong>Its own traffic doesn't go through the sandbox firewall.</strong> It goes out from your computer, like any program there. PromptScope logs the agent's calls to the plugin, not the plugin's own calls to Jira or other services.</li>
-        <li><strong>It follows your company proxy.</strong> When PromptScope uses a company proxy, the plugin's servers get it as <code>HTTPS_PROXY</code>. When the proxy is Off, they connect directly.</li>
+        <li><strong>It follows your company proxy.</strong> When PromptScope uses a company proxy, the plugin's servers get it as <code>HTTPS_PROXY</code>. When the proxy is Off, they connect directly, and no proxy setting from your computer's environment reaches them.</li>
+        <li><strong>A service the proxy can't reach</strong>, such as a Jira on your VPN: turn on <strong>Connect directly, not through the company proxy</strong> for that plugin, or run <code>promptscope plugins direct &lt;name&gt;</code> (<code>--off</code> to undo).</li>
         <li><strong>The agent never sees the token.</strong> If a tool needs a setting that is missing, the agent is told which one, so it can ask you.</li>
       </ul>
 
@@ -173,6 +175,8 @@ promptscope plugins set jira JIRA_API_TOKEN</code></pre>
       <p>Start a new agent session. In Claude Code, <code>claude mcp list</code> should show the plugin's server.</p>
       <h3>"The plugin is not ready"</h3>
       <p>Run <code>promptscope plugins list</code>: it says what is missing, such as a setting, an approval, or a program like <code>uvx</code>.</p>
+      <h3>Calls time out, or the log shows <code>SSLEOFError</code> / <code>UNEXPECTED_EOF</code></h3>
+      <p>The company proxy drops the connection to the service, which is usual for internal servers on a VPN. Turn on <strong>Connect directly</strong> for the plugin (<code>promptscope plugins direct &lt;name&gt;</code>).</p>
       <h3>The server fails to start</h3>
       <p>Its errors are in <code>plugin-&lt;plugin&gt;-&lt;server&gt;.log</code> in PromptScope's log folder.</p>
 

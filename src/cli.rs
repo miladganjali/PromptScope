@@ -88,6 +88,13 @@ pub enum PluginsCmd {
     },
     /// Approve the commands an installed plugin runs now.
     Approve { name: String },
+    /// Let the plugin connect straight from this computer, not through the company proxy
+    /// (for a service on your VPN the proxy can't reach). --off: through the proxy again.
+    Direct {
+        name: String,
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1194,6 +1201,20 @@ pub fn plugins(action: PluginsCmd) -> Result<()> {
             );
             // A secret changes nothing in the sandbox; the next call uses it.
             !secret
+        }
+        PluginsCmd::Direct { name, off } => {
+            let i = find(&mut settings, &name)?;
+            settings.plugins[i].direct = !off;
+            settings.save()?;
+            println!(
+                "{name} now connects {}. The change applies to its next call.",
+                if off {
+                    "through the company proxy (if one is set)"
+                } else {
+                    "directly from this computer, not through the company proxy"
+                }
+            );
+            false
         }
         PluginsCmd::Approve { name } => {
             let i = find(&mut settings, &name)?;

@@ -238,6 +238,7 @@ promptscope plugins add https://github.com/miladganjali/promptscope-jira-plugin 
 promptscope plugins set jira JIRA_URL https://yourcompany.atlassian.net
 promptscope plugins set jira JIRA_API_TOKEN                               # asked hidden
 promptscope plugins list | update | enable | disable | approve | remove
+promptscope plugins direct jira                                          # skip the company proxy (a Jira on your VPN)
 ```
 
 The window has the same under **Plugins**. Each plugin is its own repository, which you install by its git URL, for example the [Jira plugin](https://github.com/miladganjali/promptscope-jira-plugin). See [the plugins page](https://miladganjali.github.io/PromptScope/plugins.html).

@@ -389,6 +389,9 @@ pub struct PluginEntry {
     pub values: BTreeMap<String, String>,
     /// `Manifest::approval_hash` of the commands the user approved.
     pub approved: String,
+    /// Connect straight from this computer, not through the company proxy: for a service
+    /// the proxy can't reach, such as a Jira on the VPN.
+    pub direct: bool,
 }
 
 /// Secrets in the OS credential store: Windows Credential Manager, the macOS Keychain or
@@ -639,6 +642,7 @@ pub fn install(root: &Path, mut staged: Staged, entries: &mut Vec<PluginEntry>) 
             enabled: true,
             values: BTreeMap::new(),
             approved: m.approval_hash(),
+            direct: false,
         }),
     }
     Ok(())
@@ -767,6 +771,8 @@ struct Launch {
     program: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    /// Variables of this computer's environment the server must not get.
+    clear: Vec<&'static str>,
     dir: PathBuf,
     /// Changes when the command or a setting changes: the server is then restarted.
     fingerprint: String,
@@ -779,6 +785,7 @@ fn plan(
     plugin: &str,
     server: &str,
     secret: &dyn Fn(&str, &str) -> Option<String>,
+    company_proxy: Option<&str>,
 ) -> Option<std::result::Result<Launch, String>> {
     let entry = entries.iter().find(|e| e.name == plugin)?;
     let dir = root.join(plugin);
@@ -806,18 +813,28 @@ fn plan(
         }
     };
     let args: Vec<String> = spec.args.iter().map(|a| fill(a, &values)).collect();
-    let env: Vec<(String, String)> = spec
+    let mut env: Vec<(String, String)> = spec
         .env
         .iter()
         .map(|(k, v)| (k.clone(), fill(v, &values)))
         .filter(|(_, v)| !v.is_empty())
         .collect();
-    let text = serde_json::to_string(&(&program, &args, &env)).unwrap_or_default();
+    // The server uses the company proxy as PromptScope does, unless the plugin connects
+    // directly or there is none; then no proxy setting of this computer reaches it either.
+    const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
+    env.retain(|(k, _)| !PROXY_VARS.contains(&k.as_str()));
+    let mut clear = vec![];
+    match company_proxy.filter(|_| !entry.direct) {
+        Some(p) => env.extend(PROXY_VARS.iter().map(|k| (k.to_string(), p.to_string()))),
+        None => clear.extend(PROXY_VARS),
+    }
+    let text = serde_json::to_string(&(&program, &args, &env, &clear)).unwrap_or_default();
     let d = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     Some(Ok(Launch {
         program,
         args,
         env,
+        clear,
         dir,
         fingerprint: d.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
     }))
@@ -903,6 +920,9 @@ impl Running {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
         let mut cmd = tokio::process::Command::new(&launch.program);
+        for k in &launch.clear {
+            cmd.env_remove(k);
+        }
         cmd.args(&launch.args)
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&launch.dir)
@@ -1024,8 +1044,16 @@ impl Bridge {
     async fn target(&self, plugin: &str, server: &str) -> Option<Target> {
         let setup = self.setup.clone();
         let (p, s) = (plugin.to_string(), server.to_string());
+        let proxy = self.company_proxy.clone();
         let planned = tokio::task::spawn_blocking(move || {
-            plan(&setup.root, &(setup.load)(), &p, &s, &*setup.secret)
+            plan(
+                &setup.root,
+                &(setup.load)(),
+                &p,
+                &s,
+                &*setup.secret,
+                proxy.as_deref(),
+            )
         })
         .await
         .ok()??;
@@ -1037,7 +1065,7 @@ impl Bridge {
             .or_default()
             .clone();
         let mut slot = slot.lock().await;
-        let mut launch = match planned {
+        let launch = match planned {
             Ok(l) => l,
             Err(reason) => {
                 *slot = None; // stops it
@@ -1051,19 +1079,6 @@ impl Bridge {
             return Some(Target::Ready(r.clone()));
         }
         *slot = None;
-        // The plugin follows the same company proxy as PromptScope.
-        match &self.company_proxy {
-            Some(p) => {
-                for k in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
-                    launch.env.push((k.into(), p.clone()));
-                }
-            }
-            None => {
-                for k in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
-                    launch.env.retain(|(e, _)| e != k);
-                }
-            }
-        }
         let log = self.log_dir.join(format!("plugin-{plugin}-{server}.log"));
         let _ = std::fs::create_dir_all(&self.log_dir);
         match Running::start(launch, log).await {
@@ -1414,6 +1429,58 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("skills/Bad Name")).unwrap();
         std::fs::write(dir.path().join("skills/Bad Name/SKILL.md"), "x").unwrap();
         assert!(read_skills(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_direct_plugin_gets_no_proxy() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tool");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            r#"{"name": "tool", "mcpServers": {"tool": {"command": "./run",
+                "env": {"HTTPS_PROXY": "http://own:1"}}}}"#,
+        )
+        .unwrap();
+        let m = read_manifest(&dir).unwrap();
+        let mut e = PluginEntry {
+            name: "tool".into(),
+            enabled: true,
+            approved: m.approval_hash(),
+            ..Default::default()
+        };
+        let launch = |e: &PluginEntry, proxy: Option<&str>| {
+            plan(
+                root.path(),
+                std::slice::from_ref(e),
+                "tool",
+                "tool",
+                &|_, _| None,
+                proxy,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let via = launch(&e, Some("http://corp:8080"));
+        assert!(
+            via.env
+                .contains(&("HTTPS_PROXY".into(), "http://corp:8080".into()))
+        );
+        assert!(!via.env.iter().any(|(_, v)| v == "http://own:1"));
+        assert!(via.clear.is_empty());
+        e.direct = true;
+        let direct = launch(&e, Some("http://corp:8080"));
+        assert!(
+            !direct
+                .env
+                .iter()
+                .any(|(k, _)| k.ends_with("_PROXY") || k.ends_with("_proxy"))
+        );
+        assert!(direct.clear.contains(&"HTTPS_PROXY"));
+        assert_ne!(via.fingerprint, direct.fingerprint);
+        // No company proxy: none from this computer's environment either.
+        e.direct = false;
+        assert!(launch(&e, None).clear.contains(&"https_proxy"));
     }
 
     #[test]

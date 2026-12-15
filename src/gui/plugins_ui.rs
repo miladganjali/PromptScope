@@ -323,6 +323,16 @@ impl App {
                                 }
                             }
                         }
+                        ui.add_space(4.0);
+                        let mut direct = self.settings.plugins[i].direct;
+                        if ui
+                            .checkbox(&mut direct, "Connect directly, not through the company proxy")
+                            .on_hover_text("For a service on your VPN or network that the company proxy can't reach, such as an internal Jira. Applies to the plugin's next call.")
+                            .changed()
+                        {
+                            self.settings.plugins[i].direct = direct;
+                            self.save();
+                        }
                         let Some(m) = info.manifest.clone() else { return };
                         if m.settings.is_empty() {
                             return;
