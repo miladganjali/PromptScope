@@ -24,6 +24,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Cmd::Sandbox { action }) => sandbox(action),
         Some(Cmd::Accounts { action }) => promptscope::cli::accounts(action),
+        Some(Cmd::Plugins { action }) => promptscope::cli::plugins(action),
     }
 }
 

@@ -38,6 +38,7 @@ async fn start_intercept(dir: &Path) -> (InterceptHandle, Events) {
     let cfg = InterceptConfig {
         also_listen: vec![],
         containers: None,
+        plugins: None,
         project: None,
         log_dir: dir.join("logs"),
         ca_dir: dir.to_path_buf(),
@@ -157,6 +158,7 @@ async fn also_listens_on_extra_addresses_and_still_wants_the_token() {
     let cfg = InterceptConfig {
         also_listen: vec![extra],
         containers: None,
+        plugins: None,
         project: None,
         log_dir: dir.path().join("logs"),
         ca_dir: dir.path().to_path_buf(),
@@ -193,6 +195,7 @@ async fn refuses_this_computers_own_addresses() {
     let cfg = InterceptConfig {
         also_listen: vec![],
         containers: None,
+        plugins: None,
         project: None,
         log_dir: dir.path().join("logs"),
         ca_dir: dir.path().to_path_buf(),

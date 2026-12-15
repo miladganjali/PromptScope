@@ -217,6 +217,8 @@ pub struct InterceptConfig {
     pub also_listen: Vec<IpAddr>,
     /// The project-containers MCP server's project, when there is a project folder.
     pub containers: Option<crate::mcp::Setup>,
+    /// The installed plugins, whose MCP servers run on this computer (`plugins.rs`).
+    pub plugins: Option<crate::plugins::Setup>,
     /// The project folder mounted as /workspace, recorded with each capture.
     pub project: Option<PathBuf>,
     /// Only for tests, whose fake servers run on this computer: let the sandbox reach this
@@ -232,6 +234,7 @@ struct State {
     company_proxy: Option<String>,
     allow_own_addresses: bool,
     mcp: Option<Arc<crate::mcp::Server>>,
+    plugins: Option<Arc<crate::plugins::Bridge>>,
     /// For ports on this computer the user opened to the sandbox: never through the
     /// company proxy.
     direct: reqwest::Client,
@@ -258,6 +261,14 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
         .containers
         .clone()
         .map(|setup| crate::mcp::Server::new(setup, sink.clone(), cfg.log_dir.clone()));
+    let plugins = cfg.plugins.clone().map(|setup| {
+        crate::plugins::Bridge::new(
+            setup,
+            cfg.company_proxy.clone(),
+            sink.clone(),
+            cfg.log_dir.clone(),
+        )
+    });
     let shared = Shared::new(
         "sandbox",
         cfg.log_dir.clone(),
@@ -300,6 +311,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
         company_proxy: cfg.company_proxy,
         allow_own_addresses: cfg.allow_own_addresses,
         mcp,
+        plugins,
         direct: crate::proxy::build_client(None)?,
     });
     let (tx, rx) = watch::channel(false);
@@ -377,6 +389,15 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
             header::HeaderValue::from_static("Basic realm=\"PromptScope sandbox\""),
         );
         return r;
+    }
+
+    if let Some((plugin, server)) = crate::plugins::route(&req) {
+        let mut req = req;
+        req.headers_mut().remove(header::PROXY_AUTHORIZATION);
+        return match &st.plugins {
+            Some(b) => b.clone().handle(plugin, server, req).await,
+            None => simple(StatusCode::NOT_FOUND, "PromptScope: no plugins here"),
+        };
     }
 
     if crate::mcp::is_mcp_request(&req) {

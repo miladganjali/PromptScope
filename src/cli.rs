@@ -52,6 +52,42 @@ pub enum Cmd {
         #[command(subcommand)]
         action: AccountsCmd,
     },
+    /// Plugins: MCP servers and skills for every agent in the sandbox (e.g. Jira). Their
+    /// servers run on this computer; their secrets stay in the OS credential store.
+    Plugins {
+        #[command(subcommand)]
+        action: PluginsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PluginsCmd {
+    /// List the plugins and whether each is ready.
+    List,
+    /// Install a plugin from a git URL or a folder, after you approve what it runs.
+    Add {
+        source: String,
+        /// Approve without asking (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Get the plugin again from where it was installed from.
+    Update { name: String },
+    /// Remove a plugin, its settings and its secrets.
+    Remove { name: String },
+    /// Turn a plugin on.
+    Enable { name: String },
+    /// Turn a plugin off.
+    Disable { name: String },
+    /// Set one of the plugin's settings (asked hidden for a secret; empty clears it).
+    Set {
+        name: String,
+        setting: String,
+        /// The value (not for secrets: they are always asked, so they stay out of history).
+        value: Option<String>,
+    },
+    /// Approve the commands an installed plugin runs now.
+    Approve { name: String },
 }
 
 #[derive(Subcommand)]
@@ -759,7 +795,11 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
                 .into();
             if let Some(slug) = &account {
                 // The account's folders and the PromptScope tools in them.
-                let _ = sb::register_mcp(&settings.containers(), &settings.accounts);
+                let _ = sb::configure_agents(
+                    &settings.containers(),
+                    &settings.plugins,
+                    &settings.accounts,
+                );
                 args.extend(["-e".into(), format!("PROMPTSCOPE_ACCOUNT={slug}")]);
             }
             args.extend(["-w", "/workspace", sb::CONTAINER].map(String::from));
@@ -874,9 +914,12 @@ Press Ctrl+C to stop.
                 rt.block_on(handle.stop());
                 return Err(e);
             }
-            for note in
-                sb::prepare_containers(&project_dir, &settings.containers(), &settings.accounts)
-            {
+            for note in sb::prepare_containers(
+                &project_dir,
+                &settings.containers(),
+                &settings.plugins,
+                &settings.accounts,
+            ) {
                 println!("{note}");
             }
             let desktop = spec.kind == sb::SandboxKind::Desktop;
@@ -933,7 +976,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 dir.display()
             );
             if running {
-                crate::sandbox::register_mcp(&pc, &settings.accounts)?;
+                crate::sandbox::configure_agents(&pc, &settings.plugins, &settings.accounts)?;
                 println!("Updated the agents in the running sandbox (start a new agent session).");
             }
         }
@@ -1019,6 +1062,162 @@ fn choose_account(settings: &Settings, name: &str) -> Result<Option<String>> {
         Some(a) => Ok(Some(a.slug.clone())),
         None => bail!("no account called {n}: see `promptscope accounts list`"),
     }
+}
+
+pub fn plugins(action: PluginsCmd) -> Result<()> {
+    use crate::plugins as pl;
+    let mut settings = Settings::load();
+    let root = crate::settings::plugins_dir();
+    let find = |settings: &mut Settings, name: &str| -> Result<usize> {
+        settings
+            .plugins
+            .iter()
+            .position(|e| e.name == name)
+            .with_context(|| format!("no plugin named {name} (see `promptscope plugins list`)"))
+    };
+    let confirm = |summary: &str, yes: bool| -> Result<bool> {
+        println!("{summary}");
+        Ok(yes
+            || Confirm::new()
+                .with_prompt("Install it and let it run these on this computer?")
+                .default(false)
+                .interact()?)
+    };
+    let changed = match action {
+        PluginsCmd::List => {
+            if settings.plugins.is_empty() {
+                println!("No plugins. Add one with `promptscope plugins add <git url or folder>`.");
+            }
+            let secret = pl::os_secrets();
+            for e in &settings.plugins {
+                let state = match pl::problem(&root, e, &*secret) {
+                    None => "ready".to_string(),
+                    Some(p) => p,
+                };
+                println!("{}  ({})\n  {state}", e.name, e.source);
+            }
+            false
+        }
+        PluginsCmd::Add { source, yes } => {
+            let staged = pl::fetch(&root, &source)?;
+            let name = staged.manifest.name.clone();
+            if settings.plugins.iter().any(|e| e.name == name) {
+                bail!("{name} is already installed: use `promptscope plugins update {name}`");
+            }
+            if !confirm(&staged.manifest.summary(), yes)? {
+                println!("Not installed.");
+                return Ok(());
+            }
+            let needed: Vec<String> = staged
+                .manifest
+                .settings
+                .iter()
+                .filter(|s| !s.optional)
+                .map(|s| s.name.clone())
+                .collect();
+            pl::install(&root, staged, &mut settings.plugins)?;
+            println!("Installed {name}.");
+            for n in needed {
+                println!("Set {n} with `promptscope plugins set {name} {n}`.");
+            }
+            true
+        }
+        PluginsCmd::Update { name } => {
+            let i = find(&mut settings, &name)?;
+            let staged = pl::fetch(&root, &settings.plugins[i].source)?;
+            if staged.manifest.name != name {
+                bail!(
+                    "{} now holds the plugin {}",
+                    settings.plugins[i].source,
+                    staged.manifest.name
+                );
+            }
+            if staged.manifest.approval_hash() != settings.plugins[i].approved {
+                println!("What it runs on this computer changed.");
+                if !confirm(&staged.manifest.summary(), false)? {
+                    println!("Not updated.");
+                    return Ok(());
+                }
+            }
+            pl::install(&root, staged, &mut settings.plugins)?;
+            println!("Updated {name}.");
+            true
+        }
+        PluginsCmd::Remove { name } => {
+            pl::remove(&root, &name, &mut settings.plugins)?;
+            println!("Removed {name}.");
+            true
+        }
+        PluginsCmd::Enable { ref name } | PluginsCmd::Disable { ref name } => {
+            let on = matches!(action, PluginsCmd::Enable { .. });
+            let name = name.clone();
+            let i = find(&mut settings, &name)?;
+            settings.plugins[i].enabled = on;
+            println!("{name} is {}.", if on { "on" } else { "off" });
+            true
+        }
+        PluginsCmd::Set {
+            name,
+            setting,
+            value,
+        } => {
+            let i = find(&mut settings, &name)?;
+            let manifest = pl::read_manifest(&root.join(&name))?;
+            let secret = manifest
+                .settings
+                .iter()
+                .any(|s| s.name == setting && s.secret);
+            let value = match value {
+                Some(_) if secret => {
+                    bail!("{setting} is a secret: leave the value out and type it when asked")
+                }
+                Some(v) => v,
+                None if secret => dialoguer::Password::new()
+                    .with_prompt(format!("{setting} (hidden)"))
+                    .allow_empty_password(true)
+                    .interact()?,
+                None => Input::new()
+                    .with_prompt(setting.as_str())
+                    .allow_empty(true)
+                    .interact_text()?,
+            };
+            pl::set_value(&root, &mut settings.plugins[i], &setting, value.trim())?;
+            println!(
+                "{setting} is {}.",
+                if value.trim().is_empty() {
+                    "cleared"
+                } else if secret {
+                    "saved in the OS credential store"
+                } else {
+                    "set"
+                }
+            );
+            // A secret changes nothing in the sandbox; the next call uses it.
+            !secret
+        }
+        PluginsCmd::Approve { name } => {
+            let i = find(&mut settings, &name)?;
+            let manifest = pl::read_manifest(&root.join(&name))?;
+            if !confirm(&manifest.summary(), false)? {
+                return Ok(());
+            }
+            pl::approve(&root, &mut settings.plugins[i])?;
+            println!("Approved.");
+            true
+        }
+    };
+    if changed {
+        settings.save()?;
+        if crate::sandbox::status(&settings.image_spec()) == crate::sandbox::Status::Running {
+            crate::sandbox::configure_agents(
+                &settings.containers(),
+                &settings.plugins,
+                &settings.accounts,
+            )?;
+            println!("Updated the agents in the running sandbox (start a new agent session).");
+        }
+    }
+    Ok(())
 }
 
 pub fn accounts(action: AccountsCmd) -> Result<()> {

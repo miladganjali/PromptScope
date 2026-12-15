@@ -48,6 +48,8 @@ pub struct Settings {
     pub accounts: Vec<crate::accounts::Account>,
     /// The slug of the account last chosen; `None` is the usual sign-in.
     pub account: Option<String>,
+    /// Installed plugins (`plugins.rs`). Their secrets are in the OS credential store.
+    pub plugins: Vec<crate::plugins::PluginEntry>,
 }
 
 impl Default for Settings {
@@ -73,6 +75,7 @@ impl Default for Settings {
             prices: vec![],
             accounts: vec![],
             account: None,
+            plugins: vec![],
         }
     }
 }
@@ -83,6 +86,13 @@ fn project_dirs() -> Option<directories::ProjectDirs> {
 
 pub fn settings_path() -> Option<PathBuf> {
     project_dirs().map(|d| d.config_dir().join("settings.json"))
+}
+
+/// Where installed plugins are kept, one folder each.
+pub fn plugins_dir() -> PathBuf {
+    project_dirs()
+        .map(|d| d.config_dir().join("plugins"))
+        .unwrap_or_else(|| PathBuf::from("plugins"))
 }
 
 /// The app's data folder (captures, the sandbox CA).

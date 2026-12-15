@@ -18,6 +18,7 @@ pub mod launch;
 pub mod mcp;
 pub mod mitm;
 pub mod net;
+pub mod plugins;
 pub mod prices;
 pub mod proxy;
 pub mod render;

@@ -69,9 +69,10 @@ impl App {
         let tx = self.sandbox.containers.tx.clone();
         let ctx = self.ctx.clone();
         let accounts = self.settings.accounts.clone();
+        let plugins = self.settings.plugins.clone();
         std::thread::spawn(move || {
             let on = pc.offers_tools();
-            let r = sb::register_mcp(&pc, &accounts)
+            let r = sb::configure_agents(&pc, &plugins, &accounts)
                 .map(|_| {
                     if on {
                         "Agents in the sandbox are updated (start a new agent session to see the change)."

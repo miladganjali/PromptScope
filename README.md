@@ -225,6 +225,23 @@ Agents read all this at the start of each session: PromptScope writes a short no
 
 These programs run with your rights, outside the sandbox. The scripts and build files they run are in the project, which the agent can edit, so read what a run does before allowing it. `docker` here gives the agent the whole computer; **Project containers** is the limited way to let it run your stack.
 
+### Plugins (MCP servers and skills, e.g. Jira)
+
+A plugin adds MCP servers and skills to every agent in the sandbox (Claude Code, Codex, Gemini, Copilot, opencode). Each plugin lives in its own repository, with a `promptscope-plugin.json` and `skills/<skill>/SKILL.md`.
+
+- **Its servers run on your computer**, with your internet and VPN. Agents in the sandbox reach them through PromptScope, so tokens never enter the sandbox.
+- **You approve what it runs** when you install it. An update that changes the commands needs a new approval.
+- **Secrets** go to the OS credential store, never to `settings.json`.
+
+```bash
+promptscope plugins add https://github.com/you/promptscope-jira-plugin   # or a folder
+promptscope plugins set jira JIRA_URL https://yourcompany.atlassian.net
+promptscope plugins set jira JIRA_API_TOKEN                               # asked hidden
+promptscope plugins list | update | enable | disable | approve | remove
+```
+
+The window has the same under **Plugins**. A ready Jira plugin is in [`examples/plugins/jira`](examples/plugins/jira). See [the plugins page](https://miladganjali.github.io/PromptScope/plugins.html).
+
 ## Company proxy
 
 ```

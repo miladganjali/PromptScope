@@ -544,25 +544,43 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// Adds (`add`) or removes (`remove`) the project-containers MCP server in each agent's own
-/// settings in the sandbox, keeping everything else in those files. A file it cannot read
-/// (JSON with comments, say) is left alone.
+/// Gives the agents in the sandbox their MCP servers (PromptScope's own and the plugins'),
+/// the plugins' skills and a note in their instructions files, in each agent's own settings,
+/// keeping everything else in those files. It removes the servers and skills it gave before
+/// that are gone now (it keeps their names in ~/.promptscope). A file it cannot read (JSON
+/// with comments, say) is left alone. `PAYLOAD` (base64 JSON) is put in front of it.
 const REGISTER_MCP: &str = r#"
-import base64, json, os, sys
-mode, url, name = sys.argv[1], sys.argv[2], "promptscope"
-note = base64.b64decode(sys.argv[3]).decode() if len(sys.argv) > 3 and sys.argv[3] != "-" else ""
+import base64, json, os, shutil, sys
+P = json.loads(base64.b64decode(PAYLOAD).decode())
+servers, note, skills = P["servers"], P["note"], P["skills"]
 NL = chr(10)
 home = os.path.expanduser("~")
 changed = []
+STATE = home + "/.promptscope"
 # Named accounts keep Claude Code and Codex in their own folders: make the ones PromptScope
 # knows, then treat every account folder like the usual ones.
 ACCOUNTS = home + "/.accounts"
-for slug in (sys.argv[4].split(",") if len(sys.argv) > 4 and sys.argv[4] != "-" else []):
-    if slug:
-        for sub in ("claude", "codex"):
-            os.makedirs(ACCOUNTS + "/" + slug + "/" + sub, exist_ok=True)
+for slug in P["accounts"]:
+    for sub in ("claude", "codex"):
+        os.makedirs(ACCOUNTS + "/" + slug + "/" + sub, exist_ok=True)
 account_dirs = sorted(ACCOUNTS + "/" + d for d in (os.listdir(ACCOUNTS) if os.path.isdir(ACCOUNTS) else [])
                       if os.path.isdir(ACCOUNTS + "/" + d))
+
+def load_state(name, default):
+    try:
+        with open(STATE + "/" + name) as f:
+            v = json.load(f)
+        return v if isinstance(v, list) else default
+    except Exception:
+        return default
+
+def save_state(name, value):
+    os.makedirs(STATE, exist_ok=True)
+    with open(STATE + "/" + name, "w") as f:
+        json.dump(value, f)
+
+# Before PromptScope kept this list, it only ever added "promptscope".
+names = sorted(set(load_state("servers.json", ["promptscope"])) | set(servers))
 
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -572,40 +590,42 @@ def write(path, text):
     os.replace(tmp, path)
     changed.append(path.replace(home, "~"))
 
-def edit_json(path, key, entry):
+def edit_json(path, key, make):
     try:
         with open(path) as f:
             data = json.load(f)
     except FileNotFoundError:
-        if mode != "add":
+        if not servers:
             return
         data = {}
     except Exception:
         return
     if not isinstance(data, dict):
         return
-    servers = data.get(key)
-    if not isinstance(servers, dict):
-        if mode != "add":
+    entries = data.get(key)
+    if not isinstance(entries, dict):
+        if not servers:
             return
-        servers = data[key] = {}
-    if mode == "add":
-        if servers.get(name) == entry:
-            return
-        servers[name] = entry
-    else:
-        if name not in servers:
-            return
-        del servers[name]
+        entries = {}
+    before = json.dumps(entries, sort_keys=True)
+    for n in names:
+        if n in servers:
+            entries[n] = make(servers[n])
+        else:
+            entries.pop(n, None)
+    if json.dumps(entries, sort_keys=True) == before and key in data:
+        return
+    data[key] = entries
     write(path, json.dumps(data, indent=2) + NL)
 
-edit_json(home + "/.claude.json", "mcpServers", {"type": "http", "url": url})
+claude = lambda url: {"type": "http", "url": url}
+edit_json(home + "/.claude.json", "mcpServers", claude)
 for d in account_dirs:
-    edit_json(d + "/claude/.claude.json", "mcpServers", {"type": "http", "url": url})
-edit_json(home + "/.gemini/settings.json", "mcpServers", {"httpUrl": url})
-edit_json(home + "/.copilot/mcp-config.json", "mcpServers", {"type": "http", "url": url, "tools": ["*"]})
-edit_json(home + "/.config/Code/User/mcp.json", "servers", {"type": "http", "url": url})
-edit_json(home + "/.config/opencode/opencode.json", "mcp", {"type": "remote", "url": url, "enabled": True})
+    edit_json(d + "/claude/.claude.json", "mcpServers", claude)
+edit_json(home + "/.gemini/settings.json", "mcpServers", lambda url: {"httpUrl": url})
+edit_json(home + "/.copilot/mcp-config.json", "mcpServers", lambda url: {"type": "http", "url": url, "tools": ["*"]})
+edit_json(home + "/.config/Code/User/mcp.json", "servers", lambda url: {"type": "http", "url": url})
+edit_json(home + "/.config/opencode/opencode.json", "mcp", lambda url: {"type": "remote", "url": url, "enabled": True})
 
 def edit_codex(path):
     try:
@@ -613,24 +633,79 @@ def edit_codex(path):
             old = f.read()
     except FileNotFoundError:
         old = ""
-    header = "[mcp_servers." + name + "]"
+    headers = set("[mcp_servers." + n + "]" for n in names)
     keep, skip = [], False
     for line in old.splitlines():
         if line.strip().startswith("["):
-            skip = line.strip() == header
+            skip = line.strip() in headers
         if not skip:
             keep.append(line)
     new = NL.join(keep).rstrip(NL)
-    if mode == "add":
-        new = (new + NL + NL if new else "") + header + NL + 'url = "' + url + '"' + NL
-    elif new:
+    for n in sorted(servers):
+        new = (new + NL + NL if new else "") + "[mcp_servers." + n + "]" + NL + 'url = "' + servers[n] + '"'
+    if new:
         new += NL
-    if new != old and (old or mode == "add"):
+    if new != old and (old or servers):
         write(path, new)
 
 edit_codex(home + "/.codex/config.toml")
 for d in account_dirs:
     edit_codex(d + "/codex/config.toml")
+save_state("servers.json", sorted(servers))
+
+# Skills: one copy PromptScope's note points to, and one in each agent's own skills folder.
+def files_of(skill):
+    return dict((rel, base64.b64decode(b)) for rel, b in skill["files"].items())
+
+def same(dest, files):
+    if not os.path.isdir(dest):
+        return False
+    have = {}
+    for root, _, fs in os.walk(dest):
+        for f in fs:
+            full = os.path.join(root, f)
+            with open(full, "rb") as fh:
+                have[os.path.relpath(full, dest).replace(os.sep, "/")] = fh.read()
+    return have == files
+
+def put(dest, files):
+    if same(dest, files):
+        return
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    for rel, data in files.items():
+        path = dest + "/" + rel
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    changed.append(dest.replace(home, "~"))
+
+def drop(dest):
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+        changed.append(dest.replace(home, "~"))
+
+homes = [home + "/.claude/skills", home + "/.codex/skills", home + "/.gemini/skills",
+         home + "/.copilot/skills", home + "/.config/opencode/skills"]
+homes += [d + "/claude/skills" for d in account_dirs] + [d + "/codex/skills" for d in account_dirs]
+now = [s["dir"] for s in skills]
+for base in homes:
+    for d in load_state("skills.json", []):
+        if d not in now:
+            drop(base + "/" + d)
+    for s in skills:
+        put(base + "/" + s["dir"], files_of(s))
+OWN = STATE + "/skills"
+wanted = set((s["plugin"], s["skill"]) for s in skills)
+for plugin in (os.listdir(OWN) if os.path.isdir(OWN) else []):
+    for skill in os.listdir(OWN + "/" + plugin):
+        if (plugin, skill) not in wanted:
+            drop(OWN + "/" + plugin + "/" + skill)
+    if not os.listdir(OWN + "/" + plugin):
+        os.rmdir(OWN + "/" + plugin)
+for s in skills:
+    put(OWN + "/" + s["plugin"] + "/" + s["skill"], files_of(s))
+save_state("skills.json", now)
 
 # A note in each agent's own instructions file, between markers, so the user's text stays.
 START, END = "<!-- promptscope:start -->", "<!-- promptscope:end -->"
@@ -667,50 +742,89 @@ for d in account_dirs:
 print(", ".join(changed))
 "#;
 
-/// Offer the promptscope MCP tools to the agents in the sandbox when the project has
-/// something to offer (containers, programs or ports on this computer), or take them away,
-/// and tell the agents in their instructions files. Returns the files changed.
-pub fn register_mcp(
+/// The script with what to give the agents in front of it.
+fn agents_script(
     pc: &crate::compose::ProjectContainers,
+    plugins: &crate::plugins::ForAgents,
     accounts: &[crate::accounts::Account],
-) -> Result<String> {
-    let on = pc.offers_tools();
-    let mode = if on { "add" } else { "remove" };
-    let note = if on { agent_note(pc) } else { String::new() };
-    let note = crate::mitm::base64_encode(note.as_bytes());
-    // Slugs are a-z, 0-9 and -, so they are safe on the command line.
-    let slugs: Vec<&str> = accounts
+) -> String {
+    let mut servers = serde_json::Map::new();
+    if pc.offers_tools() {
+        servers.insert("promptscope".into(), crate::mcp::URL.into());
+    }
+    for (_, name, url) in &plugins.servers {
+        servers.insert(name.clone(), url.clone().into());
+    }
+    let skills: Vec<serde_json::Value> = plugins
+        .skills
+        .iter()
+        .map(|(plugin, skill)| {
+            let files: serde_json::Map<String, serde_json::Value> = skill
+                .files
+                .iter()
+                .map(|(rel, bytes)| (rel.clone(), crate::mitm::base64_encode(bytes).into()))
+                .collect();
+            serde_json::json!({
+                "dir": crate::plugins::skill_dir_name(plugin, &skill.name),
+                "plugin": plugin,
+                "skill": skill.name,
+                "files": files,
+            })
+        })
+        .collect();
+    let accounts: Vec<&str> = accounts
         .iter()
         .map(|a| a.slug.as_str())
         .filter(|s| crate::accounts::valid_slug(s))
         .collect();
-    let out = exec_agent(
-        &format!(
-            "python3 - {mode} {} {} {}",
-            crate::mcp::URL,
-            if note.is_empty() { "-" } else { &note },
-            if slugs.is_empty() {
-                "-".into()
-            } else {
-                slugs.join(",")
-            }
-        ),
-        REGISTER_MCP.as_bytes(),
-    )?;
+    let payload = serde_json::json!({
+        "servers": servers,
+        "note": agent_note(pc, plugins),
+        "skills": skills,
+        "accounts": accounts,
+    });
+    format!(
+        "PAYLOAD = \"{}\"\n{REGISTER_MCP}",
+        crate::mitm::base64_encode(payload.to_string().as_bytes())
+    )
+}
+
+/// Give the agents in the sandbox what they may use now: the promptscope MCP tools when the
+/// project has something to offer (containers, programs or ports on this computer), and the
+/// MCP servers and skills of the plugins that are on; take away what is gone. Tells the
+/// agents in their instructions files. Returns the files changed.
+pub fn configure_agents(
+    pc: &crate::compose::ProjectContainers,
+    plugins: &[crate::plugins::PluginEntry],
+    accounts: &[crate::accounts::Account],
+) -> Result<String> {
+    let given = crate::plugins::for_agents(&crate::settings::plugins_dir(), plugins);
+    let out = exec_agent("python3 -", agents_script(pc, &given, accounts).as_bytes())?;
     install_docker_hint(pc)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 /// What agents in the sandbox read at the start of each session (CLAUDE.md, AGENTS.md…):
 /// where things run and which tools reach the user's computer.
-pub fn agent_note(pc: &crate::compose::ProjectContainers) -> String {
+pub fn agent_note(
+    pc: &crate::compose::ProjectContainers,
+    plugins: &crate::plugins::ForAgents,
+) -> String {
+    if !pc.offers_tools() && plugins.plugins.is_empty() {
+        return String::new();
+    }
     let mut n = String::from(
         "## PromptScope sandbox\n\n\
          You run in the PromptScope sandbox, a Linux container. The project in /workspace is \
-         the user's folder on their own computer, shared with this sandbox. The `promptscope` \
-         MCP server links you to that computer; if you don't have its tools, ask the user to \
-         start a new session.\n",
+         the user's folder on their own computer, shared with this sandbox.",
     );
+    if pc.offers_tools() {
+        n.push_str(
+            " The `promptscope` MCP server links you to that computer; if you don't have its \
+             tools, ask the user to start a new session.",
+        );
+    }
+    n.push('\n');
     if !pc.host_programs.is_empty() {
         let names = crate::host::names(&pc.host_programs);
         n.push_str(&format!(
@@ -760,6 +874,50 @@ pub fn agent_note(pc: &crate::compose::ProjectContainers) -> String {
              computer. Manage it with the `promptscope` tools (`containers_status` first), not \
              with `docker`, which is not available here.\n",
         );
+    }
+    n.push_str(&plugins_note(plugins));
+    n
+}
+
+/// The plugins part of the note: their MCP servers and where their skills are.
+fn plugins_note(plugins: &crate::plugins::ForAgents) -> String {
+    if plugins.plugins.is_empty() {
+        return String::new();
+    }
+    let mut n = String::from(
+        "\n### Plugins\n\n\
+         The user installed these PromptScope plugins. Their MCP servers run on the user's \
+         computer, which holds their sign-ins: use their tools for these systems (there are no \
+         tokens in this sandbox). If a plugin's tools are missing, ask the user to start a new \
+         session.\n\n",
+    );
+    for (plugin, description) in &plugins.plugins {
+        let servers: Vec<String> = plugins
+            .servers
+            .iter()
+            .filter(|(p, _, _)| p == plugin)
+            .map(|(_, name, _)| format!("`{name}`"))
+            .collect();
+        n.push_str(&format!("- **{plugin}**"));
+        if !description.is_empty() {
+            n.push_str(&format!(": {description}"));
+        }
+        if !servers.is_empty() {
+            n.push_str(&format!(" MCP server: {}.", servers.join(", ")));
+        }
+        n.push('\n');
+    }
+    if !plugins.skills.is_empty() {
+        n.push_str(
+            "\nPlugin skills: when a skill's description fits the task, read its SKILL.md and \
+             follow it (agents that load skills by themselves already have them):\n\n",
+        );
+        for (plugin, skill) in &plugins.skills {
+            n.push_str(&format!(
+                "- `{}`: {} File: /home/agent/.promptscope/skills/{plugin}/{}/SKILL.md\n",
+                skill.name, skill.description, skill.name
+            ));
+        }
     }
     n
 }
@@ -835,10 +993,11 @@ fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
 pub fn prepare_containers(
     project_dir: &Path,
     pc: &crate::compose::ProjectContainers,
+    plugins: &[crate::plugins::PluginEntry],
     accounts: &[crate::accounts::Account],
 ) -> Vec<String> {
     let mut notes = vec![];
-    match register_mcp(pc, accounts) {
+    match configure_agents(pc, plugins, accounts) {
         Ok(files) if !files.is_empty() => notes.push(format!("PromptScope tools: updated {files}")),
         Ok(_) => {}
         Err(e) => notes.push(format!(
@@ -1167,6 +1326,11 @@ pub fn intercept_config(
         allow_own_addresses: false,
         also_listen: engine_gateway().into_iter().collect(),
         project: settings.project_dir.clone(),
+        plugins: Some(crate::plugins::Setup {
+            root: crate::settings::plugins_dir(),
+            load: std::sync::Arc::new(|| crate::settings::Settings::load().plugins),
+            secret: crate::plugins::os_secrets(),
+        }),
         containers: settings.project_dir.clone().map(|dir| {
             let project = dir.clone();
             crate::mcp::Setup {
@@ -1194,7 +1358,7 @@ mod tests {
             ..Default::default()
         });
         pc.host_ports = vec![8081];
-        let n = agent_note(&pc);
+        let n = agent_note(&pc, &Default::default());
         assert!(n.contains("Programs on the user's computer: yarn"), "{n}");
         assert!(n.contains("yarn ask the user"), "{n}");
         assert!(
@@ -1208,7 +1372,7 @@ mod tests {
             "{hint}"
         );
         pc.enabled = true;
-        assert!(agent_note(&pc).contains("Project containers"));
+        assert!(agent_note(&pc, &Default::default()).contains("Project containers"));
         assert!(docker_hint(&pc).contains("containers_status"));
     }
 
@@ -1342,11 +1506,43 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(h.join(".config/Code/User")).unwrap();
         std::fs::write(h.join(".config/Code/User/mcp.json"), "// comments\n{}").unwrap();
-        let run = |mode: &str| {
+        let on = crate::compose::ProjectContainers {
+            enabled: true,
+            ..Default::default()
+        };
+        let off = crate::compose::ProjectContainers::default();
+        let work = [crate::accounts::Account {
+            name: "Work".into(),
+            slug: "work".into(),
+        }];
+        let jira = crate::plugins::ForAgents {
+            servers: vec![(
+                "jira".into(),
+                "jira".into(),
+                crate::plugins::url("jira", "jira"),
+            )],
+            skills: vec![(
+                "jira".into(),
+                crate::plugins::Skill {
+                    name: "create-ticket".into(),
+                    description: "Make a good ticket.".into(),
+                    files: vec![
+                        (
+                            "SKILL.md".into(),
+                            b"---\nname: create-ticket\n---\nSteps".to_vec(),
+                        ),
+                        ("refs/template.md".into(), b"T".to_vec()),
+                    ],
+                },
+            )],
+            plugins: vec![("jira".into(), "Jira tickets".into())],
+        };
+        let none = crate::plugins::ForAgents::default();
+        let run = |pc: &crate::compose::ProjectContainers,
+                   plugins: &crate::plugins::ForAgents,
+                   accounts: &[crate::accounts::Account]| {
             let mut c = Command::new(python);
-            // add: with a note ("TEST") and the account "work"; remove: neither.
-            let note = if mode == "add" { "VEVTVA==" } else { "-" };
-            c.args(["-", mode, crate::mcp::URL, note, "work"])
+            c.arg("-")
                 .env("HOME", h)
                 .env("USERPROFILE", h)
                 .stdin(Stdio::piped())
@@ -1357,7 +1553,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(REGISTER_MCP.as_bytes())
+                .write_all(agents_script(pc, plugins, accounts).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
@@ -1370,7 +1566,7 @@ mod tests {
         let read_json = |p: &str| -> serde_json::Value {
             serde_json::from_str(&std::fs::read_to_string(h.join(p)).unwrap()).unwrap()
         };
-        run("add");
+        run(&on, &none, &work);
         let claude = read_json(".claude.json");
         assert_eq!(claude["theme"], "dark");
         assert_eq!(claude["mcpServers"]["other"]["type"], "stdio");
@@ -1416,13 +1612,57 @@ mod tests {
             assert!(
                 std::fs::read_to_string(h.join(note))
                     .unwrap()
-                    .contains("TEST"),
+                    .contains("PromptScope sandbox"),
                 "{note}"
             );
         }
         // Adding again changes nothing.
-        assert_eq!(run("add").trim(), "");
-        run("remove");
+        assert_eq!(run(&on, &none, &work).trim(), "");
+
+        // A plugin: its server, its skills in every agent's folder, and the note.
+        run(&on, &jira, &work);
+        let claude = read_json(".claude.json");
+        assert_eq!(claude["mcpServers"]["promptscope"]["url"], crate::mcp::URL);
+        assert_eq!(
+            claude["mcpServers"]["jira"]["url"],
+            crate::plugins::url("jira", "jira")
+        );
+        assert!(
+            std::fs::read_to_string(h.join(".codex/config.toml"))
+                .unwrap()
+                .contains("[mcp_servers.jira]")
+        );
+        for dir in [
+            ".promptscope/skills/jira/create-ticket",
+            ".claude/skills/jira-create-ticket",
+            ".codex/skills/jira-create-ticket",
+            ".gemini/skills/jira-create-ticket",
+            ".copilot/skills/jira-create-ticket",
+            ".config/opencode/skills/jira-create-ticket",
+            ".accounts/work/claude/skills/jira-create-ticket",
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(h.join(dir).join("refs/template.md")).unwrap(),
+                "T",
+                "{dir}"
+            );
+        }
+        let note = std::fs::read_to_string(h.join(".gemini/GEMINI.md")).unwrap();
+        assert!(
+            note.contains("**jira**: Jira tickets MCP server: `jira`.")
+                && note.contains("/home/agent/.promptscope/skills/jira/create-ticket/SKILL.md"),
+            "{note}"
+        );
+        assert_eq!(run(&on, &jira, &work).trim(), "");
+        // Only the plugin: the promptscope server goes, the plugin stays.
+        run(&off, &jira, &work);
+        let claude = read_json(".claude.json");
+        assert!(claude["mcpServers"].get("promptscope").is_none());
+        assert!(claude["mcpServers"].get("jira").is_some());
+        // The plugin removed: its server and skills go too.
+        run(&off, &none, &[]);
+        assert!(!h.join(".claude/skills/jira-create-ticket").exists());
+        assert!(!h.join(".promptscope/skills/jira").exists());
         let claude = read_json(".claude.json");
         assert!(claude["mcpServers"].get("promptscope").is_none());
         assert!(

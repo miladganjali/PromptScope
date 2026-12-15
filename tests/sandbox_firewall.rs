@@ -121,6 +121,7 @@ async fn start_promptscope(
     let cfg = InterceptConfig {
         also_listen: engine_gateway().into_iter().collect(),
         containers: None,
+        plugins: None,
         project: None,
         log_dir: dir.join("logs"),
         ca_dir: dir.to_path_buf(),

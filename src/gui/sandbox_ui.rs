@@ -54,6 +54,7 @@ pub(super) struct SandboxState {
     script_edit: Option<String>,
     script_note: Option<(bool, String)>,
     pub(super) containers: super::containers_ui::ContainersState,
+    pub(super) plugins: super::plugins_ui::PluginsState,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -78,6 +79,7 @@ impl Default for SandboxState {
             script_edit: None,
             script_note: None,
             containers: Default::default(),
+            plugins: Default::default(),
             tx,
             rx,
         }
@@ -180,6 +182,7 @@ impl App {
     pub(super) fn drain_sandbox(&mut self) {
         self.sandbox_clip_sync();
         self.drain_containers();
+        self.drain_plugins();
         let s = &mut self.sandbox;
         if !s.checking && s.busy.is_none() && s.checked.is_none_or(|t| t.elapsed() >= STATUS_EVERY)
         {
@@ -324,6 +327,7 @@ impl App {
         let desktop_port = self.settings.sandbox_desktop_port;
         let containers = self.settings.containers();
         let accounts = self.settings.accounts.clone();
+        let plugins = self.settings.plugins.clone();
         self.sandbox_job("Starting", move |tx| {
             sb::start(&sb::StartOptions {
                 spec: &spec,
@@ -333,7 +337,7 @@ impl App {
                 desktop_port,
                 token: &token,
             })?;
-            for line in sb::prepare_containers(&project, &containers, &accounts) {
+            for line in sb::prepare_containers(&project, &containers, &plugins, &accounts) {
                 let _ = tx.send(Msg::Line(line));
             }
             Ok(())
@@ -654,7 +658,11 @@ impl App {
                 let account = self.settings.current_account().map(|a| a.slug.clone());
                 if account.is_some() {
                     // Make the account's folders and give the agents in them the tools.
-                    let _ = sb::register_mcp(&self.settings.containers(), &self.settings.accounts);
+                    let _ = sb::configure_agents(
+                        &self.settings.containers(),
+                        &self.settings.plugins,
+                        &self.settings.accounts,
+                    );
                 }
                 self.sandbox.message = match launch_agent(&dir, &[], Some(&sb::shell_command(account.as_deref()))) {
                     Ok(_) => None,
