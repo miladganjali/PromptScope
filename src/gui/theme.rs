@@ -231,24 +231,98 @@ pub fn step(ui: &mut Ui, n: u32, title: &str, done: bool) {
     });
 }
 
-/// A row of buttons where one is chosen (filled). Returns the index clicked, if any.
+/// A tab bar: the options in one sunken strip, the chosen one tinted and outlined. Never a
+/// solid fill, so it doesn't look like an action button. Returns the index clicked, if any.
 pub fn segmented(ui: &mut Ui, options: &[&str], chosen: usize, min_width: f32) -> Option<usize> {
     let p = pal(ui);
     let mut clicked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (i, label) in options.iter().enumerate() {
-            let b = if i == chosen {
-                primary_button(&p, label)
-            } else {
-                Button::new(RichText::new(*label).strong()).corner_radius(8)
-            };
-            if ui.add(b.min_size(vec2(min_width, 30.0))).clicked() {
-                clicked = Some(i);
-            }
-        }
-    });
+    Frame::new()
+        .fill(p.code_bg)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(10)
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (i, label) in options.iter().enumerate() {
+                    let on = i == chosen;
+                    let text = RichText::new(*label).strong();
+                    let b = if on {
+                        Button::new(text.color(p.accent))
+                            .fill(mix(p.surface, p.accent, 0.18))
+                            .stroke(Stroke::new(1.0, mix(p.surface, p.accent, 0.6)))
+                    } else {
+                        Button::new(text.color(p.muted))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                    };
+                    let r = ui.add(b.corner_radius(7).min_size(vec2(min_width, 26.0)));
+                    if r.clicked() && !on {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
     clicked
+}
+
+/// One of a few options to pick from, as a card with a radio mark: `◉` and an accent outline
+/// when chosen. Looks like a choice, not like an action button.
+pub fn choice_card(
+    ui: &mut Ui,
+    chosen: bool,
+    enabled: bool,
+    title: &str,
+    line: &str,
+    width: f32,
+) -> egui::Response {
+    let p = pal(ui);
+    let (fill, stroke) = if chosen {
+        (mix(p.surface, p.accent, 0.12), Stroke::new(2.0, p.accent))
+    } else {
+        (p.surface, Stroke::new(1.0, p.border))
+    };
+    let inner = ui.allocate_ui(vec2(width, 0.0), |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(width - 24.0);
+                    ui.horizontal(|ui| {
+                        let mark = if chosen { "◉" } else { "○" };
+                        let c = if chosen { p.accent } else { p.muted };
+                        ui.label(RichText::new(mark).size(16.0).color(c));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new(title).strong().size(14.0).color(p.strong));
+                            ui.label(RichText::new(line).small().color(p.muted));
+                        });
+                    });
+                })
+        })
+    });
+    let rect = inner.response.rect;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let r = ui.interact(rect, ui.scope_id().with(("choice", title)), sense);
+    if enabled && r.hovered() {
+        if !chosen {
+            ui.painter().rect_stroke(
+                rect,
+                10,
+                Stroke::new(1.0, mix(p.border, p.accent, 0.6)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    r
 }
 
 /// The main call to action: solid accent fill.

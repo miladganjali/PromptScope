@@ -849,6 +849,7 @@ impl App {
             ui.label(RichText::new(format!("Note: {n}")).small().weak());
         }
         ui.add_space(8.0);
+        self.terminal_picker(ui);
         let can_launch = self.running.is_some() && self.settings.project_dir.is_some();
         let resp = ui.add_enabled(
             can_launch,
@@ -864,10 +865,14 @@ impl App {
             && let Some(dir) = &self.settings.project_dir
         {
             self.message = Some(
-                match p
-                    .prepare_account()
-                    .and_then(|()| launch_agent(dir, &p.setup.env, p.setup.command.as_deref()))
-                {
+                match p.prepare_account().and_then(|()| {
+                    launch_agent(
+                        dir,
+                        &p.setup.env,
+                        p.setup.command.as_deref(),
+                        self.settings.terminal.as_deref(),
+                    )
+                }) {
                     Ok(term) => (false, format!("Opened {term} in {}", dir.display())),
                     Err(e) => (true, format!("{e:#}")),
                 },
@@ -1348,6 +1353,38 @@ fn empty_state(ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, title: &st
 }
 
 /// Read-only, selectable monospace text in a framed box, with a Copy button.
+impl App {
+    /// "Opens in: [terminal]", on Windows, where the user picks the terminal to open.
+    pub(super) fn terminal_picker(&mut self, ui: &mut egui::Ui) {
+        use crate::launch::Terminal;
+        let found = Terminal::available();
+        if found.is_empty() {
+            return;
+        }
+        let current = self
+            .settings
+            .terminal
+            .as_deref()
+            .and_then(Terminal::from_id)
+            .filter(|t| found.contains(t))
+            .unwrap_or(Terminal::PowerShell);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Opens in").small().color(pal(ui).muted));
+            egui::ComboBox::from_id_salt(("terminal", ui.scope_id()))
+                .selected_text(current.label())
+                .show_ui(ui, |ui| {
+                    for t in found {
+                        if ui.selectable_label(*t == current, t.label()).clicked() && *t != current
+                        {
+                            self.settings.terminal = Some(t.id().to_string());
+                            self.save();
+                        }
+                    }
+                });
+        });
+    }
+}
+
 pub(crate) fn code_box(ui: &mut egui::Ui, text: &str, id: &str) {
     let p = pal(ui);
     ui.push_id(id, |ui| {

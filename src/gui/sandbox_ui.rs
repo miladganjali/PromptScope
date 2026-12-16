@@ -435,40 +435,8 @@ impl App {
                     ),
                 };
                 let chosen = kind == k;
-                let mut text = egui::text::LayoutJob::default();
-                let (title_color, line_color) = if chosen {
-                    (p.on_accent, p.on_accent)
-                } else {
-                    (p.strong, p.muted)
-                };
-                text.append(
-                    &format!("{icon}  {}\n", k.label()),
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::proportional(14.0),
-                        color: title_color,
-                        ..Default::default()
-                    },
-                );
-                text.append(
-                    line,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::proportional(11.0),
-                        color: line_color,
-                        ..Default::default()
-                    },
-                );
-                let button = egui::Button::new(text)
-                    .min_size(egui::vec2(w, 50.0))
-                    .corner_radius(8);
-                let button = if chosen {
-                    button.fill(p.accent).stroke(egui::Stroke::NONE)
-                } else {
-                    button.stroke(egui::Stroke::new(1.0, p.accent))
-                };
-                let resp = ui
-                    .add_enabled(can_switch, button)
+                let title = format!("{icon}  {}", k.label());
+                let resp = theme::choice_card(ui, chosen, can_switch, &title, line, w)
                     .on_hover_text(hint)
                     .on_disabled_hover_text("Stop the sandbox to switch. Nothing is deleted.");
                 if resp.clicked() && !chosen {
@@ -623,6 +591,7 @@ impl App {
         }
         // Which sign-in Claude Code and Codex use in the terminal opened below.
         self.account_picker(ui, "sandbox", true);
+        self.terminal_picker(ui);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let desktop = kind == sb::SandboxKind::Desktop;
@@ -664,7 +633,12 @@ impl App {
                         &self.settings.accounts,
                     );
                 }
-                self.sandbox.message = match launch_agent(&dir, &[], Some(&sb::shell_command(account.as_deref()))) {
+                self.sandbox.message = match launch_agent(
+                    &dir,
+                    &[],
+                    Some(&sb::shell_command(account.as_deref())),
+                    self.settings.terminal.as_deref(),
+                ) {
                     Ok(_) => None,
                     Err(e) => Some((true, format!("{e:#}"))),
                 };

@@ -229,6 +229,10 @@ pub struct RunArgs {
     /// Also open a terminal in the project folder with the agent ready to go.
     #[arg(long)]
     pub launch: bool,
+    /// Terminal to open on Windows: powershell, pwsh, cmd, git-bash or wt (Windows Terminal).
+    /// Remembered for next time.
+    #[arg(long, value_parser = ["powershell", "pwsh", "cmd", "git-bash", "wt"])]
+    pub terminal: Option<String>,
     /// Ask the setup questions again.
     #[arg(long)]
     pub force: bool,
@@ -588,6 +592,9 @@ fn apply_args(settings: &mut Settings, a: &RunArgs) {
     if let Some(v) = &a.provider {
         settings.provider_id = Some(v.clone());
     }
+    if let Some(v) = &a.terminal {
+        settings.terminal = Some(v.clone());
+    }
     if let Some(v) = &a.region {
         settings.values.insert("region".into(), v.clone());
     }
@@ -662,7 +669,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         {
             settings.save()?;
         }
-    } else if given {
+    } else if given || args.terminal.is_some() {
         settings.save()?;
     }
     let p = plan(&settings, &env)?;
@@ -717,7 +724,12 @@ pub fn run(args: RunArgs) -> Result<()> {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
-        match launch_agent(&dir, &p.setup.env, p.setup.command.as_deref()) {
+        match launch_agent(
+            &dir,
+            &p.setup.env,
+            p.setup.command.as_deref(),
+            settings.terminal.as_deref(),
+        ) {
             Ok(term) => lines.push(format!("Opened {term} in {}.", dir.display())),
             Err(e) => lines.push(format!("Could not open a terminal: {e:#}")),
         }

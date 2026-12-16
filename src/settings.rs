@@ -37,6 +37,8 @@ pub struct Settings {
     pub build_script: String,
     /// Send everything copied on this computer to the sandbox's clipboard (off: only on a click).
     pub clipboard_auto_sync: bool,
+    /// The terminal "Open terminal" uses on Windows (`launch::Terminal::id`). None: PowerShell.
+    pub terminal: Option<String>,
     /// Project containers (Docker Compose) that sandbox agents may manage, per project folder.
     pub containers: crate::compose::PerProject,
     /// The window shows the sandbox steps (the default) or those for an agent on this
@@ -70,6 +72,7 @@ impl Default for Settings {
             sandbox_kind: None,
             build_script: String::new(),
             clipboard_auto_sync: false,
+            terminal: None,
             containers: Default::default(),
             run_in_sandbox: true,
             prices: vec![],
