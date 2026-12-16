@@ -190,6 +190,8 @@ pub enum ContainersCmd {
         #[arg(long)]
         off: bool,
     },
+    /// Choose the compose profiles to turn on, e.g. `profiles dev test`. No names: none.
+    Profiles { names: Vec<String> },
     /// Let the agent run commands in a service (`--deny` takes that away again).
     Allow {
         service: String,
@@ -1000,6 +1002,29 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 }
             );
         }
+        ContainersCmd::Profiles { names } => {
+            pc.profiles = names;
+            settings.set_containers(pc.clone());
+            settings.save()?;
+            let r = crate::compose::report(&dir, &pc)?;
+            println!(
+                "Profiles: {}. Services: {}.",
+                if pc.profiles.is_empty() {
+                    "none".into()
+                } else {
+                    pc.profiles.join(", ")
+                },
+                r.services.join(", ")
+            );
+            if !r.profiles.is_empty() {
+                println!("Profiles in the compose files: {}", r.profiles.join(", "));
+            }
+            if !r.approved {
+                println!(
+                    "Approve it so the agent can start it: promptscope sandbox containers approve"
+                );
+            }
+        }
         ContainersCmd::Allow { service, deny } => {
             pc.exec_services.retain(|s| s != &service);
             if !deny {
@@ -1015,6 +1040,17 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
         ContainersCmd::Check | ContainersCmd::Approve => {
             let r = crate::compose::report(&dir, &pc)?;
             println!("Project `{}`: {}", r.name, r.services.join(", "));
+            if !r.profiles.is_empty() {
+                println!(
+                    "Profiles: {} (on: {}). Choose with `promptscope sandbox containers profiles <names>`.",
+                    r.profiles.join(", "),
+                    if pc.profiles.is_empty() {
+                        "none".into()
+                    } else {
+                        pc.profiles.join(", ")
+                    }
+                );
+            }
             for x in &r.checked.risky {
                 if pc.strict {
                     println!("  ✗ refused: {x}");

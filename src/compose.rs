@@ -63,6 +63,9 @@ pub struct ProjectContainers {
     pub enabled: bool,
     /// Compose files, relative to the project folder. Empty: the first of `DEFAULT_FILES`.
     pub files: Vec<String>,
+    /// Compose profiles to turn on (`--profile`). Services with a profile are left out
+    /// unless one of theirs is chosen. Empty: none, or what `COMPOSE_PROFILES` says.
+    pub profiles: Vec<String>,
     /// Services the agent may run commands in (`exec`).
     pub exec_services: Vec<String>,
     /// Connect the sandbox to the stack's networks, so services are reached by name.
@@ -114,6 +117,7 @@ impl Default for ProjectContainers {
         Self {
             enabled: false,
             files: vec![],
+            profiles: vec![],
             exec_services: vec![],
             join_network: true,
             approved: None,
@@ -129,6 +133,8 @@ impl Default for ProjectContainers {
 pub struct Project {
     pub dir: PathBuf,
     pub files: Vec<PathBuf>,
+    /// Profiles passed with `--profile`.
+    pub profiles: Vec<String>,
 }
 
 impl Project {
@@ -165,6 +171,7 @@ impl Project {
         Ok(Self {
             dir: dir.to_path_buf(),
             files,
+            profiles: pc.profiles.clone(),
         })
     }
 
@@ -176,6 +183,9 @@ impl Project {
         c.arg("compose");
         for f in &self.files {
             c.arg("-f").arg(f);
+        }
+        for p in &self.profiles {
+            c.arg("--profile").arg(p);
         }
         let workdir = self
             .files
@@ -194,6 +204,15 @@ impl Project {
 
     /// The resolved configuration, as `docker compose config` prints it. Env files are not
     /// read into it, so where they come from can be checked.
+    /// Every profile the compose files name, whichever are chosen.
+    pub fn all_profiles(&self) -> Result<Vec<String>> {
+        let all = Project {
+            profiles: vec!["*".into()],
+            ..self.clone()
+        };
+        Ok(all.config()?.profiles())
+    }
+
     pub fn config(&self) -> Result<Config> {
         // Only stdout holds the configuration; warnings go to stderr. It is read whole: a
         // big stack's configuration is longer than a tool result may be.
@@ -239,6 +258,19 @@ impl Config {
 
     pub fn name(&self) -> String {
         self.value["name"].as_str().unwrap_or("").to_string()
+    }
+
+    /// The profiles the services name, sorted.
+    pub fn profiles(&self) -> Vec<String> {
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        if let Some(services) = self.value["services"].as_object() {
+            for s in services.values() {
+                if let Some(p) = s["profiles"].as_array() {
+                    out.extend(p.iter().filter_map(Value::as_str).map(String::from));
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     pub fn services(&self) -> Vec<String> {
@@ -702,12 +734,21 @@ pub struct Report {
     /// Changes since the last approval (empty when approved or never approved).
     pub changes: Vec<String>,
     pub config: Config,
+    /// Every profile the compose files name, chosen or not.
+    pub profiles: Vec<String>,
 }
 
 /// Read, check and compare the project's configuration.
 pub fn report(project_dir: &Path, pc: &ProjectContainers) -> Result<Report> {
     let project = Project::new(project_dir, pc)?;
     let config = project.config()?;
+    // A Compose too old for `--profile "*"` only shows the chosen ones.
+    let mut profiles = project.all_profiles().unwrap_or_else(|_| config.profiles());
+    for p in &pc.profiles {
+        if !profiles.contains(p) {
+            profiles.push(p.clone());
+        }
+    }
     let hash = config.hash();
     let approved = pc.approved.as_deref() == Some(hash.as_str());
     let changes = if approved {
@@ -735,6 +776,7 @@ pub fn report(project_dir: &Path, pc: &ProjectContainers) -> Result<Report> {
         approved,
         changes,
         config,
+        profiles,
     })
 }
 
@@ -889,6 +931,32 @@ mod tests {
 
     fn cfg(service: Value) -> Config {
         Config::new(json!({"name": "shop", "services": {"api": service}}))
+    }
+
+    #[test]
+    fn chosen_profiles_reach_every_compose_command() {
+        let c = Config::new(json!({"services": {
+            "db": {},
+            "api": {"profiles": ["dev"]},
+            "e2e": {"profiles": ["test", "dev"]},
+        }}));
+        assert_eq!(c.profiles(), ["dev", "test"]);
+        let project = Project {
+            dir: dir(),
+            files: vec![dir().join("compose.yaml")],
+            profiles: vec!["dev".into(), "test".into()],
+        };
+        let args: Vec<String> = project
+            .command(&["up", "-d"])
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "up").unwrap();
+        assert_eq!(
+            &args[at - 4..at],
+            ["--profile", "dev", "--profile", "test"],
+            "{args:?}"
+        );
     }
 
     #[test]

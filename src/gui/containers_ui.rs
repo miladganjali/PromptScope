@@ -263,6 +263,25 @@ impl App {
                         });
                     });
 
+                    // Profiles: services with one are left out unless it is chosen.
+                    if !r.profiles.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Profiles:").color(p.muted))
+                                .on_hover_text("Compose leaves out services that have a profile, unless that profile is turned on. Choose the ones the agent should use. A change needs a new approval.");
+                            for name in &r.profiles {
+                                let mut on = pc.profiles.contains(name);
+                                if ui.checkbox(&mut on, name).changed() {
+                                    pc.profiles.retain(|x| x != name);
+                                    if on {
+                                        pc.profiles.push(name.clone());
+                                    }
+                                    changed = true;
+                                    self.sandbox.containers.report = None;
+                                }
+                            }
+                        });
+                    }
+
                     // Whether the agent may start it: the one thing to act on.
                     let refused = pc.strict && !r.checked.risky.is_empty();
                     if refused {

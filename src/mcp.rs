@@ -609,9 +609,11 @@ impl Server {
                 // Run exactly what was checked: the resolved configuration, not the files,
                 // which may change in between.
                 let resolved = resolved_file(dir, &cfg).map_err(|e| format!("{e:#}"))?;
+                // Services keep their `profiles` in it, so the same ones are turned on.
                 let pinned = Project {
                     dir: dir.clone(),
                     files: vec![resolved],
+                    profiles: pc.profiles.clone(),
                 };
                 let mut out = String::new();
                 let refs: Vec<&str> = services.iter().map(String::as_str).collect();
