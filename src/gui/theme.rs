@@ -236,6 +236,12 @@ pub fn step(ui: &mut Ui, n: u32, title: &str, done: bool) {
 pub fn segmented(ui: &mut Ui, options: &[&str], chosen: usize, min_width: f32) -> Option<usize> {
     let p = pal(ui);
     let mut clicked = None;
+    // The strip adds 3 px of margin and 1 px of border on each side, and 2 px between tabs:
+    // the tabs shrink so the whole never asks for more than the panel has (a side panel
+    // would grow to fit it, a little more every frame).
+    let n = options.len().max(1) as f32;
+    let fits = (ui.available_width() - 8.0 - 2.0 * (n - 1.0)) / n;
+    let min_width = min_width.min(fits.max(0.0));
     Frame::new()
         .fill(p.code_bg)
         .stroke(Stroke::new(1.0, p.border))
@@ -277,10 +283,11 @@ pub fn choice_card(
     width: f32,
 ) -> egui::Response {
     let p = pal(ui);
+    // The same border width either way, so both cards have the same size.
     let (fill, stroke) = if chosen {
         (mix(p.surface, p.accent, 0.12), Stroke::new(2.0, p.accent))
     } else {
-        (p.surface, Stroke::new(1.0, p.border))
+        (p.surface, Stroke::new(2.0, p.border))
     };
     let inner = ui.allocate_ui(vec2(width, 0.0), |ui| {
         ui.add_enabled_ui(enabled, |ui| {
@@ -290,7 +297,8 @@ pub fn choice_card(
                 .corner_radius(10)
                 .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
-                    ui.set_width(width - 24.0);
+                    // Less the margins (12 + 12) and the border (2 + 2): never wider than `width`.
+                    ui.set_width((width - 28.0).max(0.0));
                     ui.horizontal(|ui| {
                         let mark = if chosen { "◉" } else { "○" };
                         let c = if chosen { p.accent } else { p.muted };
@@ -440,5 +448,47 @@ mod tests {
             }
             assert!(contrast(p.on_accent, p.accent) >= 4.5);
         }
+    }
+}
+
+#[cfg(test)]
+mod width_tests {
+    use super::*;
+
+    /// The width the widgets take in a 400 px wide area, over a few frames: it must stay
+    /// inside, or a side panel holding them grows every frame.
+    fn width_taken(draw: impl Fn(&mut Ui)) -> f32 {
+        let ctx = egui::Context::default();
+        let mut taken = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let r = ui.scope(|ui| draw(ui)).response;
+                taken = r.rect.width();
+            });
+            out.textures_delta.clear();
+        }
+        taken
+    }
+
+    #[test]
+    fn tabs_and_cards_stay_inside_their_width() {
+        let tabs = width_taken(|ui| {
+            let w = (ui.available_width() - 4.0) / 2.0;
+            segmented(ui, &["In the sandbox", "On this computer"], 0, w);
+        });
+        assert!(tabs <= 400.0, "tabs took {tabs}");
+        let cards = width_taken(|ui| {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 8.0) / 2.0;
+                choice_card(ui, true, true, "Terminal only", "CLI agents in a terminal", w);
+                choice_card(ui, false, true, "Full desktop", "Linux desktop with VS Code", w);
+            });
+        });
+        assert!(cards <= 400.0, "cards took {cards}");
     }
 }
