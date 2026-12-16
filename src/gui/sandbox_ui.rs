@@ -668,7 +668,7 @@ impl App {
                 self.sandbox.message = Some((true, format!("{e:#}")));
             }
             let terminal = if desktop {
-                egui::Button::new("Open terminal")
+                theme::secondary_button("Open terminal")
             } else {
                 primary_button(&p, "Open terminal")
             };
@@ -704,14 +704,14 @@ impl App {
             let w = (ui.available_width() - 8.0) / 2.0;
             let free = !busy && !self.sandbox.clip_busy;
             if ui
-                .add_enabled(free, egui::Button::new("Send my clipboard").min_size(egui::vec2(w, 30.0)))
+                .add_enabled(free, theme::secondary_button("Send my clipboard").min_size(egui::vec2(w, 30.0)))
                 .on_hover_text("Put the text or screenshot you copied here on the sandbox's clipboard, then press Ctrl+V in the sandbox (Claude Code takes pictures too). Pictures are also saved in ~/Pictures/Clipboard there.")
                 .clicked()
             {
                 self.sandbox_clip(true);
             }
             if ui
-                .add_enabled(free, egui::Button::new("Get its clipboard").min_size(egui::vec2(w, 30.0)))
+                .add_enabled(free, theme::secondary_button("Get its clipboard").min_size(egui::vec2(w, 30.0)))
                 .on_hover_text("Copy what is on the sandbox's clipboard (text or a picture) to this computer.")
                 .clicked()
             {

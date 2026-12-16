@@ -240,9 +240,8 @@ impl App {
         theme::more_row(ui, "Plugins", &summary, color, &mut open, |ui| {
             ui.label(
                 RichText::new(
-                    "A plugin adds MCP servers and skills to every agent in the sandbox, for example Jira. \
-                     Its servers run on this computer, with your internet and VPN, so its tokens never enter \
-                     the sandbox. Install only plugins you trust.",
+                    "Adds tools such as Jira to every agent. Plugins run on this computer, so their \
+                     tokens stay here. Install only plugins you trust.",
                 )
                 .small()
                 .color(p.muted),

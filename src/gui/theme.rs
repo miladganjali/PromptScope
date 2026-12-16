@@ -395,18 +395,27 @@ pub fn choice_cards(
 
 /// The main call to action: solid accent fill.
 pub fn primary_button(p: &Palette, text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_owned()).strong().color(p.on_accent))
-        .fill(p.accent)
-        .stroke(Stroke::NONE)
-        .corner_radius(8)
+    // The spacers centre the label when the button is wider than it.
+    Button::new((
+        egui::Atom::grow(),
+        RichText::new(text.to_owned()).strong().color(p.on_accent),
+        egui::Atom::grow(),
+    ))
+    .fill(p.accent)
+    .stroke(Stroke::NONE)
+    .corner_radius(8)
 }
 
 /// A destructive or stopping action: red outline, no fill.
 pub fn danger_button(p: &Palette, text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_owned()).strong().color(p.error))
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.error))
-        .corner_radius(8)
+    Button::new((
+        egui::Atom::grow(),
+        RichText::new(text.to_owned()).strong().color(p.error),
+        egui::Atom::grow(),
+    ))
+    .fill(p.surface)
+    .stroke(Stroke::new(1.0, p.error))
+    .corner_radius(8)
 }
 
 /// A quiet row that opens to show more: a chevron, the title, and a short `status` on the
@@ -458,13 +467,22 @@ pub fn more_row(
     } else {
         rect.top() + 17.0
     };
-    painter.text(
-        egui::pos2(rect.left() + S2, title_y),
-        egui::Align2::LEFT_CENTER,
-        if *open { "⏷" } else { "⏵" },
-        FontId::new(13.0, FontFamily::Proportional),
-        p.muted,
-    );
+    // A drawn chevron: the fonts have no arrow glyph.
+    let c = egui::pos2(rect.left() + S2 + 5.0, title_y);
+    let pts = if *open {
+        vec![
+            c + vec2(-4.0, -2.0),
+            c + vec2(4.0, -2.0),
+            c + vec2(0.0, 3.0),
+        ]
+    } else {
+        vec![
+            c + vec2(-2.0, -4.0),
+            c + vec2(3.0, 0.0),
+            c + vec2(-2.0, 4.0),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, p.muted, Stroke::NONE));
     painter.galley(
         egui::pos2(rect.left() + left, title_y - title_g.size().y / 2.0),
         title_g,
@@ -489,6 +507,11 @@ pub fn more_row(
         ui.indent(("more-row", title), |ui| add(ui));
         ui.add_space(S2);
     }
+}
+
+/// Any other action: the outlined neutral look, label centred when the button is wide.
+pub fn secondary_button(text: &str) -> Button<'static> {
+    Button::new((egui::Atom::grow(), text.to_owned(), egui::Atom::grow()))
 }
 
 /// A small rounded pill with a tinted fill.

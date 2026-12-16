@@ -921,7 +921,7 @@ impl App {
                     }
                 }
                 None => {
-                    badge(ui, format!("{n} captured"), p.accent);
+                    badge(ui, format!("{n} captured"), p.muted);
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping")
                         .on_hover_text("Token counts and other calls that are not logged");
@@ -947,11 +947,11 @@ impl App {
 
         // Fixed columns; the path takes the rest. The heading stays put above the list.
         const COLS: [(&str, f32); 6] = [
-            ("TIME", 78.0),
-            ("FROM", 112.0),
-            ("MODEL", 220.0),
-            ("STATUS", 62.0),
-            ("DURATION", 84.0),
+            ("Time", 78.0),
+            ("From", 112.0),
+            ("Model", 220.0),
+            ("Status", 62.0),
+            ("Duration", 84.0),
             ("Tokens in → out", 150.0),
         ];
         let row_h = 26.0;
@@ -976,7 +976,7 @@ impl App {
         };
         let (head, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
-        let names: Vec<&str> = COLS.iter().map(|(n, _)| *n).chain(["PATH"]).collect();
+        let names: Vec<&str> = COLS.iter().map(|(n, _)| *n).chain(["Path"]).collect();
         for (cell, name) in cells(head).into_iter().zip(names) {
             ui.painter_at(cell).text(
                 cell.left_center(),
@@ -1100,7 +1100,7 @@ impl App {
                             };
                             text(c[0], local_time(m.started_at), &mono, p.text);
                             let (from, from_color) = if m.agent == "sandbox" {
-                                ("Sandbox".to_string(), p.teal)
+                                ("Sandbox".to_string(), p.text)
                             } else {
                                 (
                                     find_agent(&m.agent)
@@ -1122,7 +1122,7 @@ impl App {
                                 c[2],
                                 m.model.clone().unwrap_or_else(|| "?".into()),
                                 &font,
-                                p.accent,
+                                p.strong,
                             );
                             // Status as a small pill.
                             let color = theme::status_color(&p, m.status);

@@ -667,8 +667,8 @@ fn project_ui(
 const COLS: [(&str, f32); 10] = [
     ("STARTED", 104.0),
     ("LENGTH", 66.0),
-    ("FROM", 76.0),
-    ("MODEL", 200.0),
+    ("From", 76.0),
+    ("Model", 200.0),
     ("CALLS", 48.0),
     ("INPUT", 62.0),
     ("C. WRITE", 72.0),

@@ -71,10 +71,8 @@ impl App {
             |ui| {
                 ui.label(
                 RichText::new(
-                    "Agents in the sandbox may run these programs on this computer, in the project \
-                     folder, with your rights: faster than the sandbox for installs and builds, but \
-                     not sandboxed. What they run (package.json scripts, build files) is in the \
-                     project, which the agent can edit, so read what a run will do before you allow it.",
+                    "Agents may run these here, in the project folder, with your rights. Faster for \
+                     installs and builds, but not sandboxed: check what a run does before you allow it.",
                 )
                 .small()
                 .color(p.muted),
@@ -199,7 +197,7 @@ impl App {
                 ui.label(RichText::new("Other ports the sandbox may open").strong());
                 ui.label(
                 RichText::new(
-                    "A dev server an agent starts with these programs is open to the sandbox by itself while it runs. List here the ports of other servers on this computer that agents may open, at http://host.docker.internal:<port>. Any program listening on such a port is reachable from the sandbox.",
+                    "Servers on this computer the agents may reach, at host.docker.internal:<port>. Dev servers the programs above start are reachable by themselves.",
                 )
                 .small()
                 .color(p.muted),

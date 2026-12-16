@@ -214,8 +214,8 @@ impl App {
             if !pc.enabled {
                 ui.label(
                     RichText::new(
-                        "Agents in the sandbox could then see, start, rebuild and read the logs of this project's \
-                         compose stack, which runs on this computer's Docker. They get no Docker access beyond that.",
+                        "Agents could then start, rebuild and read the logs of this project's compose \
+                         stack. Nothing else in Docker.",
                     )
                     .small()
                     .color(p.muted),
