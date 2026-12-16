@@ -216,13 +216,34 @@ impl App {
             }
             (t, cost)
         });
-        ui.horizontal(|ui| {
+        // The choices on one line (wrapping when narrow), the totals on their own: the two
+        // never share a row, so they can't overlap.
+        ui.horizontal_wrapped(|ui| {
             self.tabs_ui(ui);
-            ui.add_space(10.0);
+            ui.add_space(theme::S2);
             if let Some(i) = theme::segmented(ui, &PERIODS, self.usage.period, 64.0) {
                 self.usage.period = i;
             }
             self.account_filter_ui(ui);
+        });
+        ui.add_space(theme::S2);
+        ui.horizontal(|ui| {
+            match total {
+                Some((t, cost)) => {
+                    ui.label(RichText::new(money(cost)).size(22.0).strong().color(p.strong))
+                        .on_hover_text("For every project in this period");
+                    ui.label(
+                        RichText::new(format!("at API price · {} tokens", count(t.total())))
+                            .color(p.muted),
+                    );
+                }
+                None => {
+                    ui.label(RichText::new("Adding up…").color(p.muted));
+                }
+            }
+            if self.usage.pending.is_some() {
+                ui.spinner();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Prices…")
@@ -232,23 +253,14 @@ impl App {
                     self.show_settings = true;
                     self.show_prices = true;
                 }
-                if let Some((t, cost)) = total {
-                    badge(ui, format!("{} tokens", count(t.total())), p.muted);
-                    badge(ui, format!("{} at API price", money(cost)), p.accent)
-                        .on_hover_text("For every project in this period");
-                }
-                if self.usage.pending.is_some() {
-                    ui.spinner();
-                }
             });
         });
-        ui.label(
-            RichText::new(format!(
-                "Cost is what these tokens would cost at the provider's API list price ({}). A subscription such as Claude Pro is billed differently.",
+        theme::hint(
+            ui,
+            &format!(
+                "What these tokens would cost at the provider's list price ({}). A subscription such as Claude Pro is billed differently.",
                 prices::AS_OF
-            ))
-            .small()
-            .color(p.muted),
+            ),
         );
         ui.add_space(6.0);
 
