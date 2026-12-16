@@ -1,4 +1,8 @@
-//! The PromptScope look: navy surfaces with cyan/teal accents, matching the docs site and icon.
+//! The PromptScope look: calm navy (or light grey) surfaces, mostly neutral, with one cyan
+//! accent kept for the main action, focus, links and what is chosen.
+//!
+//! One system: the spacing scale below, readable type (nothing under 13 px, sentence case),
+//! one filled button per view, every other button outlined, one radius family.
 
 use eframe::egui::{
     self, Button, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect,
@@ -23,6 +27,14 @@ pub struct Palette {
     pub error: Color32,
     pub slate: Color32,
 }
+
+/// The spacing scale: every gap and margin is one of these.
+pub const S1: f32 = 4.0;
+pub const S2: f32 = 8.0;
+pub const S3: f32 = 12.0;
+pub const S4: f32 = 16.0;
+/// The height of the large buttons that start or stop something.
+pub const BUTTON_H: f32 = 36.0;
 
 const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -87,7 +99,7 @@ fn style(dark: bool) -> Style {
     v.panel_fill = p.bg;
     v.window_fill = p.surface;
     v.window_stroke = Stroke::new(1.0, p.border);
-    v.window_corner_radius = CornerRadius::same(10);
+    v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = r8;
     v.extreme_bg_color = p.code_bg;
     v.faint_bg_color = mix(p.surface, p.accent, 0.035);
@@ -97,7 +109,8 @@ fn style(dark: bool) -> Style {
     v.error_fg_color = p.error;
     v.weak_text_color = Some(p.muted);
     v.selection.bg_fill = mix(p.surface, p.accent, if dark { 0.28 } else { 0.18 });
-    v.selection.stroke = Stroke::new(1.0, p.strong);
+    // A focused text field gets the same 2 px accent ring.
+    v.selection.stroke = Stroke::new(2.0, p.accent);
     v.interact_cursor = Some(CursorIcon::PointingHand);
     v.slider_trailing_fill = true;
 
@@ -108,30 +121,31 @@ fn style(dark: bool) -> Style {
     w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     w.noninteractive.corner_radius = r8;
 
-    w.inactive.bg_fill = p.raised;
-    w.inactive.weak_bg_fill = p.raised;
-    w.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    w.inactive.bg_fill = p.surface;
+    w.inactive.weak_bg_fill = p.surface;
+    w.inactive.bg_stroke = Stroke::new(1.0, mix(p.border, p.muted, 0.35));
     w.inactive.fg_stroke = Stroke::new(1.0, p.text);
     w.inactive.corner_radius = r8;
 
-    let hover = mix(p.raised, p.accent, 0.12);
+    let hover = mix(p.surface, p.text, 0.06);
     w.hovered.bg_fill = hover;
     w.hovered.weak_bg_fill = hover;
-    w.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-    w.hovered.fg_stroke = Stroke::new(1.5, p.strong);
+    w.hovered.bg_stroke = Stroke::new(1.0, p.muted);
+    w.hovered.fg_stroke = Stroke::new(1.0, p.strong);
     w.hovered.corner_radius = r8;
     w.hovered.expansion = 0.0;
 
-    let press = mix(p.raised, p.accent, 0.24);
+    // Also the keyboard focus: a 2 px accent ring.
+    let press = mix(p.surface, p.text, 0.10);
     w.active.bg_fill = press;
     w.active.weak_bg_fill = press;
-    w.active.bg_stroke = Stroke::new(1.0, p.accent);
-    w.active.fg_stroke = Stroke::new(2.0, p.strong);
+    w.active.bg_stroke = Stroke::new(2.0, p.accent);
+    w.active.fg_stroke = Stroke::new(1.0, p.strong);
     w.active.corner_radius = r8;
 
     w.open.bg_fill = p.surface;
     w.open.weak_bg_fill = hover;
-    w.open.bg_stroke = Stroke::new(1.0, p.accent);
+    w.open.bg_stroke = Stroke::new(1.0, p.muted);
     w.open.fg_stroke = Stroke::new(1.0, p.strong);
     w.open.corner_radius = r8;
 
@@ -139,19 +153,20 @@ fn style(dark: bool) -> Style {
         visuals: v,
         ..Style::default()
     };
-    s.spacing.item_spacing = vec2(8.0, 7.0);
-    s.spacing.button_padding = vec2(10.0, 4.0);
-    s.spacing.interact_size.y = 24.0;
+    s.spacing.item_spacing = vec2(S2, S2);
+    s.spacing.button_padding = vec2(S3, 5.0);
+    s.spacing.interact_size.y = 28.0;
+    s.spacing.icon_width = 16.0;
     s.spacing.menu_margin = Margin::same(8);
     s.text_styles = [
         (
             TextStyle::Heading,
             FontId::new(20.0, FontFamily::Proportional),
         ),
-        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
         (
             TextStyle::Button,
-            FontId::new(14.0, FontFamily::Proportional),
+            FontId::new(15.0, FontFamily::Proportional),
         ),
         (
             TextStyle::Monospace,
@@ -159,7 +174,7 @@ fn style(dark: bool) -> Style {
         ),
         (
             TextStyle::Small,
-            FontId::new(11.5, FontFamily::Proportional),
+            FontId::new(13.0, FontFamily::Proportional),
         ),
     ]
     .into();
@@ -188,19 +203,20 @@ pub fn card_frame(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(10)
-        .inner_margin(14)
+        .corner_radius(12)
+        .inner_margin(S4 as i8)
 }
 
-/// Small uppercase accent label above a group, like the docs sidebar headings.
+/// The heading of a card: plain, in sentence case.
 pub fn section_title(ui: &mut Ui, text: &str) {
     let p = pal(ui);
-    ui.label(
-        RichText::new(text.to_uppercase())
-            .size(12.0)
-            .strong()
-            .color(p.accent),
-    );
+    ui.label(RichText::new(text).size(16.0).strong().color(p.strong));
+}
+
+/// One line of help under a heading or control: muted, 13 px, wrapping.
+pub fn hint(ui: &mut Ui, text: &str) {
+    let p = pal(ui);
+    ui.add(egui::Label::new(RichText::new(text).small().color(p.muted)).wrap());
 }
 
 /// A numbered step heading: a small circle with the number (a tick once `done`), then the
@@ -208,14 +224,18 @@ pub fn section_title(ui: &mut Ui, text: &str) {
 pub fn step(ui: &mut Ui, n: u32, title: &str, done: bool) {
     let p = pal(ui);
     ui.horizontal(|ui| {
-        let d = 20.0;
+        let d = 22.0;
         let (rect, _) = ui.allocate_exact_size(vec2(d, d), egui::Sense::hover());
         let (fill, fg) = if done {
             (p.success, p.on_accent)
         } else {
-            (mix(p.surface, p.accent, 0.22), p.accent)
+            (p.raised, p.muted)
         };
         ui.painter().circle_filled(rect.center(), d / 2.0, fill);
+        if !done {
+            ui.painter()
+                .circle_stroke(rect.center(), d / 2.0 - 0.5, Stroke::new(1.0, p.border));
+        }
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -224,10 +244,10 @@ pub fn step(ui: &mut Ui, n: u32, title: &str, done: bool) {
             } else {
                 n.to_string()
             },
-            FontId::new(12.0, FontFamily::Proportional),
+            FontId::new(13.0, FontFamily::Proportional),
             fg,
         );
-        ui.label(RichText::new(title).strong().color(p.strong));
+        ui.label(RichText::new(title).size(15.0).strong().color(p.strong));
     });
 }
 
@@ -262,7 +282,7 @@ pub fn segmented(ui: &mut Ui, options: &[&str], chosen: usize, min_width: f32) -
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
                     };
-                    let r = ui.add(b.corner_radius(7).min_size(vec2(min_width, 26.0)));
+                    let r = ui.add(b.corner_radius(7).min_size(vec2(min_width, 28.0)));
                     if r.clicked() && !on {
                         clicked = Some(i);
                     }
@@ -308,7 +328,7 @@ pub fn choice_card(
                             ui.label(RichText::new(mark).size(16.0).color(c));
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                ui.label(RichText::new(title).strong().size(14.0).color(p.strong));
+                                ui.label(RichText::new(title).strong().size(15.0).color(p.strong));
                                 ui.label(RichText::new(line).small().color(p.muted));
                             });
                         })
@@ -381,22 +401,104 @@ pub fn primary_button(p: &Palette, text: &str) -> Button<'static> {
         .corner_radius(8)
 }
 
-/// A destructive or stopping action: red outline.
+/// A destructive or stopping action: red outline, no fill.
 pub fn danger_button(p: &Palette, text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_owned()).strong().color(p.error))
-        .fill(mix(p.surface, p.error, 0.10))
+        .fill(p.surface)
         .stroke(Stroke::new(1.0, p.error))
         .corner_radius(8)
+}
+
+/// A quiet row that opens to show more: a chevron, the title, and a short `status` on the
+/// right (under the title when both don't fit). `open` belongs to the caller, which may
+/// open it when something waits for the user.
+pub fn more_row(
+    ui: &mut Ui,
+    title: &str,
+    status: &str,
+    status_color: Color32,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    let p = pal(ui);
+    let w = ui.available_width();
+    let title_g = ui.painter().layout_no_wrap(
+        title.to_owned(),
+        FontId::new(15.0, FontFamily::Proportional),
+        p.strong,
+    );
+    let status_g = ui.painter().layout_no_wrap(
+        status.to_owned(),
+        FontId::new(13.0, FontFamily::Proportional),
+        status_color,
+    );
+    let left = S2 + 20.0;
+    let one_line = left + title_g.size().x + S4 + status_g.size().x + S2 <= w;
+    let h = if one_line { 36.0 } else { 52.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), egui::Sense::click());
+    if resp.clicked() {
+        *open = !*open;
+    }
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 8, mix(p.surface, p.text, 0.05));
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            8,
+            Stroke::new(2.0, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let painter = ui.painter();
+    let title_y = if one_line {
+        rect.center().y
+    } else {
+        rect.top() + 17.0
+    };
+    painter.text(
+        egui::pos2(rect.left() + S2, title_y),
+        egui::Align2::LEFT_CENTER,
+        if *open { "⏷" } else { "⏵" },
+        FontId::new(13.0, FontFamily::Proportional),
+        p.muted,
+    );
+    painter.galley(
+        egui::pos2(rect.left() + left, title_y - title_g.size().y / 2.0),
+        title_g,
+        p.strong,
+    );
+    if one_line {
+        let pos = egui::pos2(
+            rect.right() - S2 - status_g.size().x,
+            rect.center().y - status_g.size().y / 2.0,
+        );
+        painter.galley(pos, status_g, status_color);
+    } else {
+        // Clipped to the row: a very long status is cut, never widening the panel.
+        painter.with_clip_rect(rect).galley(
+            egui::pos2(rect.left() + left, rect.top() + 28.0),
+            status_g,
+            status_color,
+        );
+    }
+    if *open {
+        ui.add_space(S1);
+        ui.indent(("more-row", title), |ui| add(ui));
+        ui.add_space(S2);
+    }
 }
 
 /// A small rounded pill with a tinted fill.
 pub fn badge(ui: &mut Ui, text: impl Into<String>, color: Color32) -> egui::Response {
     let p = pal(ui);
     Frame::new()
-        .fill(mix(p.surface, color, 0.16))
-        .stroke(Stroke::new(1.0, mix(p.surface, color, 0.35)))
-        .corner_radius(9)
-        .inner_margin(Margin::symmetric(7, 1))
+        .fill(mix(p.surface, color, 0.12))
+        .stroke(Stroke::new(1.0, mix(p.surface, color, 0.30)))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text.into()).small().strong().color(color))
         })
@@ -531,7 +633,11 @@ mod width_tests {
                     true,
                     &[
                         (true, "Terminal only".into(), "short".into()),
-                        (false, "Full desktop".into(), "a line long enough to wrap onto a second line here".into()),
+                        (
+                            false,
+                            "Full desktop".into(),
+                            "a line long enough to wrap onto a second line here".into(),
+                        ),
                     ],
                 )
                 .iter()
@@ -567,5 +673,42 @@ mod width_tests {
             );
         });
         assert!(cards <= 400.0, "cards took {cards}");
+    }
+}
+
+#[cfg(test)]
+mod more_row_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_status_never_widens_the_row() {
+        let ctx = egui::Context::default();
+        let mut taken = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut open = true;
+                let r = ui
+                    .scope(|ui| {
+                        more_row(
+                            ui,
+                            "Programs on this computer",
+                            "npm, yarn, pnpm, docker · 2 without asking · ports 80, 443, 5432",
+                            Color32::WHITE,
+                            &mut open,
+                            |ui| {
+                                ui.label("inside");
+                            },
+                        );
+                    })
+                    .response;
+                taken = r.rect.width();
+            });
+            out.textures_delta.clear();
+        }
+        assert!(taken <= 300.0, "row took {taken}");
     }
 }

@@ -147,17 +147,14 @@ impl App {
         let pc = self.settings.containers();
         let c = &self.sandbox.containers;
         if !pc.enabled {
-            return (
-                "Off: agents can't use this project's Docker Compose stack".into(),
-                p.muted,
-            );
+            return ("Off".into(), p.muted);
         }
         if c.checking {
-            return ("Checking the compose file…".into(), p.muted);
+            return ("Checking…".into(), p.muted);
         }
         match &c.report {
             None => ("On".into(), p.muted),
-            Some(Err(_)) => ("The compose file could not be read".into(), p.error),
+            Some(Err(_)) => ("Can't read the compose file".into(), p.error),
             Some(Ok(r)) => {
                 let n = r.services.len();
                 let mut parts = vec![format!("{n} service{}", if n == 1 { "" } else { "s" })];
@@ -168,9 +165,9 @@ impl App {
                 let (state, color) = if refused {
                     ("refused", p.error)
                 } else if r.approved {
-                    ("✓ approved", p.success)
+                    ("approved", p.success)
                 } else {
-                    ("needs your approval", p.warn)
+                    ("needs approval", p.warn)
                 };
                 parts.push(state.into());
                 (parts.join(" · "), color)
@@ -181,11 +178,14 @@ impl App {
     pub(super) fn containers_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         if self.settings.project_dir.is_none() {
-            ui.label(RichText::new("🐳  Project containers").strong());
-            ui.label(
-                RichText::new("Choose a project folder first.")
-                    .small()
-                    .color(p.muted),
+            let mut open = false;
+            theme::more_row(
+                ui,
+                "Project containers",
+                "Choose a project folder first",
+                p.muted,
+                &mut open,
+                |_| {},
             );
             return;
         }
@@ -193,12 +193,8 @@ impl App {
         let mut changed = false;
         let running = self.sandbox.running();
         let (summary, color) = self.containers_summary();
-        let header = egui::CollapsingHeader::new(
-            RichText::new("🐳  Project containers (Docker Compose)").strong(),
-        )
-        .id_salt("project-containers")
-        .open(Some(self.sandbox.containers.open))
-        .show(ui, |ui| {
+        let mut open = self.sandbox.containers.open;
+        theme::more_row(ui, "Project containers", &summary, color, &mut open, |ui| {
             let mut on = pc.enabled;
             if ui
                 .checkbox(&mut on, "Let sandbox agents manage this project's containers")
@@ -231,11 +227,18 @@ impl App {
             let checking = self.sandbox.containers.checking;
             match self.sandbox.containers.report.clone() {
                 None => {
-                    ui.label(RichText::new("Checking the compose file…").small().color(p.muted));
+                    ui.label(
+                        RichText::new("Checking the compose file…")
+                            .small()
+                            .color(p.muted),
+                    );
                 }
                 Some(Err(e)) => {
                     theme::note(ui, &e, p.error, p.error);
-                    if ui.add_enabled(!checking, egui::Button::new("⟳  Check again")).clicked() {
+                    if ui
+                        .add_enabled(!checking, egui::Button::new("Check again"))
+                        .clicked()
+                    {
                         self.sandbox.containers.report = None;
                     }
                 }
@@ -254,7 +257,7 @@ impl App {
                         .on_hover_text(r.services.join(", "));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(!checking, egui::Button::new("⟳  Check again").small())
+                                .add_enabled(!checking, egui::Button::new("Check again").small())
                                 .on_hover_text("Read the compose file again and compare it with what you approved")
                                 .clicked()
                             {
@@ -292,7 +295,12 @@ impl App {
                             p.text,
                         );
                     } else if r.approved {
-                        theme::note(ui, "✓ Approved: the agent can start and rebuild this stack.", p.success, p.text);
+                        theme::note(
+                            ui,
+                            "Approved: the agent can start and rebuild this stack.",
+                            p.success,
+                            p.text,
+                        );
                     } else {
                         theme::note(
                             ui,
@@ -313,19 +321,28 @@ impl App {
                                     _ => p.warn,
                                 };
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(sign.trim()).monospace().strong().color(color));
+                                    ui.label(
+                                        RichText::new(sign.trim())
+                                            .monospace()
+                                            .strong()
+                                            .color(color),
+                                    );
                                     ui.label(RichText::new(text).color(p.text));
                                 });
                             }
                             egui::CollapsingHeader::new(
-                                RichText::new(format!("Every changed line ({})", r.changes.len())).small().color(p.muted),
+                                RichText::new(format!("Every changed line ({})", r.changes.len()))
+                                    .small()
+                                    .color(p.muted),
                             )
                             .id_salt("compose-changes-lines")
                             .show(ui, |ui| {
                                 egui::ScrollArea::vertical()
                                     .max_height(220.0)
                                     .id_salt("compose-changes-scroll")
-                                    .show(ui, |ui| code_box(ui, &r.changes.join("\n"), "compose-changes"));
+                                    .show(ui, |ui| {
+                                        code_box(ui, &r.changes.join("\n"), "compose-changes")
+                                    });
                             });
                         }
                         if ui
@@ -351,7 +368,7 @@ impl App {
                         }
                         let color = if refused { p.error } else { p.warn };
                         egui::CollapsingHeader::new(
-                            RichText::new(format!("⚠  Warnings ({})", parts.join(", "))).color(color),
+                            RichText::new(format!("Warnings ({})", parts.join(", "))).color(color),
                         )
                         .id_salt("containers-warnings")
                         .show(ui, |ui| {
@@ -374,9 +391,13 @@ impl App {
                     }
 
                     // Which services the agent may run commands in.
-                    let allowed = r.services.iter().filter(|s| pc.exec_services.contains(s)).count();
+                    let allowed = r
+                        .services
+                        .iter()
+                        .filter(|s| pc.exec_services.contains(s))
+                        .count();
                     egui::CollapsingHeader::new(format!(
-                        "⌨  Commands: allowed in {allowed} of {} services",
+                        "Commands: allowed in {allowed} of {} services",
                         r.services.len()
                     ))
                     .id_salt("containers-exec")
@@ -413,7 +434,7 @@ impl App {
                 }
             }
 
-            egui::CollapsingHeader::new("⚙  Options")
+            egui::CollapsingHeader::new("Options")
                 .id_salt("containers-options")
                 .show(ui, |ui| {
                     ui.label(RichText::new("Compose files").small().strong().color(p.muted));
@@ -467,12 +488,7 @@ impl App {
                 }
             }
         });
-        if header.header_response.clicked() {
-            self.sandbox.containers.open = !self.sandbox.containers.open;
-        }
-        if !self.sandbox.containers.open {
-            ui.label(RichText::new(summary).small().color(color));
-        }
+        self.sandbox.containers.open = open;
         if changed {
             self.settings.set_containers(pc);
             self.save();

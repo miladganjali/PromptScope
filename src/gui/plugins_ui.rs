@@ -32,6 +32,8 @@ enum Msg {
 
 pub(super) struct PluginsState {
     open: bool,
+    /// How many plugins needed the user last frame.
+    needing: usize,
     source: String,
     busy: bool,
     infos: Option<HashMap<String, Info>>,
@@ -55,7 +57,8 @@ impl Default for PluginsState {
     fn default() -> Self {
         let (tx, rx) = channel();
         Self {
-            open: true,
+            open: false,
+            needing: 0,
             source: String::new(),
             busy: false,
             infos: None,
@@ -206,14 +209,35 @@ impl App {
         if self.sandbox.plugins.infos.is_none() {
             self.plugins_reload();
         }
-        let count = self.settings.plugins.len();
-        let open = self.sandbox.plugins.open;
-        let header = egui::CollapsingHeader::new(
-            RichText::new(format!("🧩  Plugins ({count})")).strong(),
-        )
-        .id_salt("plugins")
-        .open(Some(open))
-        .show(ui, |ui| {
+        let (summary, color, needing) = {
+            let infos = self.sandbox.plugins.infos.clone().unwrap_or_default();
+            let (mut ready, mut need) = (0, 0);
+            for e in &self.settings.plugins {
+                match infos.get(&e.name).map(|i| i.problem.is_some()) {
+                    Some(false) => ready += 1,
+                    Some(true) if e.enabled => need += 1,
+                    _ => {}
+                }
+            }
+            if self.settings.plugins.is_empty() {
+                ("None".to_string(), p.muted, 0)
+            } else if need > 0 {
+                (
+                    format!("{need} need{} attention", if need == 1 { "s" } else { "" }),
+                    p.warn,
+                    need,
+                )
+            } else {
+                (format!("{ready} ready"), p.success, 0)
+            }
+        };
+        // Opens by itself when a plugin starts needing the user.
+        if needing > self.sandbox.plugins.needing {
+            self.sandbox.plugins.open = true;
+        }
+        self.sandbox.plugins.needing = needing;
+        let mut open = self.sandbox.plugins.open;
+        theme::more_row(ui, "Plugins", &summary, color, &mut open, |ui| {
             ui.label(
                 RichText::new(
                     "A plugin adds MCP servers and skills to every agent in the sandbox, for example Jira. \
@@ -269,9 +293,9 @@ impl App {
                             }
                             let (text, color) = match info.as_ref().map(|i| i.problem.is_some()) {
                                 None => ("checking…", p.muted),
-                                Some(false) => ("● Ready", p.success),
-                                Some(true) if !self.settings.plugins[i].enabled => ("○ Off", p.muted),
-                                Some(true) => ("● Needs attention", p.warn),
+                                Some(false) => ("Ready", p.success),
+                                Some(true) if !self.settings.plugins[i].enabled => ("Off", p.muted),
+                                Some(true) => ("Needs attention", p.warn),
                             };
                             egui::Frame::new()
                                 .fill(theme::mix(p.surface, color, 0.15))
@@ -289,7 +313,7 @@ impl App {
                                     }
                                 }
                                 if ui
-                                    .add_enabled(!self.sandbox.plugins.busy, egui::Button::new("⟳  Update"))
+                                    .add_enabled(!self.sandbox.plugins.busy, egui::Button::new("Update"))
                                     .on_hover_text(format!("Get it again from {}", self.settings.plugins[i].source))
                                     .clicked()
                                 {
@@ -372,9 +396,9 @@ impl App {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&s.name).monospace().strong());
                                         if s.secret {
-                                            ui.label(RichText::new("🔒 secret").small().color(p.muted));
+                                            ui.label(RichText::new("secret").small().color(p.muted));
                                             if info.saved.contains(&s.name) {
-                                                ui.label(RichText::new("✔ saved").small().color(p.success));
+                                                ui.label(RichText::new("saved").small().color(p.success));
                                             }
                                         }
                                         if s.optional {
@@ -445,7 +469,7 @@ impl App {
                                 }
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new("🔒 Secrets are kept in this computer's credential store. They never enter the sandbox.")
+                                    RichText::new("Secrets are kept in this computer's credential store. They never enter the sandbox.")
                                         .small()
                                         .color(p.muted),
                                 );
@@ -459,7 +483,8 @@ impl App {
                         self.sandbox.plugins.removing = None;
                         match pl::remove(&root, &name, &mut self.settings.plugins) {
                             Ok(()) => {
-                                self.sandbox.plugins.note = Some((false, format!("Removed {name}.")));
+                                self.sandbox.plugins.note =
+                                    Some((false, format!("Removed {name}.")));
                                 changed = true;
                             }
                             Err(e) => self.sandbox.plugins.note = Some((true, format!("{e:#}"))),
@@ -501,7 +526,11 @@ impl App {
                 code_box(ui, summary.trim_end(), "plugin-summary");
                 let mut decided = None;
                 ui.horizontal(|ui| {
-                    let label = if self.sandbox.plugins.staged.is_some() { "Install and allow" } else { "Approve" };
+                    let label = if self.sandbox.plugins.staged.is_some() {
+                        "Install and allow"
+                    } else {
+                        "Approve"
+                    };
                     if ui.add(primary_button(&p, label)).clicked() {
                         decided = Some(true);
                     }
@@ -514,14 +543,18 @@ impl App {
                         if let Some(staged) = self.sandbox.plugins.staged.take() {
                             self.plugins_install(staged);
                         } else if let Some((name, _)) = self.sandbox.plugins.reviewing.take()
-                            && let Some(e) = self.settings.plugins.iter_mut().find(|e| e.name == name)
+                            && let Some(e) =
+                                self.settings.plugins.iter_mut().find(|e| e.name == name)
                         {
                             match pl::approve(&crate::settings::plugins_dir(), e) {
                                 Ok(()) => {
-                                    self.sandbox.plugins.note = Some((false, format!("Approved {name}.")));
+                                    self.sandbox.plugins.note =
+                                        Some((false, format!("Approved {name}.")));
                                     self.plugins_changed();
                                 }
-                                Err(err) => self.sandbox.plugins.note = Some((true, format!("{err:#}"))),
+                                Err(err) => {
+                                    self.sandbox.plugins.note = Some((true, format!("{err:#}")))
+                                }
                             }
                         }
                     }
@@ -547,7 +580,10 @@ impl App {
                     let source = self.sandbox.plugins.source.trim().to_string();
                     let busy = self.sandbox.plugins.busy;
                     if ui
-                        .add_enabled(!busy && !source.is_empty(), egui::Button::new(if busy { "Getting…" } else { "Get" }))
+                        .add_enabled(
+                            !busy && !source.is_empty(),
+                            egui::Button::new(if busy { "Getting…" } else { "Get" }),
+                        )
                         .clicked()
                     {
                         self.plugins_fetch(source);
@@ -559,8 +595,6 @@ impl App {
                 theme::note(ui, t, color, if *err { p.error } else { p.text });
             }
         });
-        if header.header_response.clicked() {
-            self.sandbox.plugins.open = !open;
-        }
+        self.sandbox.plugins.open = open;
     }
 }

@@ -36,10 +36,7 @@ impl App {
         };
         let pc = self.settings.containers();
         if pc.host_programs.is_empty() && pc.host_ports.is_empty() {
-            return (
-                "None: agents run everything inside the sandbox".into(),
-                p.muted,
-            );
+            return ("Off".into(), p.muted);
         }
         let mut parts = vec![];
         if !pc.host_programs.is_empty() {
@@ -64,13 +61,15 @@ impl App {
         let before = pc.offers_tools();
         let mut changed = false;
         let (summary, color) = self.host_summary();
-        let header = egui::CollapsingHeader::new(
-            RichText::new("🖥  Programs on this computer").strong(),
-        )
-        .id_salt("host-programs")
-        .open(Some(self.host.open))
-        .show(ui, |ui| {
-            ui.label(
+        let mut open = self.host.open;
+        theme::more_row(
+            ui,
+            "Programs on this computer",
+            &summary,
+            color,
+            &mut open,
+            |ui| {
+                ui.label(
                 RichText::new(
                     "Agents in the sandbox may run these programs on this computer, in the project \
                      folder, with your rights: faster than the sandbox for installs and builds, but \
@@ -80,10 +79,10 @@ impl App {
                 .small()
                 .color(p.muted),
             );
-            ui.add_space(4.0);
-            let mut remove = None;
-            for (i, h) in pc.host_programs.iter_mut().enumerate() {
-                ui.push_id(("host-program", i), |ui| {
+                ui.add_space(4.0);
+                let mut remove = None;
+                for (i, h) in pc.host_programs.iter_mut().enumerate() {
+                    ui.push_id(("host-program", i), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&h.name).strong().monospace());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -146,13 +145,13 @@ impl App {
                     }
                     ui.add_space(4.0);
                 });
-            }
-            if let Some(i) = remove {
-                pc.host_programs.remove(i);
-                changed = true;
-            }
+                }
+                if let Some(i) = remove {
+                    pc.host_programs.remove(i);
+                    changed = true;
+                }
 
-            ui.horizontal(|ui| {
+                ui.horizontal(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.host.add)
                         .hint_text("program, e.g. yarn, node, blender")
@@ -191,46 +190,42 @@ impl App {
                     changed |= self.host.note.as_ref().is_some_and(|(e, _)| !e);
                 }
             });
-            if let Some((is_err, msg)) = &self.host.note {
-                let c = if *is_err { p.error } else { p.accent };
-                theme::note(ui, msg, c, p.text);
-            }
+                if let Some((is_err, msg)) = &self.host.note {
+                    let c = if *is_err { p.error } else { p.accent };
+                    theme::note(ui, msg, c, p.text);
+                }
 
-            ui.add_space(6.0);
-            ui.label(RichText::new("Other ports the sandbox may open").strong());
-            ui.label(
+                ui.add_space(6.0);
+                ui.label(RichText::new("Other ports the sandbox may open").strong());
+                ui.label(
                 RichText::new(
                     "A dev server an agent starts with these programs is open to the sandbox by itself while it runs. List here the ports of other servers on this computer that agents may open, at http://host.docker.internal:<port>. Any program listening on such a port is reachable from the sandbox.",
                 )
                 .small()
                 .color(p.muted),
             );
-            let shown = ports_text(&pc.host_ports);
-            let text = self.host.ports.get_or_insert_with(|| shown.clone());
-            let field = ui.add(
-                egui::TextEdit::singleline(text)
-                    .hint_text("e.g. 8080, 5173")
-                    .desired_width(200.0),
-            );
-            if field.lost_focus() {
-                match parse_ports(text) {
-                    Ok(list) => {
-                        if list != pc.host_ports {
-                            pc.host_ports = list;
-                            changed = true;
+                let shown = ports_text(&pc.host_ports);
+                let text = self.host.ports.get_or_insert_with(|| shown.clone());
+                let field = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text("e.g. 8080, 5173")
+                        .desired_width(200.0),
+                );
+                if field.lost_focus() {
+                    match parse_ports(text) {
+                        Ok(list) => {
+                            if list != pc.host_ports {
+                                pc.host_ports = list;
+                                changed = true;
+                            }
+                            self.host.ports = None;
                         }
-                        self.host.ports = None;
+                        Err(e) => self.host.note = Some((true, e)),
                     }
-                    Err(e) => self.host.note = Some((true, e)),
                 }
-            }
-        });
-        if header.header_response.clicked() {
-            self.host.open = !self.host.open;
-        }
-        if !self.host.open {
-            ui.label(RichText::new(summary).small().color(color));
-        }
+            },
+        );
+        self.host.open = open;
         if changed {
             self.settings.set_containers(pc.clone());
             self.save();
