@@ -361,6 +361,79 @@ pub fn diff(old: &[String], new: &[String]) -> Vec<String> {
     out
 }
 
+/// What changed between two `Config::flat` lists, one line per service, network or
+/// volume: `+ New service \`worker\``, `~ service \`api\` changed: image, volumes`.
+pub fn summarize(old: &[String], new: &[String]) -> Vec<String> {
+    const KINDS: [(&str, &str); 5] = [
+        ("services", "service"),
+        ("networks", "network"),
+        ("volumes", "volume"),
+        ("configs", "config"),
+        ("secrets", "secret"),
+    ];
+    // An item of a top-level map, and the field below it: `services.api.volumes[0]…`.
+    let split = |line: &str| -> (String, String, String) {
+        let path = line.split(" = ").next().unwrap_or(line);
+        let mut parts = path.splitn(3, '.');
+        let kind = parts.next().unwrap_or("");
+        match (parts.next(), parts.next()) {
+            (Some(name), field) if KINDS.iter().any(|(k, _)| *k == kind) => (
+                kind.into(),
+                name.split(['[', ' ']).next().unwrap_or(name).into(),
+                field
+                    .unwrap_or("")
+                    .split(['.', '['])
+                    .next()
+                    .unwrap_or("")
+                    .into(),
+            ),
+            _ => (
+                kind.split('[').next().unwrap_or(kind).into(),
+                String::new(),
+                String::new(),
+            ),
+        }
+    };
+    let has = |list: &[String], kind: &str, name: &str| {
+        list.iter().any(|l| {
+            let (k, n, _) = split(l);
+            k == kind && n == name
+        })
+    };
+    let mut groups: Vec<((String, String), BTreeSet<String>)> = vec![];
+    for line in diff(old, new) {
+        let (kind, name, field) = split(&line[2..]);
+        let i = match groups.iter().position(|(k, _)| k.0 == kind && k.1 == name) {
+            Some(i) => i,
+            None => {
+                groups.push(((kind, name), BTreeSet::new()));
+                groups.len() - 1
+            }
+        };
+        if !field.is_empty() {
+            groups[i].1.insert(field);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((kind, name), fields)| {
+            let Some((_, what)) = KINDS.iter().find(|(k, _)| *k == kind) else {
+                return format!("~ {kind} changed");
+            };
+            if !has(old, &kind, &name) {
+                format!("+ New {what} `{name}`")
+            } else if !has(new, &kind, &name) {
+                format!("- {what} `{name}` removed")
+            } else if fields.is_empty() {
+                format!("~ {what} `{name}` changed")
+            } else {
+                let fields: Vec<String> = fields.into_iter().collect();
+                format!("~ {what} `{name}` changed: {}", fields.join(", "))
+            }
+        })
+        .collect()
+}
+
 /// The result of checking a configuration.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Checked {
@@ -733,6 +806,8 @@ pub struct Report {
     pub approved: bool,
     /// Changes since the last approval (empty when approved or never approved).
     pub changes: Vec<String>,
+    /// The same changes, one line per service: `summarize`.
+    pub summary: Vec<String>,
     pub config: Config,
     /// Every profile the compose files name, chosen or not.
     pub profiles: Vec<String>,
@@ -751,14 +826,16 @@ pub fn report(project_dir: &Path, pc: &ProjectContainers) -> Result<Report> {
     }
     let hash = config.hash();
     let approved = pc.approved.as_deref() == Some(hash.as_str());
-    let changes = if approved {
-        vec![]
-    } else {
-        let old = load_approved(project_dir);
-        if old.is_empty() {
-            vec![]
-        } else {
-            diff(&old, &config.flat())
+    let (changes, summary) = match approved {
+        true => (vec![], vec![]),
+        false => {
+            let old = load_approved(project_dir);
+            if old.is_empty() {
+                (vec![], vec![])
+            } else {
+                let new = config.flat();
+                (diff(&old, &new), summarize(&old, &new))
+            }
         }
     };
     let mut checked = check(&config, project_dir);
@@ -775,6 +852,7 @@ pub fn report(project_dir: &Path, pc: &ProjectContainers) -> Result<Report> {
         hash,
         approved,
         changes,
+        summary,
         config,
         profiles,
     })
@@ -931,6 +1009,27 @@ mod tests {
 
     fn cfg(service: Value) -> Config {
         Config::new(json!({"name": "shop", "services": {"api": service}}))
+    }
+
+    #[test]
+    fn changes_are_summed_up_per_service() {
+        let old = Config::new(json!({"name": "shop", "services": {
+            "api": {"image": "api:1", "ports": [{"target": 80}]},
+            "old": {"image": "old:1", "command": ["a"], "environment": {"A": "1"}, "volumes": [{"source": "x"}]},
+        }})).flat();
+        let new = Config::new(json!({"name": "shop", "services": {
+            "api": {"image": "api:2", "ports": [{"target": 80}], "volumes": [{"source": "d", "target": "/d"}]},
+            "worker": {"image": "w:1", "profiles": ["dev"]},
+        }, "volumes": {"data": {"name": "shop_data"}}})).flat();
+        assert_eq!(
+            summarize(&old, &new),
+            [
+                "~ service `api` changed: image, volumes",
+                "- service `old` removed",
+                "+ New service `worker`",
+                "+ New volume `data`",
+            ]
+        );
     }
 
     #[test]

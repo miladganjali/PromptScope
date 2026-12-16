@@ -12,7 +12,7 @@ use crate::compose::{self, Report};
 use crate::sandbox as sb;
 
 enum Msg {
-    Report(Result<Report, String>),
+    Report(Box<Result<Report, String>>),
     /// Registering the MCP server with the agents in the sandbox: Ok(note) or Err(error).
     Registered(Result<String, String>),
 }
@@ -59,7 +59,7 @@ impl App {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let r = compose::report(&dir, &pc).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Report(r));
+            let _ = tx.send(Msg::Report(Box::new(r)));
             ctx.request_repaint();
         });
     }
@@ -101,7 +101,7 @@ impl App {
             match m {
                 Msg::Report(r) => {
                     c.checking = false;
-                    c.report = Some(r);
+                    c.report = Some(*r);
                 }
                 Msg::Registered(r) => {
                     c.note = Some(match r {
@@ -305,7 +305,28 @@ impl App {
                             p.text,
                         );
                         if !r.changes.is_empty() {
-                            code_box(ui, &r.changes.join("\n"), "compose-changes");
+                            for line in &r.summary {
+                                let (sign, text) = line.split_at(2);
+                                let color = match sign.trim() {
+                                    "+" => p.success,
+                                    "-" => p.error,
+                                    _ => p.warn,
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(sign.trim()).monospace().strong().color(color));
+                                    ui.label(RichText::new(text).color(p.text));
+                                });
+                            }
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!("Every changed line ({})", r.changes.len())).small().color(p.muted),
+                            )
+                            .id_salt("compose-changes-lines")
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(220.0)
+                                    .id_salt("compose-changes-scroll")
+                                    .show(ui, |ui| code_box(ui, &r.changes.join("\n"), "compose-changes"));
+                            });
                         }
                         if ui
                             .add(primary_button(&p, "Approve this configuration").min_size(egui::vec2(ui.available_width(), 30.0)))

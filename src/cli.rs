@@ -1063,8 +1063,12 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
             }
             if !r.changes.is_empty() {
                 println!("Changes since you approved it:");
-                for c in &r.changes {
+                for c in &r.summary {
                     println!("  {c}");
+                }
+                println!("Every changed line:");
+                for c in &r.changes {
+                    println!("    {c}");
                 }
             }
             if matches!(action, ContainersCmd::Approve) {
