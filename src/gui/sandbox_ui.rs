@@ -418,41 +418,48 @@ impl App {
         let kind = self.settings.image_spec().kind;
         theme::step(ui, 2, "Choose the sandbox", true);
         let can_switch = !running && !busy;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let w = (ui.available_width() - 8.0) / 2.0;
-            for k in [sb::SandboxKind::Terminal, sb::SandboxKind::Desktop] {
-                let (icon, line, hint) = match k {
-                    sb::SandboxKind::Terminal => (
-                        "⌨",
-                        "CLI agents in a terminal · smaller",
-                        "bash and the CLI agents (Claude Code, Codex, Gemini, Copilot, opencode). Smaller and quicker to set up. Copy and paste of text and screenshots still works.",
+        let kinds = [sb::SandboxKind::Terminal, sb::SandboxKind::Desktop];
+        let about = |k: sb::SandboxKind| match k {
+            sb::SandboxKind::Terminal => (
+                "⌨",
+                "CLI agents in a terminal · smaller",
+                "bash and the CLI agents (Claude Code, Codex, Gemini, Copilot, opencode). Smaller and quicker to set up. Copy and paste of text and screenshots still works.",
+            ),
+            sb::SandboxKind::Desktop => (
+                "🖥",
+                "Linux desktop with VS Code, Firefox",
+                "A Linux desktop in your browser with Firefox and VS Code, plus everything in Terminal only.",
+            ),
+        };
+        let cards: Vec<(bool, String, String)> = kinds
+            .iter()
+            .map(|&k| {
+                let (icon, line, _) = about(k);
+                (
+                    kind == k,
+                    format!("{icon}  {}", k.label()),
+                    line.to_string(),
+                )
+            })
+            .collect();
+        let clicked = theme::choice_cards(ui, "sandbox-kind", can_switch, &cards);
+        for (k, resp) in kinds.into_iter().zip(clicked) {
+            let resp = resp
+                .on_hover_text(about(k).2)
+                .on_disabled_hover_text("Stop the sandbox to switch. Nothing is deleted.");
+            if resp.clicked() && kind != k {
+                self.settings.sandbox_kind = Some(k);
+                self.save();
+                self.sandbox.checked = None; // the other kind may need setting up
+                self.sandbox.message = Some((
+                    false,
+                    format!(
+                        "Switched to {}. Your project, sign-ins and the other image are kept.",
+                        k.label()
                     ),
-                    sb::SandboxKind::Desktop => (
-                        "🖥",
-                        "Linux desktop with VS Code, Firefox",
-                        "A Linux desktop in your browser with Firefox and VS Code, plus everything in Terminal only.",
-                    ),
-                };
-                let chosen = kind == k;
-                let title = format!("{icon}  {}", k.label());
-                let resp = theme::choice_card(ui, chosen, can_switch, &title, line, w)
-                    .on_hover_text(hint)
-                    .on_disabled_hover_text("Stop the sandbox to switch. Nothing is deleted.");
-                if resp.clicked() && !chosen {
-                    self.settings.sandbox_kind = Some(k);
-                    self.save();
-                    self.sandbox.checked = None; // the other kind may need setting up
-                    self.sandbox.message = Some((
-                        false,
-                        format!(
-                            "Switched to {}. Your project, sign-ins and the other image are kept.",
-                            k.label()
-                        ),
-                    ));
-                }
+                ));
             }
-        });
+        }
         if running {
             ui.label(
                 RichText::new("Stop the sandbox to switch. Nothing is deleted.")

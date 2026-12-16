@@ -273,7 +273,8 @@ pub fn segmented(ui: &mut Ui, options: &[&str], chosen: usize, min_width: f32) -
 }
 
 /// One of a few options to pick from, as a card with a radio mark: `◉` and an accent outline
-/// when chosen. Looks like a choice, not like an action button.
+/// when chosen. Looks like a choice, not like an action button. Use `choice_cards` for a row.
+/// Its content is padded to `height`; returns the height the content needs.
 pub fn choice_card(
     ui: &mut Ui,
     chosen: bool,
@@ -281,7 +282,8 @@ pub fn choice_card(
     title: &str,
     line: &str,
     width: f32,
-) -> egui::Response {
+    height: f32,
+) -> (egui::Response, f32) {
     let p = pal(ui);
     // The same border width either way, so both cards have the same size.
     let (fill, stroke) = if chosen {
@@ -299,19 +301,27 @@ pub fn choice_card(
                 .show(ui, |ui| {
                     // Less the margins (12 + 12) and the border (2 + 2): never wider than `width`.
                     ui.set_width((width - 28.0).max(0.0));
-                    ui.horizontal(|ui| {
-                        let mark = if chosen { "◉" } else { "○" };
-                        let c = if chosen { p.accent } else { p.muted };
-                        ui.label(RichText::new(mark).size(16.0).color(c));
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(RichText::new(title).strong().size(14.0).color(p.strong));
-                            ui.label(RichText::new(line).small().color(p.muted));
-                        });
-                    });
+                    let needs = ui
+                        .horizontal(|ui| {
+                            let mark = if chosen { "◉" } else { "○" };
+                            let c = if chosen { p.accent } else { p.muted };
+                            ui.label(RichText::new(mark).size(16.0).color(c));
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(RichText::new(title).strong().size(14.0).color(p.strong));
+                                ui.label(RichText::new(line).small().color(p.muted));
+                            });
+                        })
+                        .response
+                        .rect
+                        .height();
+                    // The frame's own layout runs along the row: a minimum height, not a space.
+                    ui.set_min_height(height);
+                    needs
                 })
         })
     });
+    let needs = inner.inner.inner.inner;
     let rect = inner.response.rect;
     let sense = if enabled {
         egui::Sense::click()
@@ -330,7 +340,37 @@ pub fn choice_card(
         }
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    r
+    (r, needs)
+}
+
+/// A row of `choice_card`s with the same width, tops lined up and the same height (the
+/// tallest one's, from the frame before, as wrapping text can make one taller). `cards`:
+/// (chosen, title, line). Returns each card's response.
+pub fn choice_cards(
+    ui: &mut Ui,
+    id: &str,
+    enabled: bool,
+    cards: &[(bool, String, String)],
+) -> Vec<egui::Response> {
+    let key = ui.scope_id().with(("choice-cards", id));
+    let height: f32 = ui.ctx().data(|d| d.get_temp(key)).unwrap_or(0.0);
+    let mut tallest = 0.0_f32;
+    let mut out = vec![];
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let n = cards.len().max(1) as f32;
+        let w = (ui.available_width() - 8.0 * (n - 1.0)) / n;
+        for (chosen, title, line) in cards {
+            let (r, needs) = choice_card(ui, *chosen, enabled, title, line, w, height);
+            tallest = tallest.max(needs);
+            out.push(r);
+        }
+    });
+    if tallest != height {
+        ui.ctx().data_mut(|d| d.insert_temp(key, tallest));
+        ui.ctx().request_repaint();
+    }
+    out
 }
 
 /// The main call to action: solid accent fill.
@@ -476,6 +516,35 @@ mod width_tests {
     }
 
     #[test]
+    fn cards_in_a_row_line_up() {
+        let ctx = egui::Context::default();
+        let mut rects = vec![];
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                rects = choice_cards(
+                    ui,
+                    "test",
+                    true,
+                    &[
+                        (true, "Terminal only".into(), "short".into()),
+                        (false, "Full desktop".into(), "a line long enough to wrap onto a second line here".into()),
+                    ],
+                )
+                .iter()
+                .map(|r| r.rect)
+                .collect();
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(rects[0].top(), rects[1].top(), "{rects:?}");
+        assert_eq!(rects[0].height(), rects[1].height(), "{rects:?}");
+    }
+
+    #[test]
     fn tabs_and_cards_stay_inside_their_width() {
         let tabs = width_taken(|ui| {
             let w = (ui.available_width() - 4.0) / 2.0;
@@ -483,11 +552,19 @@ mod width_tests {
         });
         assert!(tabs <= 400.0, "tabs took {tabs}");
         let cards = width_taken(|ui| {
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 8.0) / 2.0;
-                choice_card(ui, true, true, "Terminal only", "CLI agents in a terminal", w);
-                choice_card(ui, false, true, "Full desktop", "Linux desktop with VS Code", w);
-            });
+            choice_cards(
+                ui,
+                "test",
+                true,
+                &[
+                    (true, "Terminal only".into(), "CLI agents".into()),
+                    (
+                        false,
+                        "Full desktop".into(),
+                        "Linux desktop with VS Code, Firefox and more words to wrap".into(),
+                    ),
+                ],
+            );
         });
         assert!(cards <= 400.0, "cards took {cards}");
     }
