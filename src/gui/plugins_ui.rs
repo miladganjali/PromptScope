@@ -44,6 +44,8 @@ pub(super) struct PluginsState {
     reviewing: Option<(String, String)>,
     /// The plugin whose Remove was clicked once.
     removing: Option<String>,
+    /// Plugins whose Save was refused: their empty required fields are marked.
+    refused: std::collections::HashSet<String>,
     note: Option<(bool, String)>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -61,6 +63,7 @@ impl Default for PluginsState {
             staged: None,
             edits: HashMap::new(),
             reviewing: None,
+            refused: Default::default(),
             removing: None,
             note: None,
             tx,
@@ -342,8 +345,30 @@ impl App {
                             .id_salt(("plugin-settings", &name))
                             .default_open(!missing.is_empty())
                             .show(ui, |ui| {
+                                // What the fields hold now: typed, or as saved.
+                                let mut typed: Vec<String> = vec![];
+                                for s in &m.settings {
+                                    let key = (name.clone(), s.name.clone());
+                                    let current = if s.secret {
+                                        String::new()
+                                    } else {
+                                        self.settings.plugins[i].values.get(&s.name).cloned().unwrap_or_default()
+                                    };
+                                    typed.push(self.sandbox.plugins.edits.entry(key).or_insert(current).trim().to_string());
+                                }
+                                // Required, and empty: a secret already saved counts as filled in.
+                                let empty: Vec<&str> = m
+                                    .settings
+                                    .iter()
+                                    .zip(&typed)
+                                    .filter(|(s, t)| !s.optional && t.is_empty() && !(s.secret && info.saved.contains(&s.name)))
+                                    .map(|(s, _)| s.name.as_str())
+                                    .collect();
+                                let refused = self.sandbox.plugins.refused.contains(&name);
+                                let mut save = false;
                                 for s in &m.settings {
                                     ui.add_space(6.0);
+                                    let marked = refused && empty.contains(&s.name.as_str());
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&s.name).monospace().strong());
                                         if s.secret {
@@ -354,45 +379,69 @@ impl App {
                                         }
                                         if s.optional {
                                             ui.label(RichText::new("optional").small().color(p.muted));
-                                        } else if missing.contains(&s.name) {
-                                            ui.label(RichText::new("required").small().color(p.warn));
+                                        } else {
+                                            ui.label(RichText::new("required").small().color(if marked { p.error } else { p.warn }));
                                         }
                                     });
                                     if !s.description.is_empty() {
                                         ui.label(RichText::new(&s.description).small().color(p.muted));
                                     }
-                                    let key = (name.clone(), s.name.clone());
-                                    let current = if s.secret {
-                                        String::new()
-                                    } else {
-                                        self.settings.plugins[i].values.get(&s.name).cloned().unwrap_or_default()
-                                    };
                                     let saved_secret = s.secret && info.saved.contains(&s.name);
-                                    ui.horizontal(|ui| {
-                                        let text = self.sandbox.plugins.edits.entry(key.clone()).or_insert(current);
-                                        let hint = if saved_secret { "Saved. Type a new one to replace it" } else { "" };
-                                        let width = (ui.available_width() - 80.0).max(180.0);
-                                        let edit = ui.add(
-                                            egui::TextEdit::singleline(text)
-                                                .password(s.secret)
-                                                .hint_text(hint)
-                                                .desired_width(width),
-                                        );
-                                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if ui.button("Save").clicked() || enter {
-                                            let value = text.trim().to_string();
-                                            match pl::set_value(&crate::settings::plugins_dir(), &mut self.settings.plugins[i], &s.name, &value) {
-                                                Ok(()) => {
-                                                    if s.secret {
-                                                        self.sandbox.plugins.edits.remove(&key);
-                                                    }
-                                                    self.sandbox.plugins.note = Some((false, format!("{} saved.", s.name)));
-                                                    changed = true;
-                                                }
-                                                Err(e) => self.sandbox.plugins.note = Some((true, format!("{e:#}"))),
+                                    let text = self
+                                        .sandbox
+                                        .plugins
+                                        .edits
+                                        .get_mut(&(name.clone(), s.name.clone()))
+                                        .expect("filled in above");
+                                    let hint = if saved_secret { "Saved. Type a new one to replace it" } else { "" };
+                                    let mut edit = egui::TextEdit::singleline(text)
+                                        .password(s.secret)
+                                        .hint_text(hint)
+                                        .desired_width(f32::INFINITY);
+                                    if marked {
+                                        edit = edit.background_color(theme::mix(p.code_bg, p.error, 0.18));
+                                    }
+                                    let r = ui.add(edit);
+                                    if marked {
+                                        ui.painter().rect_stroke(r.rect, 4, egui::Stroke::new(1.5, p.error), egui::StrokeKind::Outside);
+                                    }
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        save = true;
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                if refused && !empty.is_empty() {
+                                    theme::note(ui, &format!("Fill in {} first: it is required.", empty.join(", ")), p.error, p.text);
+                                }
+                                if ui.add(primary_button(&p, "Save settings")).clicked() {
+                                    save = true;
+                                }
+                                if save {
+                                    if !empty.is_empty() {
+                                        self.sandbox.plugins.refused.insert(name.clone());
+                                    } else {
+                                        self.sandbox.plugins.refused.remove(&name);
+                                        let root = crate::settings::plugins_dir();
+                                        let mut failed = None;
+                                        for (s, value) in m.settings.iter().zip(&typed) {
+                                            // An empty secret field keeps the saved secret.
+                                            if s.secret && value.is_empty() {
+                                                continue;
+                                            }
+                                            if let Err(e) = pl::set_value(&root, &mut self.settings.plugins[i], &s.name, value) {
+                                                failed = Some(format!("{}: {e:#}", s.name));
+                                                break;
+                                            }
+                                            if s.secret {
+                                                self.sandbox.plugins.edits.remove(&(name.clone(), s.name.clone()));
                                             }
                                         }
-                                    });
+                                        self.sandbox.plugins.note = Some(match failed {
+                                            Some(e) => (true, e),
+                                            None => (false, format!("{name}: settings saved.")),
+                                        });
+                                        changed = true;
+                                    }
                                 }
                                 ui.add_space(6.0);
                                 ui.label(
