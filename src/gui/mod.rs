@@ -707,7 +707,7 @@ impl App {
 
                 ui.add_space(10.0);
                 let prices = egui::CollapsingHeader::new(
-                    RichText::new("PRICES").small().strong().color(p.muted),
+                    RichText::new("Prices").small().strong().color(p.muted),
                 )
                 .id_salt("settings-prices");
                 let prices = if std::mem::take(&mut self.show_prices) {
@@ -843,9 +843,9 @@ impl App {
         let caption = |ui: &mut egui::Ui, s: &str| {
             ui.label(RichText::new(s).small().strong().weak());
         };
-        caption(ui, "POWERSHELL");
+        caption(ui, "PowerShell");
         code_box(ui, &ps, "ps");
-        caption(ui, "BASH / ZSH");
+        caption(ui, "Bash or zsh");
         code_box(ui, &sh, "sh");
         for n in &p.setup.notes {
             ui.label(RichText::new(format!("Note: {n}")).small().weak());
