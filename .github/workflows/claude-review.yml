@@ -1,0 +1,50 @@
+# Claude reviews each pull request and posts its findings as comments.
+# Needs the Claude GitHub app (https://github.com/apps/claude) on this repository and an
+# ANTHROPIC_API_KEY repository secret. Pull requests from forks get no secrets from GitHub,
+# so the action skips them; a maintainer reviews those by hand.
+name: Claude review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          use_sticky_comment: true
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request to PromptScope, a Rust app (egui window and CLI) that
+            logs AI coding agents' model traffic and runs them in a Docker sandbox.
+
+            Look for, most important first:
+            1. Security: anything that lets the sandbox reach the host, the internet or
+               secrets it should not; tokens or keys written to logs or settings; commands
+               run through a shell with untrusted input.
+            2. Correctness bugs, with the input that triggers them.
+            3. Missing tests for new behaviour.
+            4. User-facing text that is unclear: the project writes plain, short English.
+
+            Report only real problems, as inline comments on the lines. Skip style that
+            cargo fmt and clippy already check. If you find nothing, say so in one line.
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
