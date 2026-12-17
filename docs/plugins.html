@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plugins · PromptScope</title>
+  <meta name="description" content="Add MCP servers and skills, such as Jira, to every agent in the PromptScope sandbox. Plugin servers run on your computer; their tokens never enter the sandbox.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon-192.png">
+  <meta property="og:title" content="Plugins · PromptScope">
+  <meta property="og:description" content="Add MCP servers and skills, such as Jira, to every agent in the PromptScope sandbox. Plugin servers run on your computer; their tokens never enter the sandbox.">
+  <meta property="og:image" content="https://miladganjali.github.io/PromptScope/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#0b1117">
+  <script>try{var t=localStorage.getItem("ps-theme")||(matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");document.documentElement.dataset.theme=t}catch(e){}</script>
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html"><img src="assets/favicon.svg" alt="">PromptScope</a>
+      <nav class="nav" aria-label="Main">
+        <a href="guide.html">Guide</a>
+        <a href="agents.html">Agents</a>
+        <a href="proxy.html">Proxy &amp; captures</a>
+        <a href="sandbox.html">Sandbox</a>
+        <a href="containers.html">Containers</a>
+        <a href="plugins.html" aria-current="page">Plugins</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="icon-btn" href="https://github.com/miladganjali/PromptScope" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme">
+          <svg class="theme-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          <svg class="theme-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <button class="icon-btn menu-btn" type="button" data-menu aria-label="Open menu" aria-expanded="false">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs">
+    <aside class="sidebar" aria-label="On this page">
+      <h4>Plugins</h4>
+      <ul>
+        <li><a href="#what">What a plugin is</a></li>
+        <li><a href="#how">How it works</a></li>
+        <li><a href="#install">Install one</a></li>
+        <li><a href="#settings">Settings and secrets</a></li>
+        <li><a href="#commands">Commands</a></li>
+        <li><a href="#safety">Safety</a></li>
+        <li><a href="#jira">Example: Jira</a></li>
+        <li><a href="#write">Write your own</a></li>
+        <li><a href="#limits">Known limits</a></li>
+        <li><a href="#troubleshooting">Troubleshooting</a></li>
+      </ul>
+      <h4>More</h4>
+      <ul>
+        <li><a href="sandbox.html">Sandbox</a></li>
+        <li><a href="containers.html">Project containers</a></li>
+      </ul>
+    </aside>
+
+    <main class="content" id="main">
+      <h1>Plugins</h1>
+      <p class="subtitle">A plugin gives every agent in the sandbox new tools and skills, for example to create Jira tickets, comment on them and close them when the work is done. Each plugin lives in its own repository, and you install the ones you want.</p>
+
+      <h2 id="what">What a plugin is<a class="anchor" href="#what" aria-label="Link to What a plugin is">#</a></h2>
+      <p>A plugin is a folder, usually a git repository, with:</p>
+      <ul>
+        <li><code>promptscope-plugin.json</code>: its name and description, the settings it needs, and the MCP servers it runs.</li>
+        <li><code>skills/&lt;skill&gt;/SKILL.md</code>: <em>skills</em>, which are written steps that tell agents how to do a job well, such as "write a good ticket". This is the common Agent Skills format.</li>
+      </ul>
+      <p>It works for every agent in the sandbox: Claude Code, Codex, Gemini CLI, Copilot CLI and opencode.</p>
+
+      <h2 id="how">How it works<a class="anchor" href="#how" aria-label="Link to How it works">#</a></h2>
+      <ul>
+        <li><strong>The plugin's MCP servers run on your computer</strong>, not in the sandbox. There they have your internet, your VPN and your sign-ins. The sandbox's firewall stays as strict as before.</li>
+        <li><strong>Agents in the sandbox reach those servers through PromptScope</strong>, at <code>http://127.0.0.1:3128/plugins/&lt;plugin&gt;/&lt;server&gt;/mcp</code>. PromptScope writes this into each agent's settings, next to its own <code>promptscope</code> server.</li>
+        <li><strong>Tokens never enter the sandbox.</strong> The server on your computer holds them. The agent only sends tool calls and gets back answers.</li>
+        <li><strong>Skills are copied to every agent's skills folder</strong> (<code>~/.claude/skills</code>, <code>~/.codex/skills</code>, <code>~/.gemini/skills</code>, <code>~/.copilot/skills</code>, <code>~/.config/opencode/skills</code>). They're also listed, with their file path, in each agent's instructions file.</li>
+        <li><strong>Every tool call shows in PromptScope's list</strong> as <code>&lt;plugin&gt;:&lt;tool&gt;</code>.</li>
+        <li><strong>Changes apply to new agent sessions.</strong> Agents read their servers and skills when they start.</li>
+      </ul>
+
+      <h2 id="install">Install one<a class="anchor" href="#install" aria-label="Link to Install one">#</a></h2>
+      <p>In the window, open <strong>Plugins</strong> in the <strong>More</strong> card, under the sandbox. Paste a git URL or pick a folder, and click <strong>Get</strong>. From a terminal:</p>
+      <pre><code>promptscope plugins add https://github.com/miladganjali/promptscope-jira-plugin</code></pre>
+      <p>PromptScope shows what the plugin runs on your computer and asks you to approve it. It installs nothing before you say yes.</p>
+      <p>The <strong>Plugins</strong> row shows how your plugins stand: <strong>None</strong>, <strong>2 ready</strong>, or <strong>1 needs attention</strong>. It opens by itself when a plugin starts needing you, for example when a required setting is empty.</p>
+
+      <h2 id="settings">Settings and secrets<a class="anchor" href="#settings" aria-label="Link to Settings and secrets">#</a></h2>
+      <p>Most plugins need a few settings, such as an address and a token. In the window, fill them in under the plugin's <strong>Settings</strong> and click <strong>Save settings</strong> (or press Enter in any field):</p>
+      <ul>
+        <li><strong>One button saves them all.</strong></li>
+        <li><strong>A required setting left empty stops the save.</strong> Nothing is saved, and the empty field is marked in red.</li>
+        <li><strong>An empty secret field keeps the saved secret.</strong> To clear a secret, use the command below with an empty value, or remove the plugin.</li>
+      </ul>
+      <p>From a terminal:</p>
+      <pre><code>promptscope plugins set jira JIRA_URL https://yourcompany.atlassian.net
+promptscope plugins set jira JIRA_API_TOKEN</code></pre>
+      <p>A secret is always typed when asked, and doesn't show on screen. It's kept in your computer's credential store: Windows Credential Manager, the macOS Keychain, or the Linux Secret Service. It's never written to PromptScope's settings file.</p>
+
+      <h2 id="commands">Commands<a class="anchor" href="#commands" aria-label="Link to Commands">#</a></h2>
+      <table>
+        <tr><th>Command</th><th>What it does</th></tr>
+        <tr><td><code>promptscope plugins list</code></td><td>Your plugins, and whether each is ready or what is missing.</td></tr>
+        <tr><td><code>promptscope plugins add &lt;git URL or folder&gt;</code></td><td>Install a plugin after you approve what it runs.</td></tr>
+        <tr><td><code>promptscope plugins update &lt;name&gt;</code></td><td>Get it again from where it came from.</td></tr>
+        <tr><td><code>promptscope plugins set &lt;name&gt; &lt;SETTING&gt; [value]</code></td><td>Set a setting. An empty value clears it.</td></tr>
+        <tr><td><code>promptscope plugins enable|disable &lt;name&gt;</code></td><td>Turn it on or off.</td></tr>
+        <tr><td><code>promptscope plugins direct &lt;name&gt; [--off]</code></td><td>Connect straight from your computer, not through the company proxy.</td></tr>
+        <tr><td><code>promptscope plugins approve &lt;name&gt;</code></td><td>Approve what it runs now, after a change.</td></tr>
+        <tr><td><code>promptscope plugins remove &lt;name&gt;</code></td><td>Remove it, with its settings and secrets.</td></tr>
+      </table>
+
+      <h2 id="safety">Safety<a class="anchor" href="#safety" aria-label="Link to Safety">#</a></h2>
+      <ul>
+        <li><strong>A plugin runs code on your computer.</strong> Install only plugins you trust, as you would any program.</li>
+        <li><strong>You approve what it runs.</strong> If an update changes those commands, the plugin stops until you approve again. A change to its skills or description doesn't need a new approval.</li>
+        <li><strong>Its own traffic doesn't go through the sandbox firewall.</strong> It goes out from your computer, like any program there. PromptScope logs the agent's calls to the plugin, not the plugin's own calls to Jira or other services.</li>
+        <li><strong>It follows your company proxy.</strong> When PromptScope uses a company proxy, the plugin's servers get it as <code>HTTPS_PROXY</code>. When the proxy is Off, they connect directly, and no proxy setting from your computer's environment reaches them.</li>
+        <li><strong>A service the proxy can't reach</strong>, such as a Jira on your VPN: turn on <strong>Connect directly, not through the company proxy</strong> for that plugin, or run <code>promptscope plugins direct &lt;name&gt;</code> (<code>--off</code> to undo).</li>
+        <li><strong>The agent never sees the token.</strong> If a tool needs a setting that is missing, the agent is told which one, so it can ask you.</li>
+      </ul>
+
+      <h2 id="jira">Example: Jira<a class="anchor" href="#jira" aria-label="Link to Example: Jira">#</a></h2>
+      <p>The Jira plugin is its own repository, <a href="https://github.com/miladganjali/promptscope-jira-plugin"><code>promptscope-jira-plugin</code></a>:</p>
+      <pre><code>promptscope plugins add https://github.com/miladganjali/promptscope-jira-plugin</code></pre>
+      <p>It runs <code>uvx mcp-atlassian</code>, so it needs <a href="https://docs.astral.sh/uv/">uv</a> on your computer. It works with:</p>
+      <ul>
+        <li><strong>Jira Cloud:</strong> <code>JIRA_URL</code>, <code>JIRA_USERNAME</code> (your email) and <code>JIRA_API_TOKEN</code>.</li>
+        <li><strong>Jira Server / Data Center:</strong> <code>JIRA_URL</code> and <code>JIRA_PERSONAL_TOKEN</code>.</li>
+      </ul>
+      <p>Its two skills:</p>
+      <ul>
+        <li><code>jira-create-ticket</code> checks for duplicates, writes a clear ticket, and asks you before creating it.</li>
+        <li><code>jira-work-on-ticket</code> reads the ticket, moves it to In Progress, comments its progress, and moves it on when the work is done. It asks you before each status change.</li>
+      </ul>
+
+      <h2 id="write">Write your own<a class="anchor" href="#write" aria-label="Link to Write your own">#</a></h2>
+      <ol>
+        <li>Make a repository with <code>promptscope-plugin.json</code> at its root:
+<pre><code>{
+  "name": "tracker",
+  "version": "1.0.0",
+  "description": "Our issue tracker",
+  "requires": ["npx"],
+  "settings": [
+    {"name": "TRACKER_URL", "description": "Its address"},
+    {"name": "TRACKER_TOKEN", "description": "An API token", "secret": true}
+  ],
+  "mcpServers": {
+    "tracker": {
+      "command": "npx",
+      "args": ["-y", "some-tracker-mcp"],
+      "env": {"TRACKER_URL": "${TRACKER_URL}", "TRACKER_TOKEN": "${TRACKER_TOKEN}"}
+    }
+  }
+}</code></pre></li>
+        <li><code>mcpServers</code> has the same shape as Claude Code's <code>.mcp.json</code>. <code>${NAME}</code> is replaced with the setting's value; an optional setting with no value is left out.</li>
+        <li>Names are a-z, 0-9 and <code>-</code>. <code>promptscope</code> is taken.</li>
+        <li>Add skills as <code>skills/&lt;skill&gt;/SKILL.md</code> with front matter (<code>name</code>, <code>description</code>). The description says when to use the skill, so make it specific. Files next to SKILL.md are copied too, up to 5 MB per plugin.</li>
+        <li>Test it from the folder with <code>promptscope plugins add ./tracker</code>, then push it and share the URL.</li>
+      </ol>
+
+      <h2 id="limits">Known limits<a class="anchor" href="#limits" aria-label="Link to Known limits">#</a></h2>
+      <ul>
+        <li>Only MCP servers started with a command (stdio) are supported. Remote <code>url</code> servers aren't supported yet.</li>
+        <li>A plugin server can't ask the agent's client for things such as sampling or roots. PromptScope refuses those requests.</li>
+        <li>A tool call that takes more than 2 minutes fails. The first start may take up to 3 minutes, while <code>uvx</code> or <code>npx</code> downloads the server.</li>
+        <li>Plugins are for the sandbox. Agents you run directly on your computer don't get them.</li>
+      </ul>
+
+      <h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a></h2>
+      <h3>The agent doesn't have the plugin's tools</h3>
+      <p>Start a new agent session. In Claude Code, <code>claude mcp list</code> should show the plugin's server.</p>
+      <h3>"The plugin is not ready"</h3>
+      <p>Run <code>promptscope plugins list</code>: it says what is missing, such as a setting, an approval, or a program like <code>uvx</code>.</p>
+      <h3>Calls time out, or the log shows <code>SSLEOFError</code> / <code>UNEXPECTED_EOF</code></h3>
+      <p>The company proxy drops the connection to the service, which is usual for internal servers on a VPN. Turn on <strong>Connect directly</strong> for the plugin (<code>promptscope plugins direct &lt;name&gt;</code>).</p>
+      <h3>The server fails to start</h3>
+      <p>Its errors are in <code>plugin-&lt;plugin&gt;-&lt;server&gt;.log</code> in PromptScope's log folder.</p>
+
+      <nav class="pager" aria-label="Pages">
+        <a href="containers.html"><small>Previous</small><strong>← Project containers</strong></a>
+        <a class="next" href="index.html"><small>Back to</small><strong>Home →</strong></a>
+      </nav>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>PromptScope · © 2026 Milad GanjAli</span>
+      <span><a href="guide.html">Guide</a> · <a href="agents.html">Agents</a> · <a href="proxy.html">Proxy &amp; captures</a> · <a href="sandbox.html">Sandbox</a> · <a href="containers.html">Containers</a> · <a href="plugins.html">Plugins</a> · <a href="https://github.com/miladganjali/PromptScope">GitHub</a> · <a href="https://github.com/miladganjali/PromptScope/blob/main/LICENSE.md">License</a></span>
+    </div>
+  </footer>
+
+  <script src="assets/main.js"></script>
+</body>
+</html>

@@ -154,10 +154,12 @@ pub fn list_calls(log_dir: &Path) -> Vec<Call> {
 /// Whether a request that reached the intercept proxy is for this server: `/mcp` in origin
 /// form (from the relay) or addressed to the relay itself.
 pub fn is_mcp_request<B>(req: &Request<B>) -> bool {
-    let path = req.uri().path();
-    if path != "/mcp" {
-        return false;
-    }
+    req.uri().path() == "/mcp" && addressed_to_relay(req)
+}
+
+/// Whether a request is in origin form (from the relay) or addressed to the relay itself,
+/// `127.0.0.1:3128` in the sandbox.
+pub(crate) fn addressed_to_relay<B>(req: &Request<B>) -> bool {
     match req.uri().authority() {
         None => true,
         Some(a) => matches!(a.host(), "127.0.0.1" | "localhost") && a.port_u16() == Some(3128),
@@ -235,7 +237,7 @@ fn tools() -> Value {
     ])
 }
 
-type ToolResult = Result<String, String>;
+pub(crate) type ToolResult = Result<String, String>;
 
 impl Server {
     pub fn new(setup: Setup, sink: EventSink, log_dir: PathBuf) -> Arc<Self> {
@@ -446,38 +448,12 @@ impl Server {
 
     /// Show the call in PromptScope and keep it in the log folder.
     fn record(&self, tool: &str, args: &Value, result: &ToolResult) {
-        let (ok, text) = match result {
-            Ok(t) => (true, t),
-            Err(e) => (false, e),
+        let args = if tool == "run_on_host" {
+            command_line(args)
+        } else {
+            describe_args(args)
         };
-        let first = text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        let call = Call {
-            at: Utc::now(),
-            tool: tool.to_string(),
-            args: if tool == "run_on_host" {
-                command_line(args)
-            } else {
-                describe_args(args)
-            },
-            ok,
-            result: first.chars().take(200).collect(),
-        };
-        if let Ok(line) = serde_json::to_string(&call) {
-            use std::io::Write;
-            let _ = std::fs::create_dir_all(&self.log_dir);
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.log_dir.join(CALLS_FILE))
-            {
-                let _ = writeln!(f, "{line}");
-            }
-        }
-        (self.sink)(ProxyEvent::ToolCall(call));
+        record_call(&self.log_dir, &self.sink, tool, args, result);
     }
 
     /// Run a tool. `Err` is shown to the agent as a failed call.
@@ -633,9 +609,11 @@ impl Server {
                 // Run exactly what was checked: the resolved configuration, not the files,
                 // which may change in between.
                 let resolved = resolved_file(dir, &cfg).map_err(|e| format!("{e:#}"))?;
+                // Services keep their `profiles` in it, so the same ones are turned on.
                 let pinned = Project {
                     dir: dir.clone(),
                     files: vec![resolved],
+                    profiles: pc.profiles.clone(),
                 };
                 let mut out = String::new();
                 let refs: Vec<&str> = services.iter().map(String::as_str).collect();
@@ -884,7 +862,7 @@ fn command_line(args: &Value) -> String {
     line
 }
 
-fn describe_args(args: &Value) -> String {
+pub(crate) fn describe_args(args: &Value) -> String {
     let Some(m) = args.as_object() else {
         return String::new();
     };
@@ -901,15 +879,53 @@ fn describe_args(args: &Value) -> String {
         .join(" ")
 }
 
-fn rpc_result(id: Value, result: Value) -> Value {
+/// Show a tool call in PromptScope and keep it in the log folder's `CALLS_FILE`.
+pub(crate) fn record_call(
+    log_dir: &Path,
+    sink: &EventSink,
+    tool: &str,
+    args: String,
+    result: &ToolResult,
+) {
+    let (ok, text) = match result {
+        Ok(t) => (true, t),
+        Err(e) => (false, e),
+    };
+    let first = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let call = Call {
+        at: Utc::now(),
+        tool: tool.to_string(),
+        args,
+        ok,
+        result: first.chars().take(200).collect(),
+    };
+    if let Ok(line) = serde_json::to_string(&call) {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(log_dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join(CALLS_FILE))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    sink(ProxyEvent::ToolCall(call));
+}
+
+pub(crate) fn rpc_result(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+pub(crate) fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
+pub(crate) fn json_response(status: StatusCode, v: &Value) -> Response<Body> {
     let mut r = Response::new(Body::from(v.to_string()));
     *r.status_mut() = status;
     r.headers_mut().insert(

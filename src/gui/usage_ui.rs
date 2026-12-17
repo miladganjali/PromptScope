@@ -216,13 +216,34 @@ impl App {
             }
             (t, cost)
         });
-        ui.horizontal(|ui| {
+        // The choices on one line (wrapping when narrow), the totals on their own: the two
+        // never share a row, so they can't overlap.
+        ui.horizontal_wrapped(|ui| {
             self.tabs_ui(ui);
-            ui.add_space(10.0);
+            ui.add_space(theme::S2);
             if let Some(i) = theme::segmented(ui, &PERIODS, self.usage.period, 64.0) {
                 self.usage.period = i;
             }
             self.account_filter_ui(ui);
+        });
+        ui.add_space(theme::S2);
+        ui.horizontal(|ui| {
+            match total {
+                Some((t, cost)) => {
+                    ui.label(RichText::new(money(cost)).size(22.0).strong().color(p.strong))
+                        .on_hover_text("For every project in this period");
+                    ui.label(
+                        RichText::new(format!("at API price · {} tokens", count(t.total())))
+                            .color(p.muted),
+                    );
+                }
+                None => {
+                    ui.label(RichText::new("Adding up…").color(p.muted));
+                }
+            }
+            if self.usage.pending.is_some() {
+                ui.spinner();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Prices…")
@@ -232,23 +253,14 @@ impl App {
                     self.show_settings = true;
                     self.show_prices = true;
                 }
-                if let Some((t, cost)) = total {
-                    badge(ui, format!("{} tokens", count(t.total())), p.muted);
-                    badge(ui, format!("{} at API price", money(cost)), p.accent)
-                        .on_hover_text("For every project in this period");
-                }
-                if self.usage.pending.is_some() {
-                    ui.spinner();
-                }
             });
         });
-        ui.label(
-            RichText::new(format!(
-                "Cost is what these tokens would cost at the provider's API list price ({}). A subscription such as Claude Pro is billed differently.",
+        theme::hint(
+            ui,
+            &format!(
+                "What these tokens would cost at the provider's list price ({}). A subscription such as Claude Pro is billed differently.",
                 prices::AS_OF
-            ))
-            .small()
-            .color(p.muted),
+            ),
         );
         ui.add_space(6.0);
 
@@ -553,9 +565,9 @@ fn charts_card(ui: &mut egui::Ui, chart: &usage::Chart, tokens: &mut bool) {
             usage::Step::Week => "per week",
         };
         ui.horizontal(|ui| {
-            let what = if *tokens { "TOKENS" } else { "COST" };
+            let what = if *tokens { "Tokens" } else { "Cost" };
             ui.label(
-                RichText::new(format!("{what} {}", per.to_uppercase()))
+                RichText::new(format!("{what} {per}"))
                     .small()
                     .strong()
                     .color(p.muted),
@@ -575,13 +587,13 @@ fn charts_card(ui: &mut egui::Ui, chart: &usage::Chart, tokens: &mut bool) {
                 ui.columns_const(|[left, right]| {
                     left.set_width(left.available_width());
                     super::chart_ui::time_chart(left, chart, tokens);
-                    right.label(RichText::new("BY MODEL").small().strong().color(p.muted));
+                    right.label(RichText::new("By model").small().strong().color(p.muted));
                     super::chart_ui::model_chart(right, chart, tokens);
                 });
             } else {
                 super::chart_ui::time_chart(ui, chart, tokens);
                 ui.add_space(8.0);
-                ui.label(RichText::new("BY MODEL").small().strong().color(p.muted));
+                ui.label(RichText::new("By model").small().strong().color(p.muted));
                 super::chart_ui::model_chart(ui, chart, tokens);
             }
         };
@@ -665,15 +677,15 @@ fn project_ui(
 }
 
 const COLS: [(&str, f32); 10] = [
-    ("STARTED", 104.0),
-    ("LENGTH", 66.0),
-    ("FROM", 76.0),
-    ("MODEL", 200.0),
-    ("CALLS", 48.0),
-    ("INPUT", 62.0),
+    ("Started", 104.0),
+    ("Length", 66.0),
+    ("From", 76.0),
+    ("Model", 200.0),
+    ("Calls", 48.0),
+    ("Input", 62.0),
     ("C. WRITE", 72.0),
     ("C. READ", 72.0),
-    ("OUTPUT", 64.0),
+    ("Output", 64.0),
     ("COST", 70.0),
 ];
 

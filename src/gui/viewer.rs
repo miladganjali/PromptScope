@@ -26,14 +26,14 @@ fn part(ui: &mut egui::Ui, p: &Part) {
     match p {
         Part::Text(t) => text(ui, t),
         Part::Thinking(t) => {
-            ui.label(RichText::new("💭 Thinking").italics().weak());
+            ui.label(RichText::new("Thinking").italics().weak());
             text(ui, t);
         }
         Part::ToolCall { name, id, input } => {
             let id = id.as_ref().map(|i| format!("  ({i})")).unwrap_or_default();
             let p = pal(ui);
             ui.label(
-                RichText::new(format!("⚙ Tool call  {name}{id}"))
+                RichText::new(format!("Tool call  {name}{id}"))
                     .strong()
                     .color(p.accent),
             );
@@ -108,7 +108,7 @@ pub(super) fn show(ui: &mut egui::Ui, v: &Viewer) -> Option<String> {
             badge(ui, format!("{i} in → {o} out"), p.accent);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("📄 Open .md file").clicked()
+            if ui.button("Open as Markdown").clicked()
                 && let Err(e) = open_path(&m.md_path(&v.log_dir))
             {
                 err = Some(format!("{e:#}"));

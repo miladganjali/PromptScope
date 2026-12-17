@@ -5,6 +5,7 @@ mod accounts_ui;
 mod chart_ui;
 mod containers_ui;
 mod host_ui;
+mod plugins_ui;
 mod sandbox_ui;
 mod theme;
 mod usage_ui;
@@ -244,7 +245,6 @@ impl App {
                     .strong()
                     .color(p.strong),
             );
-            ui.label(RichText::new("see what your agent sends to the model").color(p.muted));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dark = self.settings.dark;
@@ -256,7 +256,7 @@ impl App {
                 if ui
                     .add(
                         egui::Button::new(RichText::new(icon).size(15.0))
-                            .min_size(egui::vec2(30.0, 26.0)),
+                            .min_size(egui::vec2(32.0, 28.0)),
                     )
                     .on_hover_text(tip)
                     .clicked()
@@ -266,7 +266,7 @@ impl App {
                     self.save();
                 }
                 if ui
-                    .add(egui::Button::new("⚙  Settings").min_size(egui::vec2(0.0, 26.0)))
+                    .add(egui::Button::new("Settings").min_size(egui::vec2(0.0, 28.0)))
                     .on_hover_text("Port, log folder, company proxy, reset the sandbox")
                     .clicked()
                 {
@@ -276,7 +276,7 @@ impl App {
                 // One status for everything that runs.
                 let mut any = false;
                 if self.sandbox.running() {
-                    badge(ui, "● Sandbox running", p.success)
+                    badge(ui, "● Sandbox is running", p.success)
                         .on_hover_text("Its model calls appear in the list");
                     any = true;
                 }
@@ -290,7 +290,7 @@ impl App {
                     any = true;
                 }
                 if !any {
-                    badge(ui, "○ Nothing running", p.muted);
+                    badge(ui, "Nothing is running", p.muted);
                 }
             });
         });
@@ -422,26 +422,25 @@ impl App {
         let sandbox = self.settings.run_in_sandbox;
         card(ui, |ui| {
             section_title(ui, "Where does the agent run?");
-            ui.add_space(4.0);
+            ui.add_space(theme::S2);
             let w = (ui.available_width() - 4.0) / 2.0;
             if let Some(i) = theme::segmented(
                 ui,
-                &["🖥  In the sandbox", "💻  On this computer"],
+                &["In the sandbox", "On this computer"],
                 if sandbox { 0 } else { 1 },
                 w,
             ) {
                 self.settings.run_in_sandbox = i == 0;
                 self.save();
             }
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(if sandbox {
-                    "Recommended. Agents run in a Linux sandbox in Docker, and PromptScope sees every call they make, HTTPS included."
+            ui.add_space(theme::S1);
+            theme::hint(
+                ui,
+                if sandbox {
+                    "Recommended. The agent runs in a Docker box, and you see every call it makes."
                 } else {
-                    "The agent runs here as usual, pointed at PromptScope with a base URL. Works for agents that let you change it."
-                })
-                .small()
-                .color(p.muted),
+                    "The agent runs here as usual. Works only for agents that let you change their server address."
+                },
             );
             // What runs in the other mode keeps running: say so, with a way back.
             let other = if sandbox {
@@ -452,7 +451,7 @@ impl App {
                 self.sandbox.running().then_some("The sandbox is running.")
             };
             if let Some(text) = other {
-                ui.add_space(4.0);
+                ui.add_space(theme::S2);
                 theme::note(
                     ui,
                     &format!("{text} Switch back to stop it."),
@@ -461,17 +460,26 @@ impl App {
                 );
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(theme::S3);
         if sandbox {
             card(ui, |ui| self.sandbox_ui(ui));
-            if self.sandbox_ready() {
-                ui.add_space(10.0);
-                card(ui, |ui| self.containers_ui(ui));
-            }
-            if self.settings.project_dir.is_some() {
-                ui.add_space(10.0);
-                card(ui, |ui| self.host_ui(ui));
-            }
+            // The extras, folded away: each row says how it stands.
+            ui.add_space(theme::S3);
+            card(ui, |ui| {
+                section_title(ui, "More");
+                theme::hint(ui, "Optional. What else the agents in the sandbox may use.");
+                ui.add_space(theme::S2);
+                if self.sandbox_ready() {
+                    self.containers_ui(ui);
+                    ui.separator();
+                }
+                // Installing plugins and their settings need no sandbox yet.
+                self.plugins_ui(ui);
+                if self.settings.project_dir.is_some() {
+                    ui.separator();
+                    self.host_ui(ui);
+                }
+            });
         } else {
             card(ui, |ui| self.local_ui(ui));
         }
@@ -489,6 +497,8 @@ impl App {
             .and_then(find_agent)
             .is_some();
 
+        section_title(ui, "Get started");
+        ui.add_space(theme::S2);
         theme::step(
             ui,
             1,
@@ -511,12 +521,12 @@ impl App {
             self.save();
         }
 
-        ui.add_space(10.0);
+        ui.add_space(theme::S4);
         theme::step(ui, 2, "Start logging", running);
-        let size = egui::vec2(ui.available_width(), 34.0);
+        let size = egui::vec2(ui.available_width(), theme::BUTTON_H);
         if running {
             if ui
-                .add(theme::danger_button(&p, "■  Stop logging").min_size(size))
+                .add(theme::danger_button(&p, "Stop logging").min_size(size))
                 .clicked()
             {
                 self.stop();
@@ -524,7 +534,7 @@ impl App {
         } else if ui
             .add_enabled(
                 agent_chosen,
-                primary_button(&p, "▶  Start logging").min_size(size),
+                primary_button(&p, "Start logging").min_size(size),
             )
             .on_disabled_hover_text("Choose an agent first")
             .clicked()
@@ -540,14 +550,10 @@ impl App {
             }
         }
 
-        ui.add_space(10.0);
+        ui.add_space(theme::S4);
         theme::step(ui, 3, "Start your agent", false);
         if !agent_chosen {
-            ui.label(
-                RichText::new("Choose an agent in step 1 to see how to start it.")
-                    .small()
-                    .color(p.muted),
-            );
+            theme::hint(ui, "Choose an agent in step 1 to see how to start it.");
             return;
         }
         self.sync_proxy_setting();
@@ -701,7 +707,7 @@ impl App {
 
                 ui.add_space(10.0);
                 let prices = egui::CollapsingHeader::new(
-                    RichText::new("PRICES").small().strong().color(p.muted),
+                    RichText::new("Prices").small().strong().color(p.muted),
                 )
                 .id_salt("settings-prices");
                 let prices = if std::mem::take(&mut self.show_prices) {
@@ -837,19 +843,20 @@ impl App {
         let caption = |ui: &mut egui::Ui, s: &str| {
             ui.label(RichText::new(s).small().strong().weak());
         };
-        caption(ui, "POWERSHELL");
+        caption(ui, "PowerShell");
         code_box(ui, &ps, "ps");
-        caption(ui, "BASH / ZSH");
+        caption(ui, "Bash or zsh");
         code_box(ui, &sh, "sh");
         for n in &p.setup.notes {
             ui.label(RichText::new(format!("Note: {n}")).small().weak());
         }
         ui.add_space(8.0);
+        self.terminal_picker(ui);
         let can_launch = self.running.is_some() && self.settings.project_dir.is_some();
         let resp = ui.add_enabled(
             can_launch,
-            primary_button(&pal(ui), "🚀  Launch agent in project folder")
-                .min_size(egui::vec2(ui.available_width(), 34.0)),
+            primary_button(&pal(ui), "Open the agent in a terminal")
+                .min_size(egui::vec2(ui.available_width(), theme::BUTTON_H)),
         );
         let resp = if self.running.is_none() {
             resp.on_disabled_hover_text("Start the logger first")
@@ -860,10 +867,14 @@ impl App {
             && let Some(dir) = &self.settings.project_dir
         {
             self.message = Some(
-                match p
-                    .prepare_account()
-                    .and_then(|()| launch_agent(dir, &p.setup.env, p.setup.command.as_deref()))
-                {
+                match p.prepare_account().and_then(|()| {
+                    launch_agent(
+                        dir,
+                        &p.setup.env,
+                        p.setup.command.as_deref(),
+                        self.settings.terminal.as_deref(),
+                    )
+                }) {
                     Ok(term) => (false, format!("Opened {term} in {}", dir.display())),
                     Err(e) => (true, format!("{e:#}")),
                 },
@@ -910,7 +921,7 @@ impl App {
                     }
                 }
                 None => {
-                    badge(ui, format!("{n} captured"), p.accent);
+                    badge(ui, format!("{n} captured"), p.muted);
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping")
                         .on_hover_text("Token counts and other calls that are not logged");
@@ -936,12 +947,12 @@ impl App {
 
         // Fixed columns; the path takes the rest. The heading stays put above the list.
         const COLS: [(&str, f32); 6] = [
-            ("TIME", 78.0),
-            ("FROM", 112.0),
-            ("MODEL", 220.0),
-            ("STATUS", 62.0),
-            ("DURATION", 84.0),
-            ("TOKENS IN → OUT", 150.0),
+            ("Time", 78.0),
+            ("From", 112.0),
+            ("Model", 220.0),
+            ("Status", 62.0),
+            ("Duration", 84.0),
+            ("Tokens in → out", 150.0),
         ];
         let row_h = 26.0;
         let font = egui::TextStyle::Body.resolve(ui.style());
@@ -965,7 +976,7 @@ impl App {
         };
         let (head, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
-        let names: Vec<&str> = COLS.iter().map(|(n, _)| *n).chain(["PATH"]).collect();
+        let names: Vec<&str> = COLS.iter().map(|(n, _)| *n).chain(["Path"]).collect();
         for (cell, name) in cells(head).into_iter().zip(names) {
             ui.painter_at(cell).text(
                 cell.left_center(),
@@ -1089,7 +1100,7 @@ impl App {
                             };
                             text(c[0], local_time(m.started_at), &mono, p.text);
                             let (from, from_color) = if m.agent == "sandbox" {
-                                ("Sandbox".to_string(), p.teal)
+                                ("Sandbox".to_string(), p.text)
                             } else {
                                 (
                                     find_agent(&m.agent)
@@ -1111,7 +1122,7 @@ impl App {
                                 c[2],
                                 m.model.clone().unwrap_or_else(|| "?".into()),
                                 &font,
-                                p.accent,
+                                p.strong,
                             );
                             // Status as a small pill.
                             let color = theme::status_color(&p, m.status);
@@ -1239,7 +1250,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.header_ui(ui));
         egui::Panel::left("setup")
             .resizable(true)
-            .default_size(400.0)
+            .default_size(420.0)
             .show_separator_line(false)
             .frame(Frame::new().fill(p.bg).inner_margin(Margin {
                 left: 12,
@@ -1282,8 +1293,8 @@ impl eframe::App for App {
                         None => empty_state(
                             ui,
                             icon.as_ref(),
-                            "Nothing selected",
-                            "Click a request above (or use ↑ ↓) to see what the agent sent and what the model replied.",
+                            "Pick a call",
+                            "Click a call above, or use the arrow keys, to see what the agent sent and what came back.",
                         ),
                     });
             });
@@ -1344,6 +1355,38 @@ fn empty_state(ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, title: &st
 }
 
 /// Read-only, selectable monospace text in a framed box, with a Copy button.
+impl App {
+    /// "Opens in: [terminal]", on Windows, where the user picks the terminal to open.
+    pub(super) fn terminal_picker(&mut self, ui: &mut egui::Ui) {
+        use crate::launch::Terminal;
+        let found = Terminal::available();
+        if found.is_empty() {
+            return;
+        }
+        let current = self
+            .settings
+            .terminal
+            .as_deref()
+            .and_then(Terminal::from_id)
+            .filter(|t| found.contains(t))
+            .unwrap_or(Terminal::PowerShell);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Opens in").small().color(pal(ui).muted));
+            egui::ComboBox::from_id_salt(("terminal", ui.scope_id()))
+                .selected_text(current.label())
+                .show_ui(ui, |ui| {
+                    for t in found {
+                        if ui.selectable_label(*t == current, t.label()).clicked() && *t != current
+                        {
+                            self.settings.terminal = Some(t.id().to_string());
+                            self.save();
+                        }
+                    }
+                });
+        });
+    }
+}
+
 pub(crate) fn code_box(ui: &mut egui::Ui, text: &str, id: &str) {
     let p = pal(ui);
     ui.push_id(id, |ui| {
