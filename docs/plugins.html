@@ -89,12 +89,19 @@
       </ul>
 
       <h2 id="install">Install one<a class="anchor" href="#install" aria-label="Link to Install one">#</a></h2>
-      <p>In the window, open <strong>Plugins</strong> below the sandbox steps, paste a git URL or pick a folder, and click <strong>Get</strong>. From a terminal:</p>
+      <p>In the window, open <strong>Plugins</strong> in the <strong>More</strong> card, under the sandbox. Paste a git URL or pick a folder, and click <strong>Get</strong>. From a terminal:</p>
       <pre><code>promptscope plugins add https://github.com/miladganjali/promptscope-jira-plugin</code></pre>
       <p>PromptScope shows what the plugin runs on your computer and asks you to approve it. It installs nothing before you say yes.</p>
+      <p>The <strong>Plugins</strong> row shows how your plugins stand: <strong>None</strong>, <strong>2 ready</strong>, or <strong>1 needs attention</strong>. It opens by itself when a plugin starts needing you, for example when a required setting is empty.</p>
 
       <h2 id="settings">Settings and secrets<a class="anchor" href="#settings" aria-label="Link to Settings and secrets">#</a></h2>
-      <p>Most plugins need a few settings, such as an address and a token. Set them under the plugin's <strong>Settings</strong>, or:</p>
+      <p>Most plugins need a few settings, such as an address and a token. In the window, fill them in under the plugin's <strong>Settings</strong> and click <strong>Save settings</strong> (or press Enter in any field):</p>
+      <ul>
+        <li><strong>One button saves them all.</strong></li>
+        <li><strong>A required setting left empty stops the save.</strong> Nothing is saved, and the empty field is marked in red.</li>
+        <li><strong>An empty secret field keeps the saved secret.</strong> To clear a secret, use the command below with an empty value, or remove the plugin.</li>
+      </ul>
+      <p>From a terminal:</p>
       <pre><code>promptscope plugins set jira JIRA_URL https://yourcompany.atlassian.net
 promptscope plugins set jira JIRA_API_TOKEN</code></pre>
       <p>A secret is always typed when asked, and doesn't show on screen. It's kept in your computer's credential store: Windows Credential Manager, the macOS Keychain, or the Linux Secret Service. It's never written to PromptScope's settings file.</p>

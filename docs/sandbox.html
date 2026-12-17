@@ -189,7 +189,7 @@ apt-get install -y curl gnupg</pre></div>
       <p>Downloads also go through PromptScope. If <code>apt-get</code> or <code>curl</code> can't connect, see <a href="#troubleshooting">An app says it has no internet</a>.</p>
 
       <h2 id="host">Programs on this computer<a class="anchor" href="#host" aria-label="Link to Programs on this computer">#</a></h2>
-      <p>Some work is faster or only possible on your own computer: <code>yarn install</code> and builds on a big project, or Blender and Unreal. Under <strong>Sandbox → Programs on this computer</strong>, list the programs agents in the sandbox may run there, per project. Type a name (<code>yarn</code>, <code>node</code>, <code>blender</code>) to find it on your PATH, or <strong>Browse…</strong> for the program file.</p>
+      <p>Some work is faster or only possible on your own computer: <code>yarn install</code> and builds on a big project, or Blender and Unreal. Under <strong>More → Programs on this computer</strong>, below the sandbox, list the programs agents in the sandbox may run there, per project. Type a name (<code>yarn</code>, <code>node</code>, <code>blender</code>) to find it on your PATH, or <strong>Browse…</strong> for the program file.</p>
       <p>The agents get two tools: <code>host_programs</code> lists them, and <code>run_on_host</code> runs one in the project folder on your computer. It takes a program and its arguments, with no shell, so nothing can be chained onto an allowed command. Paths under <code>/workspace</code> become the project folder. Start a new agent session after changing the list.</p>
       <p>For each program you choose:</p>
       <ul>
