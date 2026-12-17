@@ -945,12 +945,12 @@ mod tests {
     fn a_background_run_is_read_and_stopped() {
         let t = project();
         let (exe, args) = if cfg!(windows) {
+            // cmd starts at once; PowerShell can take over 20 s on a fresh CI machine.
             (
-                "powershell.exe",
+                "cmd.exe",
                 s(&[
-                    "-NoProfile",
-                    "-Command",
-                    "Write-Output 'Local: http://localhost:5173'; Start-Sleep 60",
+                    "/C",
+                    "echo Local: http://localhost:5173& ping -n 61 127.0.0.1 >nul",
                 ]),
             )
         } else {
@@ -963,7 +963,8 @@ mod tests {
         server.path = PathBuf::from(exe);
         let p = prepare(&[server], t.path(), "server", &args, None).unwrap();
         let id = start(&p, t.path()).unwrap();
-        let out = output(id, 20, Some("Local:"), Duration::from_secs(20)).unwrap();
+        // Returns as soon as the line shows; the long limit only spares a slow machine.
+        let out = output(id, 20, Some("Local:"), Duration::from_secs(60)).unwrap();
         assert!(
             out.contains("running") && out.contains("shows `Local:`"),
             "{out}"
