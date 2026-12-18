@@ -111,6 +111,7 @@ async fn start_with(
         token: "tok123".into(),
         passthrough: vec![],
         allow_own_addresses: true,
+        mic: None,
     };
     let h = start(cfg, Arc::new(move |ev| e.lock().unwrap().push(ev)))
         .await

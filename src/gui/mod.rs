@@ -112,6 +112,8 @@ enum NoteKind {
     Tool {
         ok: bool,
     },
+    /// An agent in the sandbox finished or waits for the user.
+    Agent,
 }
 
 fn call_row(c: &crate::mcp::Call) -> Row {
@@ -275,6 +277,11 @@ impl App {
                 ui.add_space(10.0);
                 // One status for everything that runs.
                 let mut any = false;
+                if self.sandbox.mic_live() {
+                    badge(ui, "● Sandbox is listening", p.error).on_hover_text(
+                        "An agent in the sandbox is using your microphone. Turn off \"Let agents use my microphone\" to stop it.",
+                    );
+                }
                 if self.sandbox.running() {
                     badge(ui, "● Sandbox is running", p.success)
                         .on_hover_text("Its model calls appear in the list");
@@ -409,6 +416,27 @@ impl App {
                 ProxyEvent::ToolCall(c) => {
                     self.sandbox_tool_called(&c.tool);
                     call_row(&c)
+                }
+                ProxyEvent::Microphone(e) => Row::Note {
+                    at: e.at(),
+                    text: e.text(),
+                    kind: match e {
+                        crate::mic::Event::Refused { .. } => NoteKind::Warning,
+                        crate::mic::Event::Failed { .. } => NoteKind::Error,
+                        _ => NoteKind::Agent,
+                    },
+                },
+                ProxyEvent::AgentNotice(n) => {
+                    // The desktop notification is shown already; also flash the taskbar.
+                    self.ctx
+                        .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    Row::Note {
+                        at: n.at,
+                        text: n.text(),
+                        kind: NoteKind::Agent,
+                    }
                 }
             };
             self.rows.push(row);
@@ -905,13 +933,16 @@ impl App {
             .map(|r| r.log_dir.clone())
             .unwrap_or_else(|| self.log_dir());
         let p = pal(ui);
-        ui.horizontal(|ui| {
+        // Wraps when the panel is narrow: the buttons move to a line of their own rather than
+        // being drawn on top of the count.
+        ui.horizontal_wrapped(|ui| {
             let n = self.capture_count();
             self.tabs_ui(ui);
             ui.add_space(6.0);
             match &self.session_filter {
                 Some(f) => {
-                    badge(ui, format!("{} of {n}", f.bases.len()), p.accent);
+                    let shown = format!("{} of {n}", f.bases.len());
+                    theme::wrapping(ui, "count", |ui| badge(ui, shown, p.accent));
                     if ui
                         .button(format!("{}  ✕", f.label))
                         .on_hover_text("Show every request again")
@@ -921,25 +952,27 @@ impl App {
                     }
                 }
                 None => {
-                    badge(ui, format!("{n} captured"), p.muted);
+                    theme::wrapping(ui, "count", |ui| {
+                        badge(ui, format!("{n} captured"), p.muted)
+                    });
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping")
                         .on_hover_text("Token counts and other calls that are not logged");
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Open log folder").clicked() {
-                    let _ = std::fs::create_dir_all(&dir);
-                    if let Err(e) = open_path(&dir) {
-                        self.message = Some((true, format!("{e:#}")));
-                    }
-                }
+            theme::wrapping_right(ui, "buttons", |ui| {
                 if ui
                     .button("⟳  Reload")
                     .on_hover_text("Read the captures in the log folder again")
                     .clicked()
                 {
                     self.reload_rows();
+                }
+                if ui.button("Open log folder").clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = open_path(&dir) {
+                        self.message = Some((true, format!("{e:#}")));
+                    }
                 }
             });
         });
@@ -1065,6 +1098,22 @@ impl App {
                     }
                     stripe = !stripe;
                     let w = ui.available_width();
+                    // Only the rows on screen are drawn: with thousands of captures, laying
+                    // them all out every frame made the window lag behind the mouse and
+                    // behind its own size. The others just take their room.
+                    let h = if matches!(row, Row::Capture(_)) {
+                        row_h
+                    } else {
+                        NOTE_H
+                    };
+                    let next = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(w, h));
+                    if !ui.is_rect_visible(next) {
+                        ui.add_space(h + ui.spacing().item_spacing.y);
+                        if scroll_to == Some(i) {
+                            ui.scroll_to_rect(next, None);
+                        }
+                        continue;
+                    }
                     match row {
                         Row::Capture(m) => {
                             let (rect, resp) =
@@ -1171,9 +1220,10 @@ impl App {
                                 NoteKind::Error => (p.error, Some("error")),
                                 NoteKind::Tool { ok: true } => (p.accent, Some("containers")),
                                 NoteKind::Tool { ok: false } => (p.warn, Some("containers")),
+                                NoteKind::Agent => (p.accent, Some("agent")),
                             };
                             let (rect, resp) =
-                                ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());
+                                ui.allocate_exact_size(egui::vec2(w, NOTE_H), egui::Sense::hover());
                             let c = cells(rect);
                             ui.painter_at(c[0]).text(
                                 c[0].left_center(),
@@ -1217,6 +1267,9 @@ impl App {
         }
     }
 }
+
+/// The height of a note row in the Requests list (a capture row is 26).
+const NOTE_H: f32 = 22.0;
 
 /// The path of a URL, without the host and query: `/v1/messages`.
 fn url_path(url: &str) -> &str {

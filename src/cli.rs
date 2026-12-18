@@ -143,6 +143,10 @@ pub enum SandboxCmd {
         /// Also open the desktop in the browser.
         #[arg(long)]
         open: bool,
+        /// Let agents in the sandbox use this computer's microphone (their voice input),
+        /// for this run. It opens only while an agent listens.
+        #[arg(long)]
+        mic: bool,
     },
     /// Stop the sandbox.
     Stop,
@@ -648,6 +652,8 @@ fn print_event(ev: ProxyEvent, log_dir: &std::path::Path) {
         ),
         ProxyEvent::WriteError { message, .. } => println!("✗ could not write capture: {message}"),
         ProxyEvent::ToolCall(c) => println!("{} {}", if c.ok { "⚙" } else { "✗" }, c.text()),
+        ProxyEvent::AgentNotice(n) => println!("🔔 {}", n.text()),
+        ProxyEvent::Microphone(e) => println!("🎤 {}", e.text()),
     }
 }
 
@@ -902,7 +908,7 @@ Press Ctrl+C to stop.
             rt.block_on(handle.stop());
         }
         SandboxCmd::Containers { action } => containers(action, &mut settings)?,
-        SandboxCmd::Start { project, open } => {
+        SandboxCmd::Start { project, open, mic } => {
             load_dotenv();
             let env = process_env();
             if let Some(p) = project {
@@ -917,6 +923,10 @@ Press Ctrl+C to stop.
             settings.project_dir = Some(project_dir.clone());
             let token = crate::mitm::new_token();
             let cfg = sb::intercept_config(&settings, &env, &token);
+            if mic && let Some(m) = &cfg.mic {
+                m.set_allowed(true);
+            }
+            let mic_on = cfg.mic.as_ref().is_some_and(|m| m.allowed());
             let ca_cert = crate::mitm::Ca::cert_path(&cfg.ca_dir);
             let rt = tokio::runtime::Runtime::new()?;
             let log_dir = cfg.log_dir.clone();
@@ -946,7 +956,7 @@ Press Ctrl+C to stop.
             let desktop = spec.kind == sb::SandboxKind::Desktop;
             let url = sb::desktop_url(settings.sandbox_desktop_port);
             println!(
-                "\nSandbox running ({}).\n{}  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
+                "\nSandbox running ({}).\n{}  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n  microphone: {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
                 spec.kind.label(),
                 if desktop {
                     format!(
@@ -957,7 +967,12 @@ Press Ctrl+C to stop.
                 },
                 project_dir.display(),
                 handle.addr,
-                settings.log_dir().display()
+                settings.log_dir().display(),
+                if mic_on {
+                    "agents may use it while they listen"
+                } else {
+                    "off (start with --mic to allow voice input)"
+                }
             );
             if open && desktop {
                 // The desktop needs a moment to come up.

@@ -514,6 +514,54 @@ pub fn secondary_button(text: &str) -> Button<'static> {
     Button::new((egui::Atom::grow(), text.to_owned(), egui::Atom::grow()))
 }
 
+/// In a `horizontal_wrapped` row: draw `add` on this line if it fits, else on the next one.
+/// Frames (tab strips, badges, a combo box) don't wrap by themselves: egui places them before
+/// it knows how wide they are. So this goes by the width they took the frame before.
+pub fn wrapping<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.scope_id().with(id);
+    let width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    if width > room(ui) + 0.5 && !line_is_empty(ui) {
+        ui.end_row();
+    }
+    remember_width(ui, id, width, add)
+}
+
+/// Like `wrapping`, but against the right edge: on this line when it fits, else at the right
+/// end of the next line. Never on top of what's to its left.
+pub fn wrapping_right<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.scope_id().with(id);
+    let width = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
+    if width > room(ui) + 0.5 && !line_is_empty(ui) {
+        ui.end_row();
+    }
+    // A pixel to spare: rounding must not push the last button onto a line of its own.
+    ui.add_space((room(ui) - width - 1.0).max(0.0));
+    remember_width(ui, id, width, add)
+}
+
+/// What's left of the current line. (In a wrapping row, `available_width` is the whole row.)
+fn room(ui: &Ui) -> f32 {
+    ui.max_rect().right() - ui.cursor().left()
+}
+
+fn line_is_empty(ui: &Ui) -> bool {
+    ui.cursor().left() <= ui.max_rect().left() + 0.5
+}
+
+fn remember_width<R>(ui: &mut Ui, id: egui::Id, was: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // One line, whatever room is left: the width measured is the one it needs, and the next
+    // frame places it where that fits.
+    let line = egui::UiBuilder::new().layout(egui::Layout::left_to_right(egui::Align::Center));
+    let r = ui.scope_builder(line, add);
+    let width = r.response.rect.width();
+    if (width - was).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, width));
+        // Laid out with last frame's width: draw again with the right one.
+        ui.ctx().request_repaint();
+    }
+    r.inner
+}
+
 /// A small rounded pill with a tinted fill.
 pub fn badge(ui: &mut Ui, text: impl Into<String>, color: Color32) -> egui::Response {
     let p = pal(ui);
@@ -696,6 +744,67 @@ mod width_tests {
             );
         });
         assert!(cards <= 400.0, "cards took {cards}");
+    }
+}
+
+#[cfg(test)]
+mod wrapping_tests {
+    use super::*;
+
+    /// A header like the Requests one, in a panel `width` wide, a few frames on: the rects of
+    /// the badge, the tab strip and the right-hand buttons.
+    fn header(width: f32) -> (Rect, Rect, Rect) {
+        let ctx = egui::Context::default();
+        let mut rects = (Rect::NOTHING, Rect::NOTHING, Rect::NOTHING);
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 400.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let tabs = wrapping(ui, "tabs", |ui| {
+                        segmented(ui, &["Requests", "Usage"], 0, 92.0);
+                        ui.min_rect()
+                    });
+                    let count =
+                        wrapping(ui, "count", |ui| badge(ui, "2783 captured", Color32::GRAY)).rect;
+                    let buttons = wrapping_right(ui, "buttons", |ui| {
+                        let a = ui.button("⟳  Reload").rect;
+                        a.union(ui.button("Open log folder").rect)
+                    });
+                    rects = (tabs, count, buttons);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        rects
+    }
+
+    #[test]
+    fn buttons_share_the_line_when_there_is_room() {
+        let (_, count, buttons) = header(900.0);
+        assert!(buttons.top() < count.bottom(), "{count:?} {buttons:?}");
+        assert!(
+            buttons.right() <= 900.0 && buttons.right() > 880.0,
+            "{buttons:?}"
+        );
+    }
+
+    #[test]
+    fn buttons_wrap_instead_of_covering_the_count() {
+        for width in [300.0, 380.0, 450.0] {
+            let (tabs, count, buttons) = header(width);
+            assert!(
+                !buttons.intersects(count),
+                "at {width}: {count:?} {buttons:?}"
+            );
+            assert!(
+                !buttons.intersects(tabs),
+                "at {width}: {tabs:?} {buttons:?}"
+            );
+            assert!(buttons.right() <= width + 0.5, "at {width}: {buttons:?}");
+        }
     }
 }
 

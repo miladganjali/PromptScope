@@ -53,6 +53,8 @@ pub(super) struct SandboxState {
     /// The build script as the Settings window's editor shows it, while it differs.
     script_edit: Option<String>,
     script_note: Option<(bool, String)>,
+    /// This computer's microphone for the running sandbox (`mic.rs`).
+    mic: Option<Arc<crate::mic::Mic>>,
     pub(super) containers: super::containers_ui::ContainersState,
     pub(super) plugins: super::plugins_ui::PluginsState,
     tx: Sender<Msg>,
@@ -78,6 +80,7 @@ impl Default for SandboxState {
             clip_sync: None,
             script_edit: None,
             script_note: None,
+            mic: None,
             containers: Default::default(),
             plugins: Default::default(),
             tx,
@@ -89,6 +92,11 @@ impl Default for SandboxState {
 impl SandboxState {
     pub(super) fn running(&self) -> bool {
         self.intercept.is_some()
+    }
+
+    /// An agent in the sandbox is using the microphone right now.
+    pub(super) fn mic_live(&self) -> bool {
+        self.mic.as_ref().is_some_and(|m| m.live())
     }
 }
 
@@ -304,6 +312,7 @@ impl App {
         let token = mitm::new_token();
         let cfg = sb::intercept_config(&self.settings, &self.env, &token);
         let ca_cert = mitm::Ca::cert_path(&cfg.ca_dir);
+        self.sandbox.mic = cfg.mic.clone();
         if self.loaded_dir.as_ref() != Some(&cfg.log_dir) {
             self.reload_rows();
         }
@@ -345,6 +354,9 @@ impl App {
     }
 
     fn sandbox_stop(&mut self) {
+        if let Some(m) = self.sandbox.mic.take() {
+            m.set_allowed(false);
+        }
         if let Some(h) = self.sandbox.intercept.take() {
             self.rt.block_on(h.stop());
         }
@@ -732,6 +744,39 @@ impl App {
                 theme::note(ui, msg, p.error, p.error);
             } else {
                 theme::note(ui, msg, p.accent, p.text);
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Agents").small().strong().color(p.muted));
+        let mut notify = self.settings.notify_agents;
+        if ui
+            .checkbox(&mut notify, "Notify me when an agent finishes or needs me")
+            .on_hover_text("Claude Code and Codex in the sandbox show a notification on this computer when they finish a task or wait for your answer or permission.")
+            .changed()
+        {
+            self.settings.notify_agents = notify;
+            self.save();
+            if self.sandbox.running() {
+                // configure_agents reads the saved setting; agents started from now on use it.
+                if let Err(e) = sb::configure_agents(
+                    &self.settings.containers(),
+                    &self.settings.plugins,
+                    &self.settings.accounts,
+                ) {
+                    self.sandbox.message = Some((true, format!("{e:#}")));
+                }
+            }
+        }
+        let mut mic = self.settings.sandbox_mic;
+        if ui
+            .checkbox(&mut mic, "Let agents use my microphone")
+            .on_hover_text("For Claude Code's and Codex's voice input in the sandbox. Your microphone opens only while an agent there listens, and the top bar says so. Off: they hear silence.")
+            .changed()
+        {
+            self.settings.sandbox_mic = mic;
+            self.save();
+            if let Some(m) = &self.sandbox.mic {
+                m.set_allowed(mic);
             }
         }
     }

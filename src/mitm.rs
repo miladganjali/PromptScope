@@ -224,6 +224,8 @@ pub struct InterceptConfig {
     /// Only for tests, whose fake servers run on this computer: let the sandbox reach this
     /// computer's own addresses (`egress.rs`). Always false in PromptScope.
     pub allow_own_addresses: bool,
+    /// This computer's microphone for the sandbox (`mic.rs`); `None`: never.
+    pub mic: Option<Arc<crate::mic::Mic>>,
 }
 
 struct State {
@@ -235,6 +237,9 @@ struct State {
     allow_own_addresses: bool,
     mcp: Option<Arc<crate::mcp::Server>>,
     plugins: Option<Arc<crate::plugins::Bridge>>,
+    notify: crate::notify::Notifier,
+    mic: Option<Arc<crate::mic::Mic>>,
+    sink: EventSink,
     /// For ports on this computer the user opened to the sandbox: never through the
     /// company proxy.
     direct: reqwest::Client,
@@ -269,6 +274,8 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
             cfg.log_dir.clone(),
         )
     });
+    let notify = crate::notify::Notifier::new(sink.clone());
+    let event_sink = sink.clone();
     let shared = Shared::new(
         "sandbox",
         cfg.log_dir.clone(),
@@ -310,6 +317,9 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
             .collect(),
         company_proxy: cfg.company_proxy,
         allow_own_addresses: cfg.allow_own_addresses,
+        notify,
+        mic: cfg.mic,
+        sink: event_sink,
         mcp,
         plugins,
         direct: crate::proxy::build_client(None)?,
@@ -397,6 +407,17 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
         return match &st.plugins {
             Some(b) => b.clone().handle(plugin, server, req).await,
             None => simple(StatusCode::NOT_FOUND, "PromptScope: no plugins here"),
+        };
+    }
+
+    if crate::notify::is_notify_request(&req) {
+        return st.notify.handle(req).await;
+    }
+
+    if crate::mic::is_mic_request(&req) {
+        return match &st.mic {
+            Some(m) => m.handle(&req, &st.sink),
+            None => simple(StatusCode::NOT_FOUND, "PromptScope: no microphone here"),
         };
     }
 
@@ -663,11 +684,179 @@ async fn intercept(
         let st = st.clone();
         let upstream = upstream.clone();
         let req = with_account(req.map(Body::new), account.as_deref());
-        async move { Ok::<_, Infallible>(forward(&st.shared, &upstream, req).await) }
+        async move {
+            Ok::<_, Infallible>(if is_upgrade(&req) {
+                upgrade(&st, &upstream, req).await
+            } else {
+                forward(&st.shared, &upstream, req).await
+            })
+        }
     });
     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-        .serve_connection(TokioIo::new(tls), svc)
+        .serve_connection_with_upgrades(TokioIo::new(tls), svc)
         .await;
+}
+
+/// A WebSocket (or other HTTP/1.1 upgrade) request: `forward`'s HTTP client cannot carry one.
+fn is_upgrade<B>(req: &Request<B>) -> bool {
+    req.headers().contains_key(header::UPGRADE)
+        && req
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+/// Pass an upgrade request inside a decrypted tunnel to the real server over a TLS connection
+/// of its own and, when it switches protocols, splice the two connections. Speech input
+/// (Claude Code's voice mode) is a WebSocket like this. Not a model call: no capture, a
+/// housekeeping line only.
+async fn upgrade(st: &Arc<State>, upstream: &Upstream, mut req: Request<Body>) -> Response<Body> {
+    let path = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "/".into());
+    let shown = format!(
+        "https://{}{}",
+        upstream.host,
+        path.split('?').next().unwrap_or("/")
+    );
+    let client_side = hyper::upgrade::on(&mut req);
+    req.headers_mut().remove(crate::accounts::HEADER);
+    // The head only: an upgrade request has no body, and the body may not cross an await.
+    let (parts, _) = req.into_parts();
+    let result = upgrade_upstream(st, upstream, &path, &parts.method, &parts.headers).await;
+    let (status, headers, server, body) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            (st.sink)(crate::proxy::ProxyEvent::UpstreamError {
+                at: chrono::Utc::now(),
+                method: parts.method.to_string(),
+                path: shown,
+                message: format!("{e:#}"),
+            });
+            return simple(StatusCode::BAD_GATEWAY, &format!("PromptScope: {e:#}"));
+        }
+    };
+    (st.sink)(crate::proxy::ProxyEvent::Housekeeping {
+        at: chrono::Utc::now(),
+        method: parts.method.to_string(),
+        path: shown,
+        status: status.as_u16(),
+    });
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        tokio::spawn(async move {
+            if let Ok(client) = client_side.await {
+                let mut server = server;
+                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut server).await;
+            }
+        });
+    }
+    resp
+}
+
+type UpstreamTls = tokio_rustls::client::TlsStream<TcpStream>;
+
+/// Send the request's head to the real server and read its answer: the status, the headers,
+/// the connection (to splice after 101) and, for any other answer, its body.
+async fn upgrade_upstream(
+    st: &State,
+    upstream: &Upstream,
+    path: &str,
+    method: &Method,
+    headers: &header::HeaderMap,
+) -> Result<(StatusCode, header::HeaderMap, UpstreamTls, Vec<u8>)> {
+    let tcp = connect_upstream(
+        &upstream.host,
+        upstream.port,
+        st.company_proxy.as_deref(),
+        !st.allow_own_addresses,
+    )
+    .await?;
+    let mut server = tls_connect(&upstream.host, tcp).await?;
+    let mut head = format!("{method} {path} HTTP/1.1\r\n");
+    if !headers.contains_key(header::HOST) {
+        let host = if upstream.port == 443 {
+            upstream.host.clone()
+        } else {
+            format!("{}:{}", upstream.host, upstream.port)
+        };
+        head.push_str(&format!("host: {host}\r\n"));
+    }
+    for (name, value) in headers {
+        if name == header::PROXY_AUTHORIZATION {
+            continue;
+        }
+        head.push_str(name.as_str());
+        head.push_str(": ");
+        head.push_str(&String::from_utf8_lossy(value.as_bytes()));
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    server.write_all(head.as_bytes()).await?;
+    let (status, headers) = read_response_head(&mut server).await?;
+    let mut body = vec![];
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        // An error page: read what comes, within limits.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            (&mut server).take(1024 * 1024).read_to_end(&mut body),
+        )
+        .await;
+    }
+    Ok((status, headers, server, body))
+}
+
+async fn tls_connect(host: &str, tcp: TcpStream) -> Result<UpstreamTls> {
+    use rustls_platform_verifier::ConfigVerifierExt;
+    install_crypto();
+    let config = rustls::ClientConfig::with_platform_verifier()
+        .context("loading this computer's trusted certificates")?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).context("server name")?;
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .with_context(|| format!("TLS to {host}"))
+}
+
+/// Read an HTTP/1.1 response head, byte by byte so nothing after it is taken.
+async fn read_response_head<S: tokio::io::AsyncRead + Unpin>(
+    s: &mut S,
+) -> Result<(StatusCode, header::HeaderMap)> {
+    let mut buf = vec![];
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if s.read(&mut byte).await? == 0 || buf.len() > 64 * 1024 {
+            bail!("the server closed the connection");
+        }
+        buf.push(byte[0]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .and_then(|c| StatusCode::from_u16(c).ok())
+        .context("bad status line")?;
+    let mut headers = header::HeaderMap::new();
+    for line in lines.filter(|l| !l.is_empty()) {
+        if let Some((k, v)) = line.split_once(':')
+            && let (Ok(k), Ok(v)) = (
+                header::HeaderName::from_bytes(k.trim().as_bytes()),
+                header::HeaderValue::from_str(v.trim()),
+            )
+        {
+            headers.append(k, v);
+        }
+    }
+    Ok((status, headers))
 }
 
 /// Pipe the client straight to `host:port`, through the company proxy when there is one.
@@ -678,7 +867,19 @@ async fn tunnel(
     company_proxy: Option<&str>,
     block_own_addresses: bool,
 ) -> Result<()> {
-    let mut server = match company_proxy {
+    let mut server = connect_upstream(host, port, company_proxy, block_own_addresses).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+    Ok(())
+}
+
+/// A TCP connection to `host:port`, through the company proxy when there is one.
+async fn connect_upstream(
+    host: &str,
+    port: u16,
+    company_proxy: Option<&str>,
+    block_own_addresses: bool,
+) -> Result<TcpStream> {
+    Ok(match company_proxy {
         // Connect to the addresses checked here, so the name cannot point at this
         // computer the second time it is looked up.
         None if block_own_addresses => {
@@ -690,9 +891,7 @@ async fn tunnel(
         }
         None => TcpStream::connect((host, port)).await?,
         Some(p) => connect_via(p, host, port).await?,
-    };
-    tokio::io::copy_bidirectional(&mut client, &mut server).await?;
-    Ok(())
+    })
 }
 
 async fn connect_via(proxy: &str, host: &str, port: u16) -> Result<TcpStream> {
@@ -755,6 +954,39 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_requests_are_recognized() {
+        let ws = Request::get("/voice_stream")
+            .header("connection", "keep-alive, Upgrade")
+            .header("upgrade", "websocket")
+            .body(())
+            .unwrap();
+        assert!(is_upgrade(&ws));
+        let plain = Request::get("/v1/messages")
+            .header("connection", "keep-alive")
+            .body(())
+            .unwrap();
+        assert!(!is_upgrade(&plain));
+        let no_upgrade_header = Request::get("/")
+            .header("connection", "upgrade")
+            .body(())
+            .unwrap();
+        assert!(!is_upgrade(&no_upgrade_header));
+    }
+
+    #[tokio::test]
+    async fn response_head_is_read_without_what_follows() {
+        let raw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: abc=\r\n\r\nFRAME";
+        let mut r = &raw[..];
+        let (status, headers) = read_response_head(&mut r).await.unwrap();
+        assert_eq!(status, StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(headers["upgrade"], "websocket");
+        assert_eq!(headers["sec-websocket-accept"], "abc=");
+        assert_eq!(r, b"FRAME");
+        let mut short = &b"HTTP/1.1 426 Upgrade Required\r\n"[..];
+        assert!(read_response_head(&mut short).await.is_err());
+    }
 
     #[test]
     fn base64_round_trips() {

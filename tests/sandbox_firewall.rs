@@ -130,6 +130,7 @@ async fn start_promptscope(
         token: token.to_string(),
         passthrough: vec![],
         allow_own_addresses,
+        mic: None,
     };
     start(cfg, Arc::new(|_| {})).await.unwrap()
 }

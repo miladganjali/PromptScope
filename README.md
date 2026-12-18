@@ -30,7 +30,7 @@ With the `.zip` or on Linux, run `promptscope cleanup` before deleting the progr
 
 ## Build
 
-You need [Rust](https://rustup.rs) (stable) and a C compiler.
+You need [Rust](https://rustup.rs) (stable) and a C compiler. On Linux you also need the ALSA headers for the microphone bridge (Debian/Ubuntu: `libasound2-dev`, Fedora: `alsa-lib-devel`).
 
 ```powershell
 cargo build --release
@@ -162,12 +162,14 @@ sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept p
   - More packages can be added with `extra_packages` in the settings.
 - **Build script:** under ⚙ Settings → **Image build script**, a bash script of your own that runs as root at the end of the image build, for either kind (for example `apt-get update && apt-get install -y wget`). It saves you installing the same tools after every start. **PromptScope does not check this script or guarantee what it installs:** a failing script stops the build, and what it installs runs next to your agents. In the settings file it is `build_script`.
 - **Clipboard:** the browser desktop can't take pictures and mangles non-Latin text, so **Send clipboard** puts what you copied (text or a screenshot) on the sandbox's clipboard. Press Ctrl+V there; Claude Code pastes pictures this way too. **Get clipboard** copies the other way. In the sandbox's terminals, Ctrl+V pastes text too (Claude Code takes either), selecting with the mouse copies straight to your machine as in any terminal, and text a program copies goes to the sandbox's clipboard for **Get clipboard**. **Send every copy automatically** is off by default, because with it on everything you copy, passwords included, reaches the agents.
+- **Notifications:** when Claude Code or Codex in the sandbox finishes a task, or Claude Code waits for your answer or a permission, you get a notification on your computer and a line in the list. They use the agents' own hooks (Claude Code's `Stop` and `Notification` hooks in `settings.json`, Codex's `notify` in `config.toml`), which PromptScope adds next to yours and takes away again. Turn this off with **Notify me when an agent finishes or needs me** in the Sandbox card. It applies to agent sessions started after the change.
+- **Microphone:** turn on **Let agents use my microphone** in the Sandbox card (or start with `promptscope sandbox start --mic`) to use Claude Code's and Codex's voice input in the sandbox. The sandbox gets your microphone through PromptScope only while a program there records, and the top bar says **Sandbox is listening** while it does. Otherwise programs there hear silence. On Windows, **Settings → Privacy → Microphone → Let desktop apps access your microphone** must be on. What the agents send to transcribe your voice goes through PromptScope like every other call. After updating PromptScope, set the sandbox image up again: older images have no microphone.
 
 In the window, use the **Sandbox** card. From the command line:
 
 ```bash
 promptscope sandbox build                     # once: downloads the base, installs the rest (--local: build all here)
-promptscope sandbox start --project . --open  # logs calls in this terminal
+promptscope sandbox start --project . --open  # logs calls in this terminal (--mic: allow voice input)
 promptscope sandbox shell                     # a shell inside, from another terminal
 promptscope sandbox paste                     # send your clipboard or screenshot (--watch: every copy)
 promptscope sandbox copy                      # copy the sandbox's clipboard here

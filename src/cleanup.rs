@@ -209,6 +209,7 @@ impl Leftovers {
         for f in &self.app_files {
             remove(f);
         }
+        problems.extend(crate::notify::unregister_app());
         if captures {
             problems.extend(self.remove_captures());
         }
