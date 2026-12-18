@@ -221,17 +221,25 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             self.tabs_ui(ui);
             ui.add_space(theme::S2);
-            if let Some(i) = theme::segmented(ui, &PERIODS, self.usage.period, 64.0) {
+            let period = self.usage.period;
+            if let Some(i) = theme::wrapping(ui, "periods", |ui| {
+                theme::segmented(ui, &PERIODS, period, 64.0)
+            }) {
                 self.usage.period = i;
             }
-            self.account_filter_ui(ui);
+            theme::wrapping(ui, "account", |ui| self.account_filter_ui(ui));
         });
         ui.add_space(theme::S2);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             match total {
                 Some((t, cost)) => {
-                    ui.label(RichText::new(money(cost)).size(22.0).strong().color(p.strong))
-                        .on_hover_text("For every project in this period");
+                    ui.label(
+                        RichText::new(money(cost))
+                            .size(22.0)
+                            .strong()
+                            .color(p.strong),
+                    )
+                    .on_hover_text("For every project in this period");
                     ui.label(
                         RichText::new(format!("at API price · {} tokens", count(t.total())))
                             .color(p.muted),
@@ -244,7 +252,7 @@ impl App {
             if self.usage.pending.is_some() {
                 ui.spinner();
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            theme::wrapping_right(ui, "prices", |ui| {
                 if ui
                     .button("Prices…")
                     .on_hover_text("See and change the price of each model")
