@@ -859,7 +859,8 @@ def edit_codex_notify(path):
     lines = old.splitlines()
     top = next((i for i, l in enumerate(lines) if l.strip().startswith("[")), len(lines))
     at = [i for i in range(top) if lines[i].split("=")[0].strip() == "notify"]
-    if at and NOTIFY not in lines[at[0]]:
+    # Matched as written: json.dumps escapes the path (backslashes, on a Windows test run).
+    if at and json.dumps(NOTIFY) not in lines[at[0]]:
         return
     ours = "notify = " + json.dumps([NOTIFY, "codex"])
     if at and notify_on:
