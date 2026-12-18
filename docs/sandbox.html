@@ -53,6 +53,7 @@
         <li><a href="#start">Start it</a></li>
         <li><a href="#image">Where the image comes from</a></li>
         <li><a href="#clipboard">Copy and paste</a></li>
+        <li><a href="#notify">Notifications and voice</a></li>
         <li><a href="#accounts">Several accounts</a></li>
         <li><a href="#inside">What's inside</a></li>
         <li><a href="#root">Install software as root</a></li>
@@ -144,6 +145,17 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
         <p>With automatic sending on, everything you copy, passwords included, reaches the sandbox, where its agents can read it.</p>
       </div>
 
+      <h2 id="notify">Notifications and voice<a class="anchor" href="#notify" aria-label="Link to Notifications and voice">#</a></h2>
+      <p>The sandbox can't show anything on your desktop or hear your microphone, so PromptScope does both for it, through the same relay as everything else.</p>
+      <ul>
+        <li><strong>Notifications.</strong> When Claude Code or Codex finishes a task, or Claude Code waits for your answer or a permission, you get a notification on your computer and a line in the list. PromptScope adds a small hook to each agent's own settings (Claude Code's <code>Stop</code> and <code>Notification</code> hooks in <code>settings.json</code>, Codex's <code>notify</code> in <code>config.toml</code>, also for each account) next to your own hooks. If Codex already has a <code>notify</code> of yours, PromptScope leaves it alone. Turn this off with <strong>Notify me when an agent finishes or needs me</strong> in the Sandbox card. It applies to agent sessions started after the change.</li>
+        <li><strong>Voice.</strong> Turn on <strong>Let agents use my microphone</strong> in the Sandbox card, or start with <code>promptscope sandbox start --mic</code>, to use Claude Code's and Codex's voice input in the sandbox. The sandbox has a microphone of its own that PromptScope fills with yours only while a program there records. The top bar says <strong>Sandbox is listening</strong> while it does. Otherwise, or with the setting off, programs there hear silence. What an agent sends to turn your voice into text goes through PromptScope like every other call.</li>
+      </ul>
+      <div class="callout warn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+        <p>With the microphone on, any program in the sandbox that records hears you, not only the agent you talk to. After updating PromptScope, set the sandbox image up again: older images have no microphone. On Windows, <strong>Settings → Privacy → Microphone → Let desktop apps access your microphone</strong> must be on.</p>
+      </div>
+
       <h2 id="accounts">Several accounts<a class="anchor" href="#accounts" aria-label="Link to Several accounts">#</a></h2>
       <p>The <strong>Account</strong> picker above <strong>Open terminal</strong> chooses which Claude Code and Codex sign-in that terminal uses. A named account keeps its sign-in in <code>~/.accounts/&lt;name&gt;</code> in the sandbox's home volume, so it stays signed in across restarts, and terminals of different accounts can be open at once. The PromptScope tools are offered in every account. Calls are tagged with the account in Requests and Usage. The desktop's <strong>Agent terminal</strong> uses the usual sign-in. See <a href="guide.html#accounts">Several accounts</a> in the guide.</p>
 
@@ -224,6 +236,8 @@ apt-get install -y curl gnupg</pre></div>
             <tr><td><code>build_script</code></td><td>none</td><td>Bash run as root at the end of the image build. See <a href="#build-script">Your build script</a>.</td></tr>
             <tr><td><code>extra_packages</code></td><td>none</td><td>Extra apt packages, or <code>npm:&lt;name&gt;</code>, added to the image.</td></tr>
             <tr><td><code>clipboard_auto_sync</code></td><td><code>false</code></td><td>Send every copy on your machine to the sandbox's clipboard.</td></tr>
+            <tr><td><code>notify_agents</code></td><td><code>true</code></td><td>Notify you when an agent in the sandbox finishes or waits for you. See <a href="#notify">Notifications and voice</a>.</td></tr>
+            <tr><td><code>sandbox_mic</code></td><td><code>false</code></td><td>Let agents in the sandbox use your microphone while they listen.</td></tr>
             <tr><td><code>containers</code></td><td>off</td><td>Project containers, per project folder: whether it is on, the compose files, the services allowed to run commands, joining the network, and the approved configuration. See <a href="containers.html">Project containers</a>.</td></tr>
           </tbody>
         </table>
@@ -248,6 +262,10 @@ apt-get install -y curl gnupg</pre></div>
       <h3>Linux with Docker Engine: the sandbox stops right after starting</h3>
       <p>Docker Desktop routes the sandbox to PromptScope on <code>127.0.0.1</code>. Plain Docker Engine reaches your machine through the Docker bridge address instead, usually <code>172.17.0.1</code>, so PromptScope also listens there. Other containers can reach that address too, but they still need this run's password. A host firewall such as <code>ufw</code> may block the connection. Allow it with:</p>
       <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>sudo ufw allow in on docker0 to any port 8899 proto tcp</pre></div>
+      <h3>No notification appears</h3>
+      <p>Start a new agent session: agents read their hooks when they start. On Windows, check that notifications are on for PromptScope (Settings → System → Notifications) and that Do not disturb or Focus assist isn't hiding them. The list in the window shows each notice either way.</p>
+      <h3>The agent hears nothing</h3>
+      <p>Check that <strong>Let agents use my microphone</strong> is on (the list says so when an agent asked while it was off), that the image was set up again after updating PromptScope, and that Windows lets desktop apps use the microphone. In the sandbox, <code>arecord -d 3 /tmp/t.wav</code> records three seconds through the same path.</p>
       <h3>Linux: a copy from the sandbox disappears</h3>
       <p>On Linux, a copy lasts only while the program that made it keeps running. PromptScope keeps it until you copy something else. <code>promptscope sandbox copy</code> therefore keeps running until then; press Ctrl+C to stop it.</p>
 

@@ -52,6 +52,10 @@ pub struct Settings {
     pub account: Option<String>,
     /// Installed plugins (`plugins.rs`). Their secrets are in the OS credential store.
     pub plugins: Vec<crate::plugins::PluginEntry>,
+    /// Agents in the sandbox tell this computer when they finish or wait for the user.
+    pub notify_agents: bool,
+    /// Agents in the sandbox may use this computer's microphone (while they listen).
+    pub sandbox_mic: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +83,8 @@ impl Default for Settings {
             accounts: vec![],
             account: None,
             plugins: vec![],
+            notify_agents: true,
+            sandbox_mic: false,
         }
     }
 }

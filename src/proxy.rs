@@ -79,6 +79,10 @@ pub enum ProxyEvent {
     },
     /// An agent in the sandbox used a project-containers tool (`mcp.rs`).
     ToolCall(crate::mcp::Call),
+    /// An agent in the sandbox finished or waits for the user (`notify.rs`).
+    AgentNotice(crate::notify::Notice),
+    /// The sandbox wanted, opened or closed this computer's microphone (`mic.rs`).
+    Microphone(crate::mic::Event),
 }
 
 pub type EventSink = Arc<dyn Fn(ProxyEvent) + Send + Sync>;

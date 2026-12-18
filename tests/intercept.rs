@@ -47,6 +47,7 @@ async fn start_intercept(dir: &Path) -> (InterceptHandle, Events) {
         token: "tok123".into(),
         passthrough: vec![],
         allow_own_addresses: true,
+        mic: None,
     };
     let h = start(cfg, Arc::new(move |ev| e.lock().unwrap().push(ev)))
         .await
@@ -167,6 +168,7 @@ async fn also_listens_on_extra_addresses_and_still_wants_the_token() {
         token: "tok123".into(),
         passthrough: vec![],
         allow_own_addresses: true,
+        mic: None,
     };
     let h = start(cfg, Arc::new(|_| {})).await.unwrap();
     let at = std::net::SocketAddr::new(extra, h.addr.port());
@@ -204,6 +206,7 @@ async fn refuses_this_computers_own_addresses() {
         token: "tok123".into(),
         passthrough: vec!["localhost".into()],
         allow_own_addresses: false,
+        mic: None,
     };
     let h = start(cfg, Arc::new(|_| {})).await.unwrap();
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));

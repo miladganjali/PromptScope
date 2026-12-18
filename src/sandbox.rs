@@ -545,7 +545,8 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Gives the agents in the sandbox their MCP servers (PromptScope's own and the plugins'),
-/// the plugins' skills and a note in their instructions files, in each agent's own settings,
+/// the plugins' skills, a note in their instructions files and the hooks that tell
+/// PromptScope when they finish (`notify.rs`), in each agent's own settings,
 /// keeping everything else in those files. It removes the servers and skills it gave before
 /// that are gone now (it keeps their names in ~/.promptscope). A file it cannot read (JSON
 /// with comments, say) is left alone. `PAYLOAD` (base64 JSON) is put in front of it.
@@ -739,6 +740,144 @@ for p in ["/.claude/CLAUDE.md", "/.codex/AGENTS.md", "/.gemini/GEMINI.md",
 for d in account_dirs:
     edit_note(d + "/claude/CLAUDE.md")
     edit_note(d + "/codex/AGENTS.md")
+
+# Notifications: the agents' own hooks run promptscope-notify, which tells PromptScope on the
+# user's computer that an agent finished or waits for them. Ours are known by NOTIFY's path.
+notify_on = P["notify"]
+NOTIFY = home + "/.local/bin/promptscope-notify"
+NOTIFY_SCRIPT = '''#!/usr/bin/env python3
+# PromptScope: tell PromptScope on the user's computer that an agent finished or waits for them.
+# Claude Code's hooks give their JSON on stdin, Codex's notify as the last argument. Never fails,
+# so the agent never waits on it.
+import json, os, sys, urllib.request
+
+def main():
+    agent = sys.argv[1] if len(sys.argv) > 1 else ""
+    if agent == "claude":
+        kind = sys.argv[2] if len(sys.argv) > 2 else "done"
+        try:
+            ev = json.load(sys.stdin)
+        except Exception:
+            ev = {}
+        msg = ev.get("message") if kind == "waiting" else None
+        session = ev.get("session_id")
+    elif agent == "codex":
+        try:
+            ev = json.loads(sys.argv[-1])
+        except Exception:
+            return
+        if ev.get("type") != "agent-turn-complete":
+            return
+        kind, msg, session = "done", ev.get("last-assistant-message"), ev.get("thread-id")
+    else:
+        return
+    body = {"agent": agent, "kind": kind, "message": msg, "session": session,
+            "cwd": ev.get("cwd") or os.getcwd(), "pane": os.environ.get("TMUX_PANE"),
+            "account": os.environ.get("PROMPTSCOPE_ACCOUNT")}
+    body = dict((k, v) for k, v in body.items() if isinstance(v, str) and v)
+    req = urllib.request.Request("http://127.0.0.1:3128/notify", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=2).read()
+
+try:
+    main()
+except Exception:
+    pass
+'''
+
+def put_notify():
+    try:
+        with open(NOTIFY) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = None
+    if not notify_on:
+        if old is not None:
+            os.remove(NOTIFY)
+            changed.append(NOTIFY.replace(home, "~"))
+        return
+    if old != NOTIFY_SCRIPT:
+        write(NOTIFY, NOTIFY_SCRIPT)
+    os.chmod(NOTIFY, 0o755)
+
+def is_ours(group):
+    hs = group.get("hooks") if isinstance(group, dict) else None
+    return isinstance(hs, list) and any(isinstance(h, dict) and NOTIFY in str(h.get("command", "")) for h in hs)
+
+def edit_claude_hooks(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        if not notify_on:
+            return
+        data = {}
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    before = json.dumps(data, sort_keys=True)
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        if not notify_on:
+            return
+        hooks = {}
+    for event, kind in (("Stop", "done"), ("Notification", "waiting")):
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            if not notify_on:
+                continue
+            groups = []
+        ours = {"hooks": [{"type": "command", "command": NOTIFY + " claude " + kind, "timeout": 5}]}
+        at = [i for i, g in enumerate(groups) if is_ours(g)]
+        groups = [g for i, g in enumerate(groups) if i not in at[1:]]
+        if at and notify_on:
+            groups[at[0]] = ours
+        elif at:
+            del groups[at[0]]
+        elif notify_on:
+            groups.append(ours)
+        if groups:
+            hooks[event] = groups
+        else:
+            hooks.pop(event, None)
+    if hooks:
+        data["hooks"] = hooks
+    else:
+        data.pop("hooks", None)
+    if json.dumps(data, sort_keys=True) != before:
+        write(path, json.dumps(data, indent=2) + NL)
+
+def edit_codex_notify(path):
+    # `notify` is a top-level key: it must come before the first [table]. Someone else's
+    # notify is left alone, since Codex takes only one.
+    try:
+        with open(path) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    lines = old.splitlines()
+    top = next((i for i, l in enumerate(lines) if l.strip().startswith("[")), len(lines))
+    at = [i for i in range(top) if lines[i].split("=")[0].strip() == "notify"]
+    if at and NOTIFY not in lines[at[0]]:
+        return
+    ours = "notify = " + json.dumps([NOTIFY, "codex"])
+    if at and notify_on:
+        lines[at[0]] = ours
+    elif at:
+        del lines[at[0]]
+    elif notify_on:
+        lines.insert(0, ours)
+    new = NL.join(lines) + NL if lines else ""
+    if new != old and (old or notify_on):
+        write(path, new)
+
+put_notify()
+edit_claude_hooks(home + "/.claude/settings.json")
+edit_codex_notify(home + "/.codex/config.toml")
+for d in account_dirs:
+    edit_claude_hooks(d + "/claude/settings.json")
+    edit_codex_notify(d + "/codex/config.toml")
 print(", ".join(changed))
 "#;
 
@@ -747,6 +886,7 @@ fn agents_script(
     pc: &crate::compose::ProjectContainers,
     plugins: &crate::plugins::ForAgents,
     accounts: &[crate::accounts::Account],
+    notify: bool,
 ) -> String {
     let mut servers = serde_json::Map::new();
     if pc.offers_tools() {
@@ -782,6 +922,7 @@ fn agents_script(
         "note": agent_note(pc, plugins),
         "skills": skills,
         "accounts": accounts,
+        "notify": notify,
     });
     format!(
         "PAYLOAD = \"{}\"\n{REGISTER_MCP}",
@@ -799,7 +940,11 @@ pub fn configure_agents(
     accounts: &[crate::accounts::Account],
 ) -> Result<String> {
     let given = crate::plugins::for_agents(&crate::settings::plugins_dir(), plugins);
-    let out = exec_agent("python3 -", agents_script(pc, &given, accounts).as_bytes())?;
+    let notify = crate::settings::Settings::load().notify_agents;
+    let out = exec_agent(
+        "python3 -",
+        agents_script(pc, &given, accounts, notify).as_bytes(),
+    )?;
     install_docker_hint(pc)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
@@ -1324,6 +1469,7 @@ pub fn intercept_config(
         token: token.to_string(),
         passthrough: settings.passthrough_hosts.clone(),
         allow_own_addresses: false,
+        mic: Some(crate::mic::Mic::new(settings.sandbox_mic)),
         also_listen: engine_gateway().into_iter().collect(),
         project: settings.project_dir.clone(),
         plugins: Some(crate::plugins::Setup {
@@ -1540,7 +1686,8 @@ mod tests {
         let none = crate::plugins::ForAgents::default();
         let run = |pc: &crate::compose::ProjectContainers,
                    plugins: &crate::plugins::ForAgents,
-                   accounts: &[crate::accounts::Account]| {
+                   accounts: &[crate::accounts::Account],
+                   notify: bool| {
             let mut c = Command::new(python);
             c.arg("-")
                 .env("HOME", h)
@@ -1553,7 +1700,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(agents_script(pc, plugins, accounts).as_bytes())
+                .write_all(agents_script(pc, plugins, accounts, notify).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
@@ -1566,7 +1713,7 @@ mod tests {
         let read_json = |p: &str| -> serde_json::Value {
             serde_json::from_str(&std::fs::read_to_string(h.join(p)).unwrap()).unwrap()
         };
-        run(&on, &none, &work);
+        run(&on, &none, &work, false);
         let claude = read_json(".claude.json");
         assert_eq!(claude["theme"], "dark");
         assert_eq!(claude["mcpServers"]["other"]["type"], "stdio");
@@ -1617,10 +1764,10 @@ mod tests {
             );
         }
         // Adding again changes nothing.
-        assert_eq!(run(&on, &none, &work).trim(), "");
+        assert_eq!(run(&on, &none, &work, false).trim(), "");
 
         // A plugin: its server, its skills in every agent's folder, and the note.
-        run(&on, &jira, &work);
+        run(&on, &jira, &work, false);
         let claude = read_json(".claude.json");
         assert_eq!(claude["mcpServers"]["promptscope"]["url"], crate::mcp::URL);
         assert_eq!(
@@ -1653,14 +1800,14 @@ mod tests {
                 && note.contains("/home/agent/.promptscope/skills/jira/create-ticket/SKILL.md"),
             "{note}"
         );
-        assert_eq!(run(&on, &jira, &work).trim(), "");
+        assert_eq!(run(&on, &jira, &work, false).trim(), "");
         // Only the plugin: the promptscope server goes, the plugin stays.
-        run(&off, &jira, &work);
+        run(&off, &jira, &work, false);
         let claude = read_json(".claude.json");
         assert!(claude["mcpServers"].get("promptscope").is_none());
         assert!(claude["mcpServers"].get("jira").is_some());
         // The plugin removed: its server and skills go too.
-        run(&off, &none, &[]);
+        run(&off, &none, &[], false);
         assert!(!h.join(".claude/skills/jira-create-ticket").exists());
         assert!(!h.join(".promptscope/skills/jira").exists());
         let claude = read_json(".claude.json");
@@ -1677,6 +1824,135 @@ mod tests {
             toml,
             "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"\n"
         );
+    }
+
+    /// The notification hooks: added next to the user's own, kept once, taken away again.
+    #[test]
+    fn notify_hooks_add_and_remove_only_their_own() {
+        let Some(python) = ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            return; // no Python here; the sandbox has it
+        };
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::create_dir_all(h.join(".claude")).unwrap();
+        let own_hook = r#"{"hooks": [{"type": "command", "command": "say hi"}]}"#;
+        std::fs::write(
+            h.join(".claude/settings.json"),
+            format!(r#"{{"model": "opus", "hooks": {{"Stop": [{own_hook}]}}}}"#),
+        )
+        .unwrap();
+        std::fs::create_dir_all(h.join(".codex")).unwrap();
+        let codex = "model = \"o3\"\n\n[tui]\nx = 1\n";
+        std::fs::write(h.join(".codex/config.toml"), codex).unwrap();
+        let work = [crate::accounts::Account {
+            name: "Work".into(),
+            slug: "work".into(),
+        }];
+        let pc = crate::compose::ProjectContainers::default();
+        let none = crate::plugins::ForAgents::default();
+        let run = |notify: bool| {
+            let mut child = Command::new(python)
+                .arg("-")
+                .env("HOME", h)
+                .env("USERPROFILE", h)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(agents_script(&pc, &none, &work, notify).as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let read_json = |p: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(h.join(p)).unwrap()).unwrap()
+        };
+
+        run(true);
+        assert!(h.join(".local/bin/promptscope-notify").exists());
+        for settings in [
+            ".claude/settings.json",
+            ".accounts/work/claude/settings.json",
+        ] {
+            let s = read_json(settings);
+            let stop = s["hooks"]["Stop"].as_array().unwrap();
+            let last = stop.last().unwrap()["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                last.ends_with("promptscope-notify claude done"),
+                "{settings}"
+            );
+            let wait = s["hooks"]["Notification"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                wait.ends_with("promptscope-notify claude waiting"),
+                "{settings}"
+            );
+        }
+        let s = read_json(".claude/settings.json");
+        assert_eq!(s["model"], "opus");
+        assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["command"], "say hi");
+        for toml in [".codex/config.toml", ".accounts/work/codex/config.toml"] {
+            let t = std::fs::read_to_string(h.join(toml)).unwrap();
+            let first = t.lines().next().unwrap();
+            assert!(
+                first.starts_with("notify = [") && first.ends_with("\"codex\"]"),
+                "{toml}"
+            );
+        }
+        assert!(
+            std::fs::read_to_string(h.join(".codex/config.toml"))
+                .unwrap()
+                .ends_with(codex)
+        );
+        // Again: nothing changes.
+        assert_eq!(run(true).trim(), "");
+
+        // Someone else's Codex notify is left alone.
+        std::fs::write(
+            h.join(".accounts/work/codex/config.toml"),
+            "notify = [\"mine\"]\n",
+        )
+        .unwrap();
+        run(true);
+        assert_eq!(
+            std::fs::read_to_string(h.join(".accounts/work/codex/config.toml")).unwrap(),
+            "notify = [\"mine\"]\n"
+        );
+
+        // Off: only the user's own hook and settings stay.
+        run(false);
+        assert!(!h.join(".local/bin/promptscope-notify").exists());
+        let s = read_json(".claude/settings.json");
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(s["hooks"].get("Notification").is_none());
+        assert!(
+            read_json(".accounts/work/claude/settings.json")
+                .get("hooks")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read_to_string(h.join(".codex/config.toml")).unwrap(),
+            codex
+        );
+        assert_eq!(run(false).trim(), "");
     }
 
     #[test]

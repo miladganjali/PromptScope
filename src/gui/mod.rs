@@ -112,6 +112,8 @@ enum NoteKind {
     Tool {
         ok: bool,
     },
+    /// An agent in the sandbox finished or waits for the user.
+    Agent,
 }
 
 fn call_row(c: &crate::mcp::Call) -> Row {
@@ -275,6 +277,11 @@ impl App {
                 ui.add_space(10.0);
                 // One status for everything that runs.
                 let mut any = false;
+                if self.sandbox.mic_live() {
+                    badge(ui, "● Sandbox is listening", p.error).on_hover_text(
+                        "An agent in the sandbox is using your microphone. Turn off \"Let agents use my microphone\" to stop it.",
+                    );
+                }
                 if self.sandbox.running() {
                     badge(ui, "● Sandbox is running", p.success)
                         .on_hover_text("Its model calls appear in the list");
@@ -409,6 +416,27 @@ impl App {
                 ProxyEvent::ToolCall(c) => {
                     self.sandbox_tool_called(&c.tool);
                     call_row(&c)
+                }
+                ProxyEvent::Microphone(e) => Row::Note {
+                    at: e.at(),
+                    text: e.text(),
+                    kind: match e {
+                        crate::mic::Event::Refused { .. } => NoteKind::Warning,
+                        crate::mic::Event::Failed { .. } => NoteKind::Error,
+                        _ => NoteKind::Agent,
+                    },
+                },
+                ProxyEvent::AgentNotice(n) => {
+                    // The desktop notification is shown already; also flash the taskbar.
+                    self.ctx
+                        .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Informational,
+                        ));
+                    Row::Note {
+                        at: n.at,
+                        text: n.text(),
+                        kind: NoteKind::Agent,
+                    }
                 }
             };
             self.rows.push(row);
@@ -1171,6 +1199,7 @@ impl App {
                                 NoteKind::Error => (p.error, Some("error")),
                                 NoteKind::Tool { ok: true } => (p.accent, Some("containers")),
                                 NoteKind::Tool { ok: false } => (p.warn, Some("containers")),
+                                NoteKind::Agent => (p.accent, Some("agent")),
                             };
                             let (rect, resp) =
                                 ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::hover());

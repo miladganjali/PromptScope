@@ -207,6 +207,15 @@ for app in agent-terminal com.microsoft.VSCode firefox-esr; do
 done
 SETUP
 
+# Sound: PulseAudio and its microphone pipe (see promptscope-mic.py), as the agent user.
+install -d -o agent -g agent -m 755 /run/promptscope-pulse
+runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/usr/bin:/bin \
+  XDG_RUNTIME_DIR=/run/promptscope-pulse bash -c '
+    pulseaudio --daemonize=yes --system=no --exit-idle-time=-1 -n \
+      --file=/etc/promptscope/pulse.pa --log-target=file:/tmp/pulseaudio.log 2>>/tmp/pulseaudio.log \
+      && exec python3 /usr/local/lib/promptscope-mic.py >/tmp/promptscope-mic.log 2>&1
+  ' &
+
 # Anything the build could not download is installed on first start, through PromptScope.
 runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin \
   $(cat /etc/promptscope/agent.env | xargs) bash -c '
@@ -314,6 +323,115 @@ mkdir -p "$claude" "$codex"
 exec tmux -L "acct-$a" -f /etc/promptscope/tmux.conf new-session \
     -e "PROMPTSCOPE_ACCOUNT=$a" -e "CLAUDE_CONFIG_DIR=$claude" -e "CODEX_HOME=$codex" \
     -e "ANTHROPIC_CUSTOM_HEADERS=X-PromptScope-Account: $a" "bash -l"
+EOF
+
+# Sound, for the agents' voice input (Claude Code, Codex). The sandbox has no sound card:
+# PulseAudio's microphone is a pipe that promptscope-mic fills with the microphone of the
+# user's computer, through PromptScope, only while a program here records and only when the
+# user allowed it (silence otherwise). ALSA programs go through PulseAudio too; sox and
+# arecord are what agents fall back to for recording.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pulseaudio pulseaudio-utils libasound2-plugins alsa-utils sox libsox-fmt-pulse \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY <<'EOF' /etc/asound.conf
+pcm.!default { type pulse }
+ctl.!default { type pulse }
+EOF
+
+COPY <<'EOF' /etc/pulse/client.conf.d/promptscope.conf
+# Every program finds the one PulseAudio server (docker exec shells, tmux, VS Code alike).
+default-server = unix:/run/promptscope-pulse/native
+autospawn = no
+EOF
+
+COPY <<'EOF' /etc/promptscope/pulse.pa
+load-module module-native-protocol-unix socket=/run/promptscope-pulse/native auth-anonymous=1
+load-module module-null-sink sink_name=speaker sink_properties=device.description=Speaker
+load-module module-pipe-source source_name=mic file=/run/promptscope-pulse/mic format=s16le rate=16000 channels=1 source_properties=device.description=Microphone
+set-default-sink speaker
+set-default-source mic
+EOF
+
+COPY <<'EOF' /usr/local/lib/promptscope-mic.py
+# Fills PulseAudio's microphone pipe. While some program records, it asks PromptScope for
+# the user's microphone (http://127.0.0.1:3128/mic, 16 kHz mono s16le) and passes it on;
+# when PromptScope says no, it writes silence, so recording never hangs. While nothing
+# records it writes nothing and empties the pipe, so a recording never starts with old
+# sound.
+import os, subprocess, threading, time, urllib.request
+
+PIPE = "/run/promptscope-pulse/mic"
+CHUNK = 3200                 # 100 ms of 16 kHz, 16-bit mono
+SILENCE = bytes(CHUNK)
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+changed = threading.Event()
+
+def watch():
+    # Wake up as soon as a program starts or stops recording.
+    while True:
+        try:
+            p = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, text=True)
+            for line in p.stdout:
+                if "source-output" in line:
+                    changed.set()
+        except Exception:
+            pass
+        time.sleep(1)
+
+def recording():
+    try:
+        out = subprocess.run(["pactl", "list", "short", "source-outputs"],
+                             capture_output=True, timeout=2).stdout
+        return bool(out.strip())
+    except Exception:
+        return False
+
+def drain(fd):
+    try:
+        while os.read(fd, 65536):
+            pass
+    except BlockingIOError:
+        pass
+
+def stream(out):
+    # Returns when nothing records any more, or the stream ends (PromptScope said no,
+    # stopped, or the user turned the microphone off).
+    try:
+        resp = opener.open("http://127.0.0.1:3128/mic", timeout=5)
+    except Exception:
+        # Silence while it still records, asking again now and then.
+        end = time.monotonic() + 3
+        while time.monotonic() < end and recording():
+            out.write(SILENCE)
+            time.sleep(0.1)
+        return
+    with resp:
+        n = 0
+        while True:
+            data = resp.read(CHUNK)
+            if not data:
+                return
+            out.write(data)
+            n += 1
+            if n % 5 == 0 and (changed.is_set() or n % 20 == 0):
+                changed.clear()
+                if not recording():
+                    return
+
+while not os.path.exists(PIPE):
+    time.sleep(0.2)
+threading.Thread(target=watch, daemon=True).start()
+# Our own reader end, to throw away what PulseAudio did not read.
+spill = os.open(PIPE, os.O_RDONLY | os.O_NONBLOCK)
+with open(PIPE, "wb", buffering=0) as out:
+    while True:
+        if recording():
+            stream(out)
+            drain(spill)
+        else:
+            changed.wait(2)
+            changed.clear()
 EOF
 
 RUN chmod +x /usr/local/bin/promptscope-entrypoint /usr/local/bin/promptscope-paste \
