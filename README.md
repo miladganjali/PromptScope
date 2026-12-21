@@ -293,16 +293,16 @@ cargo clippy --all-targets -- -D warnings
 
 ### Releasing
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`). Bump `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` updates, commit, then push a matching tag:
+Releases are built by GitHub Actions (`.github/workflows/release.yml`). Bump `version` in `Cargo.toml` in your pull request and run `cargo build` so `Cargo.lock` updates. When the pull request is merged into `main`, the workflow sees a version that has no release yet: it runs the tests, builds the Windows and Linux binaries and the installer, and publishes the release with its tag (`v0.7.0`) and auto-generated notes. A change to `main` that keeps the version releases nothing.
+
+You can still release by pushing a tag that matches `Cargo.toml`:
 
 ```powershell
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The workflow checks that the tag matches `Cargo.toml`, runs the tests, builds Windows and Linux binaries and publishes a release with them and auto-generated notes.
-
-The same tag starts `.github/workflows/sandbox-image.yml`, which publishes the sandbox base image to `ghcr.io/miladganjali/promptscope-sandbox-base`. It also runs when `sandbox/base.Dockerfile` changes on `main`. The package must be public once (Packages → `promptscope-sandbox-base` → Package settings → Change visibility), or users can't download it and PromptScope builds the base locally instead.
+A release starts `.github/workflows/sandbox-image.yml`, which publishes the sandbox base image to `ghcr.io/miladganjali/promptscope-sandbox-base`. It also runs when `sandbox/base.Dockerfile` changes on `main`. The package must be public once (Packages → `promptscope-sandbox-base` → Package settings → Change visibility), or users can't download it and PromptScope builds the base locally instead.
 
 | Path | Role |
 |---|---|

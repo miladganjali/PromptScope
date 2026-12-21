@@ -1,22 +1,66 @@
 # Builds PromptScope for Windows and Linux and publishes a GitHub release.
-# Start it by pushing a version tag that matches Cargo.toml, e.g.:
+#
+# It runs when a change to Cargo.toml reaches main (a merged pull request that bumps
+# `version`): if there is no release of that version yet, it builds one and creates its
+# tag. Pushing a version tag that matches Cargo.toml still works too:
 #   git tag v0.1.0 && git push origin v0.1.0
 name: Release
 
 on:
   push:
+    branches: [main]
+    paths: ["Cargo.toml"]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
+  # To start the sandbox image workflow for a tag this workflow creates.
+  actions: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Is this version released yet?
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          tag="v${version}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
+              exit 1
+            fi
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            echo "${tag} is already released: nothing to do."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing ${tag}."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.target }}
+    needs: version
+    if: needs.version.outputs.release == 'true'
     runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     strategy:
       fail-fast: true
       matrix:
@@ -30,15 +74,6 @@ jobs:
             archive: tar.gz
     steps:
       - uses: actions/checkout@v7
-
-      - name: Check the tag matches Cargo.toml
-        shell: bash
-        run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}"
-            exit 1
-          fi
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -62,7 +97,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="promptscope-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="promptscope-${TAG}-${{ matrix.target }}"
           mkdir "$name"
           cp README.md LICENSE.md COMMERCIAL.md .env.example "$name/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
@@ -84,8 +119,8 @@ jobs:
         shell: bash
         run: |
           dotnet tool install --global wix --version 5.0.2
-          version="${GITHUB_REF_NAME#v}"
-          name="promptscope-${GITHUB_REF_NAME}-${{ matrix.target }}.msi"
+          version="${TAG#v}"
+          name="promptscope-${TAG}-${{ matrix.target }}.msi"
           "$HOME/.dotnet/tools/wix" build wix/main.wxs -arch x64 -d Version="$version" -d Exe="target/${{ matrix.target }}/release/promptscope.exe" -o "$name"
           sha256sum "$name" > "$name.sha256"
 
@@ -99,8 +134,10 @@ jobs:
 
   release:
     name: Publish release
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -111,7 +148,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
+          gh release create "${TAG}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "PromptScope ${GITHUB_REF_NAME}" \
+            --target "${GITHUB_SHA}" \
+            --title "PromptScope ${TAG}" \
             --generate-notes
+
+      # A tag pushed by hand starts the sandbox image workflow itself; one this workflow
+      # created does not (GitHub starts no workflows for its own token's pushes), so start
+      # it here for the new tag.
+      - name: Publish the sandbox image for this version
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run sandbox-image.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
