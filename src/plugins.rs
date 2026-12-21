@@ -1027,6 +1027,134 @@ async fn read_loop(stdout: tokio::process::ChildStdout, pipe: Arc<Pipe>) {
     pipe.pending.lock().unwrap().clear();
 }
 
+/// The text of a tool's answer.
+fn answer_text(answer: &Value) -> String {
+    answer["result"]["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// While the built-in browser runs, pass the user's new DevTools comments to the agent
+/// (`browser.rs`): typed into its terminal once it waits at its prompt, else held, with a
+/// notification, until it does.
+fn watch_comments(r: &Arc<Running>) {
+    let weak = Arc::downgrade(r);
+    tokio::spawn(async move {
+        let wait = Duration::from_secs(20);
+        // New comments by page, until the user stops commenting for a moment.
+        let mut held: Vec<(u64, String, Vec<crate::browser::Comment>)> = vec![];
+        let mut last_new: Option<std::time::Instant> = None;
+        let mut told_waiting = false;
+        loop {
+            tokio::time::sleep(crate::browser::COMMENT_POLL).await;
+            let Some(r) = weak.upgrade() else { break };
+            if !r.alive() {
+                break;
+            }
+            let call = |name: &str, args: Value| {
+                r.pipe
+                    .request("tools/call", json!({"name": name, "arguments": args}), wait)
+            };
+            if let Ok(list) = call("list_pages", json!({})).await {
+                for (id, url) in crate::browser::pages(&answer_text(&list)) {
+                    let Ok(a) =
+                        call("get_devtools_comments", json!({"pageId": id, "timeout": 0})).await
+                    else {
+                        continue;
+                    };
+                    let found = crate::browser::comments(&answer_text(&a));
+                    if found.is_empty() {
+                        continue;
+                    }
+                    last_new = Some(std::time::Instant::now());
+                    match held.iter_mut().find(|(page, _, _)| *page == id) {
+                        Some((_, _, list)) => list.extend(found),
+                        None => held.push((id, url, found)),
+                    }
+                }
+            }
+            drop(r);
+            // Wait while the user is still commenting, so a burst of comments reaches the
+            // agent as one message it can plan one fix for.
+            if held.is_empty()
+                || last_new.is_some_and(|t| t.elapsed() < crate::browser::COMMENT_QUIET)
+            {
+                continue;
+            }
+            let hinted = crate::notify::last_agent_pane();
+            let found = tokio::task::spawn_blocking(move || {
+                crate::sandbox::find_agent_pane(hinted.as_ref())
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            match found {
+                Some(pane) if pane.idle => {
+                    let line = held
+                        .iter()
+                        .map(|(id, url, list)| crate::browser::comments_message(*id, url, list))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let typed = tokio::task::spawn_blocking(move || {
+                        crate::sandbox::type_into_pane(&pane, &line)
+                    })
+                    .await;
+                    match typed {
+                        Ok(Ok(true)) => {
+                            held.clear();
+                            told_waiting = false;
+                        }
+                        // The agent is asking the user something: try again later.
+                        Ok(Ok(false)) => {
+                            if !told_waiting {
+                                told_waiting = true;
+                                tokio::task::spawn_blocking(|| {
+                                    crate::notify::show_desktop(
+                                        "Your DevTools comment is waiting",
+                                        "The agent is asking you something first. Answer it; the comment goes to it after that.",
+                                    )
+                                });
+                            }
+                        }
+                        _ => {
+                            if !told_waiting {
+                                told_waiting = true;
+                                tokio::task::spawn_blocking(|| {
+                                    crate::notify::show_desktop(
+                                        "Your DevTools comment is waiting",
+                                        "PromptScope could not reach the agent's terminal: tell the agent \"check my comments\".",
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                found => {
+                    if !told_waiting {
+                        told_waiting = true;
+                        let body = if found.is_some() {
+                            "The agent is asking you something first. Answer it; the comment goes to it once it finishes."
+                        } else {
+                            "No agent is running in the sandbox's terminals: start one, or tell it \"check my comments\"."
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            crate::notify::show_desktop("Your DevTools comment is waiting", body)
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
 enum Target {
     Ready(Arc<Running>),
     NotReady(String),
@@ -1115,6 +1243,9 @@ impl Bridge {
         match Running::start(launch, log).await {
             Ok(r) => {
                 let r = Arc::new(r);
+                if plugin == crate::browser::NAME {
+                    watch_comments(&r);
+                }
                 *slot = Some(r.clone());
                 Some(Target::Ready(r))
             }

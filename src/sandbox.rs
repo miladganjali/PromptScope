@@ -503,6 +503,151 @@ pub fn start(o: &StartOptions) -> Result<()> {
 }
 
 /// Run a script in the sandbox as the desktop's user, with `input` on its stdin.
+/// Programs whose tmux pane is an agent's terminal.
+const AGENT_COMMANDS: &[&str] = &["claude", "codex"];
+
+/// One tmux pane in the sandbox: its tmux server (`None`: the default one, else an
+/// account's), id, program and last activity.
+#[derive(Debug, Clone, PartialEq)]
+struct Pane {
+    account: Option<String>,
+    id: String,
+    command: String,
+    activity: u64,
+}
+
+/// The panes of every tmux server in the sandbox, from lines "<socket> <pane> <command>
+/// <activity>".
+fn parse_panes(text: &str) -> Vec<Pane> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (socket, id, command, activity) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            let account = match socket {
+                "default" => None,
+                s => Some(s.strip_prefix("acct-")?.to_string()),
+            };
+            if account
+                .as_deref()
+                .is_some_and(|a| !crate::accounts::valid_slug(a))
+                || !id.starts_with('%')
+            {
+                return None;
+            }
+            Some(Pane {
+                account,
+                id: id.to_string(),
+                command: command.to_string(),
+                activity: activity.parse().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Of the panes running an agent, the one the agent's hook named last (when it still runs
+/// one), else the one used most recently.
+fn choose_agent_pane(
+    panes: &[Pane],
+    hinted: Option<&crate::notify::AgentPane>,
+) -> Option<crate::notify::AgentPane> {
+    let agents: Vec<&Pane> = panes
+        .iter()
+        .filter(|p| AGENT_COMMANDS.contains(&p.command.as_str()))
+        .collect();
+    if let Some(h) = hinted
+        && agents
+            .iter()
+            .any(|p| p.id == h.pane && p.account == h.account)
+    {
+        return Some(h.clone());
+    }
+    agents
+        .iter()
+        .max_by_key(|p| p.activity)
+        .map(|p| crate::notify::AgentPane {
+            pane: p.id.clone(),
+            account: p.account.clone(),
+            idle: true,
+        })
+}
+
+/// The terminal of the agent in the sandbox that a message for "the agent" goes to.
+pub fn find_agent_pane(
+    hinted: Option<&crate::notify::AgentPane>,
+) -> Result<Option<crate::notify::AgentPane>> {
+    let script = r#"for s in /tmp/tmux-$(id -u)/*; do [ -S "$s" ] && tmux -S "$s" list-panes -a -F "${s##*/} #{pane_id} #{pane_current_command} #{window_activity}" 2>/dev/null; done; true"#;
+    let out = docker()
+        .args(["exec", "-u", "agent", CONTAINER, "sh", "-c", script])
+        .stdin(Stdio::null())
+        .output()
+        .context("running docker (is the sandbox running?)")?;
+    Ok(choose_agent_pane(
+        &parse_panes(&String::from_utf8_lossy(&out.stdout)),
+        hinted,
+    ))
+}
+
+/// Text agents show while they ask the user something (a permission, a choice): Enter
+/// there would answer for the user.
+const ASKING: &[&str] = &[
+    "Do you want to",
+    "Yes, proceed",
+    "Allow command",
+    "Press enter to confirm",
+    "Esc to cancel",
+];
+
+/// Whether the end of an agent's screen shows it asking the user something.
+fn screen_is_asking(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(15)..];
+    tail.iter().any(|l| ASKING.iter().any(|a| l.contains(a)))
+}
+
+/// Type one line into an agent's terminal in the sandbox and press Enter, as the user
+/// would: the agent takes it as the user's next message. No shell: tmux gets the text as
+/// one literal argument. `Ok(false)`, with nothing typed, while the agent's screen shows
+/// it asking the user something.
+pub fn type_into_pane(p: &crate::notify::AgentPane, line: &str) -> Result<bool> {
+    let line: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let socket = p.account.as_ref().map(|a| format!("acct-{a}"));
+    let tmux = |command: &[&str]| -> Result<String> {
+        let mut args = vec!["exec", "-u", "agent", CONTAINER, "tmux"];
+        if let Some(s) = &socket {
+            args.extend(["-L", s.as_str()]);
+        }
+        args.extend(command);
+        let out = docker()
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .context("running docker (is the sandbox running?)")?;
+        if !out.status.success() {
+            bail!(
+                "tmux could not reach the agent's terminal: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let pane = p.pane.as_str();
+    if screen_is_asking(&tmux(&["capture-pane", "-p", "-t", pane])?) {
+        return Ok(false);
+    }
+    tmux(&["send-keys", "-t", pane, "-l", "--", &line])?;
+    // A separate Enter, after the text has arrived: some agents read a fast Enter as part
+    // of a paste. Look again first: the agent may have started asking meanwhile.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    if screen_is_asking(&tmux(&["capture-pane", "-p", "-t", pane])?) {
+        return Ok(false);
+    }
+    tmux(&["send-keys", "-t", pane, "Enter"])?;
+    Ok(true)
+}
+
 fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
     let mut child = docker()
         .args([
@@ -1034,7 +1179,20 @@ pub fn agent_note(
              sites. When the user points at a part of the site, open the page there \
              (`navigate_page`, `take_screenshot`, `take_snapshot`), find that part, then change \
              the files in /workspace and look again. Other sites, local files and Chrome's own \
-             pages are refused.\n",
+             pages are refused.\n\
+             - **The user's comments on the page:** the user points at parts of the site by \
+             leaving comments in that Chrome's DevTools, on an element or a network request. \
+             Whenever you open a page of the site, also call `open_devtools`, so they can. \
+             PromptScope passes new comments to you as a message starting with `[PromptScope]`; \
+             then call `get_devtools_comments` with the pageId it names and \
+             `includeTransmitted: true`. When they mention comments, or ask you to look at \
+             \"this part\", call `get_devtools_comments` the same way (it waits up to \
+             30 seconds; call it again while they write). Each comment comes with the element's \
+             uid (use it with `take_snapshot`, `evaluate_script` or `reveal_in_devtools`) or a \
+             network request's reqid (`get_network_request`). Fix each one in /workspace, check \
+             it in the page, then `resolve_devtools_comment` with a one-line reply saying what \
+             you changed. When they ask you to watch for comments, keep calling \
+             `get_devtools_comments` and handle each as it comes until they say stop.\n",
             crate::browser::NAME
         ));
     }
@@ -1545,6 +1703,64 @@ mod tests {
         pc.enabled = true;
         assert!(agent_note(&pc, &Default::default()).contains("Project containers"));
         assert!(docker_hint(&pc).contains("containers_status"));
+    }
+
+    #[test]
+    fn the_agents_terminal_is_found_among_the_panes() {
+        let panes = super::parse_panes(
+            "default %0 claude 100\ndefault %1 bash 300\nacct-company %0 codex 200\nweird %9 claude 999\nacct-../x %2 claude 999\n",
+        );
+        assert_eq!(panes.len(), 3, "{panes:?}");
+        let chosen = super::choose_agent_pane(&panes, None).unwrap();
+        assert_eq!(
+            (chosen.pane.as_str(), chosen.account.as_deref()),
+            ("%0", Some("company")),
+            "most recently used agent"
+        );
+        let hint = crate::notify::AgentPane {
+            pane: "%0".into(),
+            account: None,
+            idle: false,
+        };
+        let chosen = super::choose_agent_pane(&panes, Some(&hint)).unwrap();
+        assert_eq!(chosen, hint, "the hook's pane wins while it runs an agent");
+        assert!(
+            super::choose_agent_pane(&super::parse_panes("default %1 bash 1\n"), None).is_none()
+        );
+    }
+
+    #[test]
+    fn a_screen_that_asks_the_user_is_recognized() {
+        let asking = "● Bash(rm -rf build)\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n";
+        assert!(super::screen_is_asking(asking));
+        let prompt = "● Done. The header is fixed.\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on\n";
+        assert!(!super::screen_is_asking(prompt));
+        // Old questions far above the prompt don't count.
+        let old = format!("Do you want to proceed?\n{}❯ \n", "line\n".repeat(20));
+        assert!(!super::screen_is_asking(&old));
+    }
+
+    #[test]
+    fn the_agent_note_tells_agents_about_local_sites_and_comments() {
+        let mut pc = crate::compose::ProjectContainers {
+            host_sites: vec!["example.com".into()],
+            ..Default::default()
+        };
+        let n = agent_note(&pc, &Default::default());
+        assert!(
+            n.contains("Sites on the user's computer: example.com"),
+            "{n}"
+        );
+        assert!(!n.contains("get_devtools_comments"), "no browser yet: {n}");
+        pc.browser = true;
+        let n = agent_note(&pc, &Default::default());
+        for part in [
+            "open_devtools",
+            "get_devtools_comments",
+            "resolve_devtools_comment",
+        ] {
+            assert!(n.contains(part), "{part} missing: {n}");
+        }
     }
 
     use super::*;

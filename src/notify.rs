@@ -168,6 +168,44 @@ impl Filter {
     }
 }
 
+/// The terminal of the agent that last reported, in the sandbox's tmux: where PromptScope
+/// types a message for it (`browser.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPane {
+    /// tmux's pane id, e.g. `%3`.
+    pub pane: String,
+    /// The named account, whose terminals have their own tmux server.
+    pub account: Option<String>,
+    /// The agent finished its turn and waits at its prompt. Not while it asks for a
+    /// permission or an answer: a key typed then could answer for the user.
+    pub idle: bool,
+}
+
+static LAST_PANE: Mutex<Option<AgentPane>> = Mutex::new(None);
+
+/// The terminal of the agent that last reported, if its hook said which.
+pub fn last_agent_pane() -> Option<AgentPane> {
+    LAST_PANE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The pane in what `promptscope-notify` sent, checked: tmux ids only.
+fn agent_pane(body: &[u8], n: &Notice) -> Option<AgentPane> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let pane = v["pane"].as_str()?;
+    let digits = pane.strip_prefix('%')?;
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(AgentPane {
+        pane: pane.to_string(),
+        account: v["account"]
+            .as_str()
+            .filter(|a| crate::accounts::valid_slug(a))
+            .map(str::to_string),
+        idle: n.kind == Kind::Done || is_idle_reminder(n),
+    })
+}
+
 /// Whether a request that reached the intercept proxy is for this module.
 pub fn is_notify_request<B>(req: &Request<B>) -> bool {
     req.uri().path() == "/notify" && crate::mcp::addressed_to_relay(req)
@@ -196,6 +234,9 @@ impl Notifier {
         let Some(notice) = parse(&bytes) else {
             return status(StatusCode::BAD_REQUEST);
         };
+        if let Some(p) = agent_pane(&bytes, &notice) {
+            *LAST_PANE.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        }
         let keep = self
             .filter
             .lock()
@@ -290,6 +331,37 @@ pub fn unregister_app() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agents_pane_is_kept_only_when_it_is_a_tmux_pane() {
+        let pane = |json: &str| agent_pane(json.as_bytes(), &notice(json));
+        assert_eq!(
+            pane(r#"{"agent":"claude","kind":"done","pane":"%3","account":"work"}"#),
+            Some(AgentPane {
+                pane: "%3".into(),
+                account: Some("work".into()),
+                idle: true
+            })
+        );
+        let asking = pane(r#"{"agent":"claude","kind":"waiting","message":"Claude needs your permission to use Bash","pane":"%3"}"#).unwrap();
+        assert!(!asking.idle, "a permission prompt is not idle");
+        let reminder = pane(r#"{"agent":"claude","kind":"waiting","message":"Claude is waiting for your input","pane":"%3"}"#).unwrap();
+        assert!(reminder.idle);
+        assert_eq!(
+            pane(r#"{"agent":"claude","kind":"done","pane":"%3; rm -rf /"}"#),
+            None
+        );
+        assert_eq!(
+            pane(r#"{"agent":"claude","kind":"done","pane":"main"}"#),
+            None
+        );
+        assert_eq!(
+            pane(r#"{"agent":"claude","kind":"done","pane":"%1","account":"../x"}"#)
+                .unwrap()
+                .account,
+            None
+        );
+    }
 
     fn notice(json: &str) -> Notice {
         parse(json.as_bytes()).unwrap()

@@ -212,6 +212,111 @@ pub(crate) fn launch(
 }
 
 // ---------------------------------------------------------------------------------------
+// The user's DevTools comments, passed to the agent
+//
+// The user points at a part of the page by leaving a comment on it in DevTools. An agent
+// gets comments only when it asks (`get_devtools_comments`), and an agent that finished its
+// turn asks nothing. So PromptScope looks for new comments itself (`plugins.rs`) and types a
+// line about them into the agent's terminal, as the user would, which starts its next turn.
+
+/// How often PromptScope looks for new comments.
+pub const COMMENT_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the user must stop commenting before the comments go to the agent: a burst of
+/// comments arrives as one message.
+pub const COMMENT_QUIET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One comment thread, as `get_devtools_comments` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub thread: String,
+    pub text: String,
+    pub element: Option<String>,
+    pub request: Option<String>,
+}
+
+/// The page ids and addresses in a `list_pages` answer ("2: Title (http://…) [selected]").
+pub fn pages(text: &str) -> Vec<(u64, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (id, rest) = l.split_once(": ")?;
+            let id = id.trim().parse().ok()?;
+            let rest = rest.trim_end().trim_end_matches("[selected]").trim_end();
+            let url = rest
+                .strip_suffix(')')
+                .and_then(|r| r.rsplit_once('('))
+                .map(|(_, u)| u.to_string())
+                .unwrap_or_else(|| rest.to_string());
+            Some((id, url))
+        })
+        .collect()
+}
+
+/// The threads in a `get_devtools_comments` answer.
+pub fn comments(text: &str) -> Vec<Comment> {
+    let mut out: Vec<Comment> = vec![];
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(id) = line.strip_prefix("### Thread: ") {
+            out.push(Comment {
+                thread: id.trim().to_string(),
+                text: String::new(),
+                element: None,
+                request: None,
+            });
+        } else if let Some(c) = out.last_mut() {
+            if let Some(t) = line.strip_prefix("- Comment: ") {
+                c.text = t.trim().to_string();
+            } else if let Some(u) = line.strip_prefix("- Related element uid: ") {
+                c.element = Some(u.trim().to_string());
+            } else if let Some(r) = line.strip_prefix("- Related network reqid: ") {
+                c.request = Some(r.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The line typed into the agent's terminal for new comments on a page.
+pub fn comments_message(page_id: u64, url: &str, comments: &[Comment]) -> String {
+    let short = |s: &str, max: usize| -> String {
+        let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.chars().count() > max {
+            format!("{}…", one.chars().take(max - 1).collect::<String>())
+        } else {
+            one
+        }
+    };
+    let listed: Vec<String> = comments
+        .iter()
+        .take(5)
+        .map(|c| {
+            let on = match (&c.element, &c.request) {
+                (Some(e), _) => format!(" (on element uid {})", short(e, 40)),
+                (None, Some(r)) => format!(" (on network request {})", short(r, 40)),
+                _ => String::new(),
+            };
+            format!("\"{}\"{on}", short(&c.text, 300))
+        })
+        .collect();
+    let more = comments.len().saturating_sub(listed.len());
+    format!(
+        "[PromptScope] I left {} in DevTools on {}: {}{}. Call get_devtools_comments with pageId {page_id} and includeTransmitted: true to get them with their elements, look at each part in the page, fix it in /workspace, check the page again, then resolve_devtools_comment with a one-line reply.",
+        if comments.len() == 1 {
+            "a comment".to_string()
+        } else {
+            format!("{} comments", comments.len())
+        },
+        short(url, 200),
+        listed.join("; "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------
 // Checking the agent's calls
 
 /// Leave out of `tools/list` the tools every call of which is refused.
@@ -412,6 +517,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pages_and_comments_are_read_from_the_answers() {
+        let list = "## Pages\n1: about:blank\n2: Login (x) (http://example.com/login) [selected]\n";
+        assert_eq!(
+            pages(list),
+            vec![
+                (1, "about:blank".to_string()),
+                (2, "http://example.com/login".to_string())
+            ]
+        );
+        let found = "Found 2 DevTools comment thread(s):\n\n### Thread: comment-1\n- Comment: can u see this\n- Related element uid: 1_23\n\n### Thread: comment-2\n- Comment: slow\n- Related network reqid: 7\n";
+        let c = comments(found);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].text, "can u see this");
+        assert_eq!(c[0].element.as_deref(), Some("1_23"));
+        assert_eq!(c[1].request.as_deref(), Some("7"));
+        assert!(comments("No open DevTools comments found.").is_empty());
+        let m = comments_message(2, "http://example.com/requests", &c);
+        assert!(
+            m.contains("\"can u see this\" (on element uid 1_23)"),
+            "{m}"
+        );
+        assert!(
+            m.contains("pageId 2") && m.contains("includeTransmitted: true"),
+            "{m}"
+        );
+        assert!(!m.contains('\n'));
     }
 
     #[test]

@@ -273,6 +273,15 @@ impl App {
                 .small()
                 .color(p.muted),
             );
+                if crate::browser::offered(&pc) {
+                    ui.label(
+                    RichText::new(
+                        "To point at a part of the page: ask the agent to open it, then in that Chrome's DevTools (it opens with the page) right-click an element and add a comment, e.g. \"this column is cut off\". Comment on as many parts as you like: 10 seconds after your last comment, PromptScope passes them all to the agent in the sandbox in one message, once the agent waits at its prompt: it gets the element with the comment, fixes it and replies there.",
+                    )
+                    .small()
+                    .color(p.accent),
+                );
+                }
             },
         );
         self.host.open = open;
