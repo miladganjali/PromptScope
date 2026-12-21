@@ -893,6 +893,12 @@ fn agents_script(
     if pc.offers_tools() {
         servers.insert("promptscope".into(), crate::mcp::URL.into());
     }
+    if crate::browser::offered(pc) {
+        servers.insert(
+            crate::browser::NAME.into(),
+            crate::plugins::url(crate::browser::NAME, crate::browser::NAME).into(),
+        );
+    }
     for (_, name, url) in &plugins.servers {
         servers.insert(name.clone(), url.clone().into());
     }
@@ -1013,6 +1019,24 @@ pub fn agent_note(
         }
         line.push_str(" `localhost` here is this sandbox, not the user's computer.\n");
         n.push_str(&line);
+    }
+    if !pc.host_sites.is_empty() {
+        n.push_str(&format!(
+            "- **Sites on the user's computer: {}.** Open them by their name as usual \
+             (`http://` or `https://`): the user's own web server answers for them. https \
+             works without `-k`.\n",
+            crate::local::sites_text(&pc.host_sites)
+        ));
+    }
+    if crate::browser::offered(pc) {
+        n.push_str(&format!(
+            "- **A Chrome on the user's computer** (the `{}` MCP tools) opens only those \
+             sites. When the user points at a part of the site, open the page there \
+             (`navigate_page`, `take_screenshot`, `take_snapshot`), find that part, then change \
+             the files in /workspace and look again. Other sites, local files and Chrome's own \
+             pages are refused.\n",
+            crate::browser::NAME
+        ));
     }
     if pc.enabled {
         n.push_str(

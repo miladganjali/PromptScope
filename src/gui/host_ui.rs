@@ -17,6 +17,8 @@ pub(super) struct HostState {
     note: Option<(bool, String)>,
     /// What the ports field shows, kept while the user types.
     ports: Option<String>,
+    /// What the local sites field shows, kept while the user types.
+    sites: Option<String>,
     /// The request the window last asked for attention for.
     alerted: Option<u64>,
 }
@@ -35,7 +37,7 @@ impl App {
             theme::LIGHT
         };
         let pc = self.settings.containers();
-        if pc.host_programs.is_empty() && pc.host_ports.is_empty() {
+        if pc.host_programs.is_empty() && pc.host_ports.is_empty() && pc.host_sites.is_empty() {
             return ("Off".into(), p.muted);
         }
         let mut parts = vec![];
@@ -48,6 +50,12 @@ impl App {
         }
         if !pc.host_ports.is_empty() {
             parts.push(format!("ports {}", ports_text(&pc.host_ports)));
+        }
+        if !pc.host_sites.is_empty() {
+            parts.push(crate::local::sites_text(&pc.host_sites));
+            if crate::browser::offered(&pc) {
+                parts.push("Chrome".into());
+            }
         }
         (parts.join(" · "), p.warn)
     }
@@ -221,6 +229,50 @@ impl App {
                         Err(e) => self.host.note = Some((true, e)),
                     }
                 }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Local sites").strong());
+                ui.label(
+                RichText::new(
+                    "Sites your hosts file points at this computer (e.g. example.com). Agents open them by their name, on http:// and https://; your web server here answers.",
+                )
+                .small()
+                .color(p.muted),
+            );
+                let shown = crate::local::sites_text(&pc.host_sites);
+                let text = self.host.sites.get_or_insert_with(|| shown.clone());
+                let field = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text("e.g. example.com, shop.test")
+                        .desired_width(280.0),
+                );
+                if field.lost_focus() {
+                    match crate::local::parse_sites(text) {
+                        Ok(list) => {
+                            if list != pc.host_sites {
+                                pc.host_sites = list;
+                                changed = true;
+                            }
+                            self.host.sites = None;
+                        }
+                        Err(e) => self.host.note = Some((true, e)),
+                    }
+                }
+                ui.add_enabled_ui(!pc.host_sites.is_empty(), |ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut pc.browser,
+                            "Let agents use a Chrome on this computer for these sites",
+                        )
+                        .changed();
+                });
+                ui.label(
+                RichText::new(
+                    "A separate Chrome (no sign-ins or cookies of yours) that opens only the sites above: other sites, local files and Chrome's own pages are refused. Needs Chrome and Node.js (npx). Agents start new sessions to get it.",
+                )
+                .small()
+                .color(p.muted),
+            );
             },
         );
         self.host.open = open;
