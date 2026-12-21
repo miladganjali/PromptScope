@@ -269,6 +269,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
     let plugins = cfg.plugins.clone().map(|setup| {
         crate::plugins::Bridge::new(
             setup,
+            cfg.containers.clone(),
             cfg.company_proxy.clone(),
             sink.clone(),
             cfg.log_dir.clone(),
@@ -367,7 +368,7 @@ fn simple(status: StatusCode, text: &str) -> Response<Body> {
     r
 }
 
-fn split_authority(authority: &str, default_port: u16) -> (String, u16) {
+pub(crate) fn split_authority(authority: &str, default_port: u16) -> (String, u16) {
     match authority.rsplit_once(':') {
         Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => match p.parse() {
             Ok(port) => (h.trim_matches(['[', ']']).to_string(), port),
@@ -454,13 +455,13 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
                 );
             }
             if !connect {
-                return to_host_port(&st.direct, req, port).await;
+                return crate::local::to_host_port(&st.direct, req, port).await;
             }
             tokio::spawn(async move {
                 let Ok(upgraded) = hyper::upgrade::on(req).await else {
                     return;
                 };
-                if let Ok(mut server) = connect_local(port).await {
+                if let Ok(mut server) = crate::local::connect_local(port).await {
                     let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(upgraded), &mut server)
                         .await;
                 }
@@ -469,8 +470,40 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
         }
     }
 
-    // This computer is reachable only as host.docker.internal (above), never by its own
-    // addresses: those would open every service on it to the sandbox.
+    // A local site the user listed (`example.com` in their hosts file): this computer's
+    // web server, by its name, on 80 or 443.
+    if let Some(authority) = req.uri().authority().map(|a| a.to_string()) {
+        let connect = req.method() == Method::CONNECT;
+        let (host, port) = split_authority(&authority, if connect { 443 } else { 80 });
+        if st
+            .mcp
+            .as_ref()
+            .is_some_and(|m| m.host_site_allowed(&host, port))
+        {
+            if !connect {
+                return match crate::local::site_client(&host, port) {
+                    Ok(client) => crate::local::to_site(&client, req, &host, port).await,
+                    Err(e) => simple(StatusCode::BAD_GATEWAY, &format!("PromptScope: {e}")),
+                };
+            }
+            tokio::spawn(async move {
+                let Ok(upgraded) = hyper::upgrade::on(req).await else {
+                    return;
+                };
+                let io = TokioIo::new(upgraded);
+                if port == 443 {
+                    intercept_site(st, io, host).await;
+                } else if let Ok(mut server) = crate::local::connect_local(port).await {
+                    let mut io = io;
+                    let _ = tokio::io::copy_bidirectional(&mut io, &mut server).await;
+                }
+            });
+            return Response::new(Body::empty());
+        }
+    }
+
+    // This computer is reachable only as host.docker.internal or a listed site (above),
+    // never by its own addresses: those would open every service on it to the sandbox.
     if !st.allow_own_addresses
         && let Some(authority) = req.uri().authority().map(|a| a.to_string())
     {
@@ -532,120 +565,7 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
     forward(&st.shared, &upstream, req).await
 }
 
-/// How the sandbox names this computer.
-const HOST_ALIAS: &str = "host.docker.internal";
-
-/// A port on this computer's loopback: IPv4, or IPv6 for servers that listen on `::1` only
-/// (Node resolves `localhost` to it).
-async fn connect_local(port: u16) -> std::io::Result<TcpStream> {
-    match TcpStream::connect(("127.0.0.1", port)).await {
-        Ok(s) => Ok(s),
-        Err(e) => TcpStream::connect(("::1", port)).await.map_err(|_| e),
-    }
-}
-
-/// Send a plain HTTP request to a port on this computer, as `localhost`, which dev servers
-/// accept; redirects to `localhost` come back as `host.docker.internal`.
-async fn to_host_port(
-    client: &reqwest::Client,
-    req: Request<Incoming>,
-    port: u16,
-) -> Response<Body> {
-    let (parts, body) = req.into_parts();
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/")
-        .to_string();
-    let Ok(bytes) = axum::body::to_bytes(Body::new(body), 256 * 1024 * 1024).await else {
-        return simple(
-            StatusCode::BAD_REQUEST,
-            "PromptScope: could not read the request",
-        );
-    };
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (k, v) in &parts.headers {
-        let n = k.as_str();
-        if n.starts_with("proxy-")
-            || matches!(
-                n,
-                "host"
-                    | "connection"
-                    | "keep-alive"
-                    | "content-length"
-                    | "transfer-encoding"
-                    | "te"
-                    | "trailer"
-                    | "upgrade"
-            )
-        {
-            continue;
-        }
-        headers.append(k.clone(), v.clone());
-    }
-    if let Ok(h) = header::HeaderValue::from_str(&format!("localhost:{port}")) {
-        headers.insert(header::HOST, h);
-    }
-    let mut last = String::new();
-    for ip in ["127.0.0.1", "[::1]"] {
-        let sent = client
-            .request(parts.method.clone(), format!("http://{ip}:{port}{path}"))
-            .headers(headers.clone())
-            .body(bytes.clone())
-            .send()
-            .await;
-        let r = match sent {
-            Ok(r) => r,
-            Err(e) if e.is_connect() => {
-                last = e.to_string();
-                continue;
-            }
-            Err(e) => {
-                return simple(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("PromptScope: port {port} on the user's computer: {e}"),
-                );
-            }
-        };
-        let mut out = Response::builder().status(r.status());
-        for (k, v) in r.headers() {
-            if matches!(
-                k.as_str(),
-                "connection" | "keep-alive" | "transfer-encoding" | "content-length"
-            ) {
-                continue;
-            }
-            if k == header::LOCATION
-                && let Ok(l) = v.to_str()
-            {
-                let l = l
-                    .replace(
-                        &format!("//localhost:{port}"),
-                        &format!("//{HOST_ALIAS}:{port}"),
-                    )
-                    .replace(
-                        &format!("//127.0.0.1:{port}"),
-                        &format!("//{HOST_ALIAS}:{port}"),
-                    );
-                if let Ok(v) = header::HeaderValue::from_str(&l) {
-                    out = out.header(k, v);
-                }
-                continue;
-            }
-            out = out.header(k, v);
-        }
-        return out
-            .body(Body::from_stream(r.bytes_stream()))
-            .unwrap_or_else(|_| simple(StatusCode::BAD_GATEWAY, "PromptScope: bad reply"));
-    }
-    simple(
-        StatusCode::BAD_GATEWAY,
-        &format!(
-            "PromptScope: nothing answers on port {port} on the user's computer ({last}). Is the server running?"
-        ),
-    )
-}
+use crate::local::HOST_ALIAS;
 
 /// Name the tunnel's account on a request inside it, unless the request names one itself
 /// (Claude Code's `ANTHROPIC_CUSTOM_HEADERS`). `forward` reads the header and removes it.
@@ -694,6 +614,28 @@ async fn intercept(
     });
     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
         .serve_connection_with_upgrades(TokioIo::new(tls), svc)
+        .await;
+}
+
+/// Decrypt a tunnel to a listed local site with a certificate for its name (the sandbox
+/// trusts the CA) and send each request to this computer's web server for that name.
+async fn intercept_site(st: Arc<State>, io: TokioIo<hyper::upgrade::Upgraded>, host: String) {
+    let Ok(config) = st.ca.server_config(&host) else {
+        return;
+    };
+    let Ok(tls) = tokio_rustls::TlsAcceptor::from(config).accept(io).await else {
+        return;
+    };
+    let Ok(client) = crate::local::site_client(&host, 443) else {
+        return;
+    };
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let client = client.clone();
+        let host = host.clone();
+        async move { Ok::<_, Infallible>(crate::local::to_site(&client, req, &host, 443).await) }
+    });
+    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(tls), svc)
         .await;
 }
 

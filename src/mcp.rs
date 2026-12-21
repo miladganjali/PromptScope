@@ -46,7 +46,8 @@ running (a dev server, a watcher) pass background: true, then read its output wi
 for a line such as `Local:`) and stop it with host_stop. A server on the user's computer is reached from \
 this sandbox at http://host.docker.internal:<port>: the ports your background runs listen on open by \
 themselves while they run (host_output shows them), and host_programs lists any others the user opened. \
-`localhost` here is this sandbox, not the user's computer.
+`localhost` here is this sandbox, not the user's computer. host_programs also lists the sites on the \
+user's computer (names such as example.com) that you may open by their name.
 
 Calls that take longer than about 40 seconds go on in the background: then call job_status to see how they \
 ended, and never start them again meanwhile. A run may need the user's approval in PromptScope: if a call \
@@ -253,6 +254,11 @@ impl Server {
     /// Whether the user lets the sandbox open this port on this computer.
     pub fn host_port_allowed(&self, port: u16) -> bool {
         (self.setup.load)().host_ports.contains(&port)
+    }
+
+    /// Whether the user lets the sandbox open this local site (`local.rs`).
+    pub fn host_site_allowed(&self, host: &str, port: u16) -> bool {
+        crate::local::site_listed(&(self.setup.load)().host_sites, host, port)
     }
 
     /// Answer one HTTP request.
@@ -792,6 +798,12 @@ fn host_programs(pc: &ProjectContainers) -> String {
         out.push_str(&format!(
             "Other ports the user opened: {}.\n",
             ports(&pc.host_ports)
+        ));
+    }
+    if !pc.host_sites.is_empty() {
+        out.push_str(&format!(
+            "Sites on the user's computer you may open by their name, on http:// and https://: {}.\n",
+            crate::local::sites_text(&pc.host_sites)
         ));
     }
     let jobs = crate::host::list_jobs();

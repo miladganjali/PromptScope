@@ -223,6 +223,12 @@ For a dev server or watcher, agents pass `background: true`: the run keeps going
 
 Agents open a server on your computer at `http://host.docker.internal:<port>` from the sandbox. The ports a background run listens on (the dev server and anything it started) are open by themselves while it runs, and `host_output` tells the agent which they are. For servers you start yourself, list their ports under **Other ports the sandbox may open** (same card). PromptScope sends those requests to this computer's `localhost` (IPv4 or IPv6), never through a company proxy; other ports stay closed. `localhost` inside the sandbox is the sandbox itself.
 
+**Local sites:** if your hosts file points a name at this computer (`127.0.0.1 example.com`) and your web server picks the site by that name, list it under **Local sites** (same card). Agents open `http://example.com` and `https://example.com` as usual: PromptScope sends them to this computer's ports 80 and 443 with the name kept, and accepts your site's own certificate, self-signed or not, for these names only. Other names that point at this computer stay closed.
+
+**A Chrome for those sites:** turn on **Let agents use a Chrome on this computer for these sites**, then tell the agent what to fix ("the table on /requests"). It opens the page, takes a screenshot and changes the files. This runs [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) (needs Chrome and Node.js) with a temporary profile, and all of Chrome's traffic goes through a PromptScope proxy that reaches only the listed sites. Other sites, `file:` pages, `chrome://` pages and file tools are refused. The URL check is best effort, since a script in the page could build such a URL out of pieces, but the network is closed by the proxy either way.
+
+**Point at a part of the page:** ask the agent to open the page; DevTools opens with it in that Chrome. Right-click an element (or a network request) and add a comment, such as "this column is cut off", and as many more as you like: 10 seconds after your last comment, PromptScope passes them all to the agent in one message. It types that message into the agent's terminal as soon as the agent waits at its prompt (never while the agent asks you something; then a notification says the comment waits). With several agents running, it goes to the one that last finished a turn, or else the one used last. Each comment reaches the agent with the element it is on; the agent fixes the code, checks the page and replies in DevTools, marking the comment resolved. Needs Chrome 159 or later.
+
 Agents read all this at the start of each session: PromptScope writes a short note into their instructions files in the sandbox (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` and others), between `promptscope` markers, so your own text there stays.
 
 These programs run with your rights, outside the sandbox. The scripts and build files they run are in the project, which the agent can edit, so read what a run does before allowing it. `docker` here gives the agent the whole computer; **Project containers** is the limited way to let it run your stack.
@@ -287,16 +293,16 @@ cargo clippy --all-targets -- -D warnings
 
 ### Releasing
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`). Bump `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` updates, commit, then push a matching tag:
+Releases are built by GitHub Actions (`.github/workflows/release.yml`). Bump `version` in `Cargo.toml` in your pull request and run `cargo build` so `Cargo.lock` updates. When the pull request is merged into `main`, the workflow sees a version that has no release yet: it runs the tests, builds the Windows and Linux binaries and the installer, and publishes the release with its tag (`v0.7.0`) and auto-generated notes. A change to `main` that keeps the version releases nothing.
+
+You can still release by pushing a tag that matches `Cargo.toml`:
 
 ```powershell
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The workflow checks that the tag matches `Cargo.toml`, runs the tests, builds Windows and Linux binaries and publishes a release with them and auto-generated notes.
-
-The same tag starts `.github/workflows/sandbox-image.yml`, which publishes the sandbox base image to `ghcr.io/miladganjali/promptscope-sandbox-base`. It also runs when `sandbox/base.Dockerfile` changes on `main`. The package must be public once (Packages → `promptscope-sandbox-base` → Package settings → Change visibility), or users can't download it and PromptScope builds the base locally instead.
+A release starts `.github/workflows/sandbox-image.yml`, which publishes the sandbox base image to `ghcr.io/miladganjali/promptscope-sandbox-base`. It also runs when `sandbox/base.Dockerfile` changes on `main`. The package must be public once (Packages → `promptscope-sandbox-base` → Package settings → Change visibility), or users can't download it and PromptScope builds the base locally instead.
 
 | Path | Role |
 |---|---|

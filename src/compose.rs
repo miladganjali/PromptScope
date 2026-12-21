@@ -81,12 +81,20 @@ pub struct ProjectContainers {
     /// Ports on this computer that the sandbox may open, at `host.docker.internal:<port>`:
     /// a dev server started with `run_on_host`, for example.
     pub host_ports: Vec<u16>,
+    /// Sites on this computer the sandbox may open by their name (`example.com`, which the
+    /// hosts file points here), on ports 80 and 443 (`local.rs`).
+    pub host_sites: Vec<String>,
+    /// Give agents a Chrome on this computer that opens only `host_sites` (`browser.rs`).
+    pub browser: bool,
 }
 
 impl ProjectContainers {
     /// Whether agents in the sandbox get the PromptScope MCP server at all.
     pub fn offers_tools(&self) -> bool {
-        self.enabled || !self.host_programs.is_empty() || !self.host_ports.is_empty()
+        self.enabled
+            || !self.host_programs.is_empty()
+            || !self.host_ports.is_empty()
+            || !self.host_sites.is_empty()
     }
 }
 
@@ -124,6 +132,8 @@ impl Default for ProjectContainers {
             strict: false,
             host_programs: vec![],
             host_ports: vec![],
+            host_sites: vec![],
+            browser: false,
         }
     }
 }

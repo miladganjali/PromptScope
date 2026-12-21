@@ -131,8 +131,8 @@ impl Manifest {
                 self.name
             );
         }
-        if self.name == "promptscope" {
-            bail!("the plugin name \"promptscope\" is PromptScope's own");
+        if self.name == "promptscope" || self.name == crate::browser::NAME {
+            bail!("the plugin name {:?} is PromptScope's own", self.name);
         }
         let mut names = vec![];
         for s in &self.settings {
@@ -767,7 +767,7 @@ pub fn route<B>(req: &Request<B>) -> Option<(String, String)> {
 }
 
 /// How to start one server, with its settings filled in.
-struct Launch {
+pub(crate) struct Launch {
     program: PathBuf,
     args: Vec<String>,
     env: Vec<(String, String)>,
@@ -776,6 +776,36 @@ struct Launch {
     dir: PathBuf,
     /// Changes when the command or a setting changes: the server is then restarted.
     fingerprint: String,
+}
+
+impl Launch {
+    /// `program` with `args` in `dir`, using the company proxy as PromptScope does when
+    /// `company_proxy` is given; then no proxy setting of this computer reaches it either.
+    pub(crate) fn new(
+        program: PathBuf,
+        args: Vec<String>,
+        mut env: Vec<(String, String)>,
+        dir: PathBuf,
+        company_proxy: Option<&str>,
+    ) -> Self {
+        const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
+        env.retain(|(k, _)| !PROXY_VARS.contains(&k.as_str()));
+        let mut clear = vec![];
+        match company_proxy {
+            Some(p) => env.extend(PROXY_VARS.iter().map(|k| (k.to_string(), p.to_string()))),
+            None => clear.extend(PROXY_VARS),
+        }
+        let text = serde_json::to_string(&(&program, &args, &env, &clear)).unwrap_or_default();
+        let d = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        Self {
+            program,
+            args,
+            env,
+            clear,
+            dir,
+            fingerprint: d.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+        }
+    }
 }
 
 /// `None` when there is no such plugin server; `Err` with the reason it can't run.
@@ -813,31 +843,21 @@ fn plan(
         }
     };
     let args: Vec<String> = spec.args.iter().map(|a| fill(a, &values)).collect();
-    let mut env: Vec<(String, String)> = spec
+    let env: Vec<(String, String)> = spec
         .env
         .iter()
         .map(|(k, v)| (k.clone(), fill(v, &values)))
         .filter(|(_, v)| !v.is_empty())
         .collect();
     // The server uses the company proxy as PromptScope does, unless the plugin connects
-    // directly or there is none; then no proxy setting of this computer reaches it either.
-    const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"];
-    env.retain(|(k, _)| !PROXY_VARS.contains(&k.as_str()));
-    let mut clear = vec![];
-    match company_proxy.filter(|_| !entry.direct) {
-        Some(p) => env.extend(PROXY_VARS.iter().map(|k| (k.to_string(), p.to_string()))),
-        None => clear.extend(PROXY_VARS),
-    }
-    let text = serde_json::to_string(&(&program, &args, &env, &clear)).unwrap_or_default();
-    let d = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-    Some(Ok(Launch {
+    // directly.
+    Some(Ok(Launch::new(
         program,
         args,
         env,
-        clear,
         dir,
-        fingerprint: d.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
-    }))
+        company_proxy.filter(|_| !entry.direct),
+    )))
 }
 
 type Pending = std::sync::Mutex<HashMap<i64, tokio::sync::oneshot::Sender<Value>>>;
@@ -1007,6 +1027,134 @@ async fn read_loop(stdout: tokio::process::ChildStdout, pipe: Arc<Pipe>) {
     pipe.pending.lock().unwrap().clear();
 }
 
+/// The text of a tool's answer.
+fn answer_text(answer: &Value) -> String {
+    answer["result"]["content"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// While the built-in browser runs, pass the user's new DevTools comments to the agent
+/// (`browser.rs`): typed into its terminal once it waits at its prompt, else held, with a
+/// notification, until it does.
+fn watch_comments(r: &Arc<Running>) {
+    let weak = Arc::downgrade(r);
+    tokio::spawn(async move {
+        let wait = Duration::from_secs(20);
+        // New comments by page, until the user stops commenting for a moment.
+        let mut held: Vec<(u64, String, Vec<crate::browser::Comment>)> = vec![];
+        let mut last_new: Option<std::time::Instant> = None;
+        let mut told_waiting = false;
+        loop {
+            tokio::time::sleep(crate::browser::COMMENT_POLL).await;
+            let Some(r) = weak.upgrade() else { break };
+            if !r.alive() {
+                break;
+            }
+            let call = |name: &str, args: Value| {
+                r.pipe
+                    .request("tools/call", json!({"name": name, "arguments": args}), wait)
+            };
+            if let Ok(list) = call("list_pages", json!({})).await {
+                for (id, url) in crate::browser::pages(&answer_text(&list)) {
+                    let Ok(a) =
+                        call("get_devtools_comments", json!({"pageId": id, "timeout": 0})).await
+                    else {
+                        continue;
+                    };
+                    let found = crate::browser::comments(&answer_text(&a));
+                    if found.is_empty() {
+                        continue;
+                    }
+                    last_new = Some(std::time::Instant::now());
+                    match held.iter_mut().find(|(page, _, _)| *page == id) {
+                        Some((_, _, list)) => list.extend(found),
+                        None => held.push((id, url, found)),
+                    }
+                }
+            }
+            drop(r);
+            // Wait while the user is still commenting, so a burst of comments reaches the
+            // agent as one message it can plan one fix for.
+            if held.is_empty()
+                || last_new.is_some_and(|t| t.elapsed() < crate::browser::COMMENT_QUIET)
+            {
+                continue;
+            }
+            let hinted = crate::notify::last_agent_pane();
+            let found = tokio::task::spawn_blocking(move || {
+                crate::sandbox::find_agent_pane(hinted.as_ref())
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            match found {
+                Some(pane) if pane.idle => {
+                    let line = held
+                        .iter()
+                        .map(|(id, url, list)| crate::browser::comments_message(*id, url, list))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let typed = tokio::task::spawn_blocking(move || {
+                        crate::sandbox::type_into_pane(&pane, &line)
+                    })
+                    .await;
+                    match typed {
+                        Ok(Ok(true)) => {
+                            held.clear();
+                            told_waiting = false;
+                        }
+                        // The agent is asking the user something: try again later.
+                        Ok(Ok(false)) => {
+                            if !told_waiting {
+                                told_waiting = true;
+                                tokio::task::spawn_blocking(|| {
+                                    crate::notify::show_desktop(
+                                        "Your DevTools comment is waiting",
+                                        "The agent is asking you something first. Answer it; the comment goes to it after that.",
+                                    )
+                                });
+                            }
+                        }
+                        _ => {
+                            if !told_waiting {
+                                told_waiting = true;
+                                tokio::task::spawn_blocking(|| {
+                                    crate::notify::show_desktop(
+                                        "Your DevTools comment is waiting",
+                                        "PromptScope could not reach the agent's terminal: tell the agent \"check my comments\".",
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                found => {
+                    if !told_waiting {
+                        told_waiting = true;
+                        let body = if found.is_some() {
+                            "The agent is asking you something first. Answer it; the comment goes to it once it finishes."
+                        } else {
+                            "No agent is running in the sandbox's terminals: start one, or tell it \"check my comments\"."
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            crate::notify::show_desktop("Your DevTools comment is waiting", body)
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
 enum Target {
     Ready(Arc<Running>),
     NotReady(String),
@@ -1016,6 +1164,10 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Running>>>>;
 
 pub struct Bridge {
     setup: Setup,
+    /// The project's settings, for the built-in browser (`browser.rs`).
+    containers: Option<crate::mcp::Setup>,
+    /// The proxy the built-in browser's Chrome must use, started with its first call.
+    sites_proxy: tokio::sync::OnceCell<std::result::Result<crate::browser::SitesProxy, String>>,
     company_proxy: Option<String>,
     sink: EventSink,
     log_dir: PathBuf,
@@ -1026,12 +1178,15 @@ pub struct Bridge {
 impl Bridge {
     pub fn new(
         setup: Setup,
+        containers: Option<crate::mcp::Setup>,
         company_proxy: Option<String>,
         sink: EventSink,
         log_dir: PathBuf,
     ) -> Arc<Self> {
         Arc::new(Self {
             setup,
+            containers,
+            sites_proxy: Default::default(),
             company_proxy,
             sink,
             log_dir,
@@ -1042,21 +1197,25 @@ impl Bridge {
     /// The running server, started (or restarted after a change) if needed. `None` when
     /// there is no such plugin server.
     async fn target(&self, plugin: &str, server: &str) -> Option<Target> {
-        let setup = self.setup.clone();
-        let (p, s) = (plugin.to_string(), server.to_string());
-        let proxy = self.company_proxy.clone();
-        let planned = tokio::task::spawn_blocking(move || {
-            plan(
-                &setup.root,
-                &(setup.load)(),
-                &p,
-                &s,
-                &*setup.secret,
-                proxy.as_deref(),
-            )
-        })
-        .await
-        .ok()??;
+        let planned = if plugin == crate::browser::NAME {
+            self.browser_plan(server).await?
+        } else {
+            let setup = self.setup.clone();
+            let (p, s) = (plugin.to_string(), server.to_string());
+            let proxy = self.company_proxy.clone();
+            tokio::task::spawn_blocking(move || {
+                plan(
+                    &setup.root,
+                    &(setup.load)(),
+                    &p,
+                    &s,
+                    &*setup.secret,
+                    proxy.as_deref(),
+                )
+            })
+            .await
+            .ok()??
+        };
         let slot = self
             .slots
             .lock()
@@ -1084,11 +1243,46 @@ impl Bridge {
         match Running::start(launch, log).await {
             Ok(r) => {
                 let r = Arc::new(r);
+                if plugin == crate::browser::NAME {
+                    watch_comments(&r);
+                }
                 *slot = Some(r.clone());
                 Some(Target::Ready(r))
             }
             Err(e) => Some(Target::NotReady(e)),
         }
+    }
+
+    /// The project's settings, read now (a change in PromptScope applies at once).
+    async fn project_settings(&self) -> Option<crate::compose::ProjectContainers> {
+        let load = self.containers.as_ref()?.load.clone();
+        tokio::task::spawn_blocking(move || load()).await.ok()
+    }
+
+    /// How to start the built-in browser, with the proxy its Chrome must use.
+    async fn browser_plan(&self, server: &str) -> Option<std::result::Result<Launch, String>> {
+        if server != crate::browser::NAME {
+            return None;
+        }
+        let pc = self.project_settings().await?;
+        if !crate::browser::offered(&pc) {
+            return Some(Err(
+                "the user has not turned on the Chrome on their computer for this project (PromptScope → Sandbox → Programs on this computer), or listed no local sites".into(),
+            ));
+        }
+        let load = self.containers.as_ref()?.load.clone();
+        let proxy = self
+            .sites_proxy
+            .get_or_init(|| async move {
+                crate::browser::start_proxy(load)
+                    .await
+                    .map_err(|e| format!("could not start the browser's proxy: {e}"))
+            })
+            .await;
+        Some(match proxy {
+            Ok(p) => crate::browser::launch(p.port, self.company_proxy.as_deref()),
+            Err(e) => Err(e.clone()),
+        })
     }
 
     /// Answer one HTTP request for a plugin server.
@@ -1198,7 +1392,27 @@ impl Bridge {
                 "initialize" => rpc_result(id, r.init.clone()),
                 "ping" => rpc_result(id, json!({})),
                 _ => {
-                    let answer = r.pipe.request(&method, params.clone(), CALL_TIMEOUT).await;
+                    if plugin == crate::browser::NAME && method == "tools/call" {
+                        let sites = self
+                            .project_settings()
+                            .await
+                            .map(|pc| pc.host_sites)
+                            .unwrap_or_default();
+                        if let Err(why) = crate::browser::check_call(&params, &sites) {
+                            self.record(plugin, &params, &Err(why.clone()));
+                            return Some(rpc_result(
+                                id,
+                                json!({"content": [{"type": "text", "text": why}], "isError": true}),
+                            ));
+                        }
+                    }
+                    let mut answer = r.pipe.request(&method, params.clone(), CALL_TIMEOUT).await;
+                    if plugin == crate::browser::NAME
+                        && method == "tools/list"
+                        && let Ok(a) = &mut answer
+                    {
+                        crate::browser::filter_tools(&mut a["result"]);
+                    }
                     if method == "tools/call" {
                         self.record(plugin, &params, &call_outcome(&answer));
                     }
@@ -1258,6 +1472,36 @@ fn call_outcome(answer: &std::result::Result<Value, String>) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real Chrome, through the built-in browser's proxy: a site that is not listed does
+    /// not load, even when asked for without PromptScope's check. Needs Chrome, npx and the
+    /// internet; run with `cargo test -- --ignored chrome_reaches_only`.
+    #[tokio::test]
+    #[ignore]
+    async fn chrome_reaches_only_listed_sites() {
+        let pc = crate::compose::ProjectContainers {
+            host_sites: vec!["example.com".into()],
+            browser: true,
+            ..Default::default()
+        };
+        let proxy = crate::browser::start_proxy(Arc::new(move || pc.clone()))
+            .await
+            .unwrap();
+        let launch = crate::browser::launch(proxy.port, None).unwrap();
+        let log = std::env::temp_dir().join("promptscope-browser-test.log");
+        let r = Running::start(launch, log).await.unwrap();
+        let open = |url: &str| json!({"name": "new_page", "arguments": {"url": url}});
+        let answer = r
+            .pipe
+            .request("tools/call", open("https://www.google.com/"), CALL_TIMEOUT)
+            .await
+            .unwrap();
+        let text = answer.to_string();
+        assert!(
+            text.contains("ERR_TUNNEL_CONNECTION_FAILED"),
+            "google.com was not refused by the proxy: {text}"
+        );
+    }
 
     fn manifest(json: &str) -> Manifest {
         serde_json::from_str(json).unwrap()

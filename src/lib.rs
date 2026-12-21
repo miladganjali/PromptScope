@@ -6,6 +6,7 @@
 
 pub mod accounts;
 pub mod agents;
+pub mod browser;
 pub mod capture;
 pub mod cleanup;
 pub mod cli;
@@ -15,6 +16,7 @@ pub mod egress;
 pub mod gui;
 pub mod host;
 pub mod launch;
+pub mod local;
 pub mod mcp;
 pub mod mic;
 pub mod mitm;
