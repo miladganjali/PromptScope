@@ -1378,6 +1378,8 @@ for p in {}; do
 done
 if command -v vibe >/dev/null; then
   echo "Updating mistral-vibe…"
+  # pipx cannot repair an install that was cut short.
+  v=~/.local/pipx/venvs/mistral-vibe; [ -x $v/bin/vibe ] || rm -rf $v
   pipx install --force mistral-vibe || failed="$failed mistral-vibe"
 else
   echo "Mistral Vibe is not installed in this sandbox: skipping it."
