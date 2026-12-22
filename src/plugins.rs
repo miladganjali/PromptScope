@@ -1043,7 +1043,7 @@ fn answer_text(answer: &Value) -> String {
 /// While the built-in browser runs, pass the user's new DevTools comments to the agent
 /// (`browser.rs`): typed into its terminal once it waits at its prompt, else held, with a
 /// notification, until it does.
-fn watch_comments(r: &Arc<Running>) {
+fn watch_comments(r: &Arc<Running>, setup: Option<crate::mcp::Setup>) {
     let weak = Arc::downgrade(r);
     tokio::spawn(async move {
         let wait = Duration::from_secs(20);
@@ -1087,18 +1087,46 @@ fn watch_comments(r: &Arc<Running>) {
             {
                 continue;
             }
-            let hinted = crate::notify::last_agent_pane();
-            let found = tokio::task::spawn_blocking(move || {
-                crate::sandbox::find_agent_pane(hinted.as_ref())
+            // The comments of one project at a time: those on the first page held, and on the
+            // other pages of its project.
+            let urls: Vec<String> = held.iter().map(|(_, url, _)| url.clone()).collect();
+            let setup = setup.clone();
+            let (found, about, name) = tokio::task::spawn_blocking(move || {
+                let of = |url: &String| {
+                    setup
+                        .as_ref()
+                        .map(|s| s.projects_of_page(url))
+                        .unwrap_or_default()
+                };
+                let mut projects = of(&urls[0]);
+                let about: Vec<bool> = urls.iter().map(|u| of(u) == projects).collect();
+                // With one project there is nothing to tell apart: any agent will do, in
+                // whatever folder it runs.
+                if setup.as_ref().is_none_or(|s| s.projects.len() < 2) {
+                    projects.clear();
+                }
+                let hinted = crate::notify::last_agent_panes();
+                let found = crate::sandbox::find_agent_pane(&hinted, &projects)
                     .ok()
-                    .flatten()
+                    .flatten();
+                let name = projects.first().map(|p| p.name());
+                (found, about, name)
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or_default();
+            if about.is_empty() {
+                continue;
+            }
+            // A project whose agent cannot take its comments now must not hold up the others.
+            let mut about = about.into_iter();
+            let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut held)
+                .into_iter()
+                .partition(|_| about.next().unwrap_or(false));
+            held = others;
+            let mut back = mine;
             match found {
                 Some(pane) if pane.idle => {
-                    let line = held
+                    let line = back
                         .iter()
                         .map(|(id, url, list)| crate::browser::comments_message(*id, url, list))
                         .collect::<Vec<_>>()
@@ -1109,7 +1137,7 @@ fn watch_comments(r: &Arc<Running>) {
                     .await;
                     match typed {
                         Ok(Ok(true)) => {
-                            held.clear();
+                            back.clear();
                             told_waiting = false;
                         }
                         // The agent is asking the user something: try again later.
@@ -1140,17 +1168,18 @@ fn watch_comments(r: &Arc<Running>) {
                 found => {
                     if !told_waiting {
                         told_waiting = true;
-                        let body = if found.is_some() {
-                            "The agent is asking you something first. Answer it; the comment goes to it once it finishes."
-                        } else {
-                            "No agent is running in the sandbox's terminals: start one, or tell it \"check my comments\"."
+                        let body = match (found.is_some(), name) {
+                            (true, _) => "The agent is asking you something first. Answer it; the comment goes to it once it finishes.".to_string(),
+                            (false, Some(p)) => format!("No agent is running for {p}: open a terminal in that project and start one."),
+                            (false, None) => "No agent is running in the sandbox's terminals: start one, or tell it \"check my comments\".".to_string(),
                         };
                         tokio::task::spawn_blocking(move || {
-                            crate::notify::show_desktop("Your DevTools comment is waiting", body)
+                            crate::notify::show_desktop("Your DevTools comment is waiting", &body)
                         });
                     }
                 }
             }
+            held.append(&mut back);
         }
     });
 }
@@ -1164,7 +1193,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Running>>>>;
 
 pub struct Bridge {
     setup: Setup,
-    /// The project's settings, for the built-in browser (`browser.rs`).
+    /// The projects and their settings, for the built-in browser (`browser.rs`).
     containers: Option<crate::mcp::Setup>,
     /// The proxy the built-in browser's Chrome must use, started with its first call.
     sites_proxy: tokio::sync::OnceCell<std::result::Result<crate::browser::SitesProxy, String>>,
@@ -1244,7 +1273,7 @@ impl Bridge {
             Ok(r) => {
                 let r = Arc::new(r);
                 if plugin == crate::browser::NAME {
-                    watch_comments(&r);
+                    watch_comments(&r, self.containers.clone());
                 }
                 *slot = Some(r.clone());
                 Some(Target::Ready(r))
@@ -1253,10 +1282,13 @@ impl Bridge {
         }
     }
 
-    /// The project's settings, read now (a change in PromptScope applies at once).
-    async fn project_settings(&self) -> Option<crate::compose::ProjectContainers> {
-        let load = self.containers.as_ref()?.load.clone();
-        tokio::task::spawn_blocking(move || load()).await.ok()
+    /// The projects' settings for the browser, read now (a change in PromptScope applies at
+    /// once).
+    async fn browser_settings(&self) -> Option<crate::compose::ProjectContainers> {
+        let setup = self.containers.clone()?;
+        tokio::task::spawn_blocking(move || setup.browser())
+            .await
+            .ok()
     }
 
     /// How to start the built-in browser, with the proxy its Chrome must use.
@@ -1264,17 +1296,17 @@ impl Bridge {
         if server != crate::browser::NAME {
             return None;
         }
-        let pc = self.project_settings().await?;
+        let pc = self.browser_settings().await?;
         if !crate::browser::offered(&pc) {
             return Some(Err(
                 "the user has not turned on the Chrome on their computer for this project (PromptScope → Sandbox → Programs on this computer), or listed no local sites".into(),
             ));
         }
-        let load = self.containers.as_ref()?.load.clone();
+        let setup = self.containers.clone()?;
         let proxy = self
             .sites_proxy
             .get_or_init(|| async move {
-                crate::browser::start_proxy(load)
+                crate::browser::start_proxy(Arc::new(move || setup.browser()))
                     .await
                     .map_err(|e| format!("could not start the browser's proxy: {e}"))
             })
@@ -1394,7 +1426,7 @@ impl Bridge {
                 _ => {
                     if plugin == crate::browser::NAME && method == "tools/call" {
                         let sites = self
-                            .project_settings()
+                            .browser_settings()
                             .await
                             .map(|pc| pc.host_sites)
                             .unwrap_or_default();
@@ -1439,7 +1471,7 @@ impl Bridge {
     fn record(&self, plugin: &str, params: &Value, result: &ToolResult) {
         let tool = format!("{plugin}:{}", params["name"].as_str().unwrap_or("?"));
         let args = crate::mcp::describe_args(params.get("arguments").unwrap_or(&json!({})));
-        crate::mcp::record_call(&self.log_dir, &self.sink, &tool, args, result);
+        crate::mcp::record_call(&self.log_dir, &self.sink, &tool, args, None, result);
     }
 }
 

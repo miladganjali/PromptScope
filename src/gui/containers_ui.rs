@@ -2,6 +2,7 @@
 //! project's Docker Compose stack, which compose files, the safety check of the
 //! configuration and its approval, and which services the agent may run commands in.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, RichText};
@@ -12,7 +13,8 @@ use crate::compose::{self, Report};
 use crate::sandbox as sb;
 
 enum Msg {
-    Report(Box<Result<Report, String>>),
+    /// For the project in this folder.
+    Report(PathBuf, Box<Result<Report, String>>),
     /// Registering the MCP server with the agents in the sandbox: Ok(note) or Err(error).
     Registered(Result<String, String>),
 }
@@ -43,6 +45,16 @@ impl Default for ContainersState {
     }
 }
 
+impl ContainersState {
+    /// Another project is shown: read its compose file when it is needed.
+    pub(super) fn project_changed(&mut self) {
+        self.report = None;
+        self.checking = false;
+        self.files_text = None;
+        self.note = None;
+    }
+}
+
 impl App {
     /// Read and check the compose configuration again, on a thread.
     pub(super) fn containers_refresh(&mut self) {
@@ -59,20 +71,29 @@ impl App {
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let r = compose::report(&dir, &pc).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Report(Box::new(r)));
+            let _ = tx.send(Msg::Report(dir, Box::new(r)));
             ctx.request_repaint();
         });
     }
 
-    /// Offer the tools to the agents in a running sandbox, or take them away.
+    /// Offer the tools to the agents in a running sandbox, or take them away: `pc` is what
+    /// the project shown has now.
     pub(super) fn containers_register(&mut self, pc: compose::ProjectContainers) {
         let tx = self.sandbox.containers.tx.clone();
         let ctx = self.ctx.clone();
         let accounts = self.settings.accounts.clone();
         let plugins = self.settings.plugins.clone();
+        let mut projects = self.settings.with_containers(self.sandbox.projects());
+        if let Some(shown) = self.shown_in_sandbox() {
+            for (p, x) in &mut projects {
+                if p.path == shown.path {
+                    *x = pc.clone();
+                }
+            }
+        }
         std::thread::spawn(move || {
             let on = pc.offers_tools();
-            let r = sb::configure_agents(&pc, &plugins, &accounts)
+            let r = sb::configure_agents(&projects, &plugins, &accounts)
                 .map(|_| {
                     if on {
                         "Agents in the sandbox are updated (start a new agent session to see the change)."
@@ -88,8 +109,13 @@ impl App {
     }
 
     /// An agent used a tool: after `up` or `build` the approval state may be news.
-    pub(super) fn sandbox_tool_called(&mut self, tool: &str) {
-        if matches!(tool, "up" | "build") {
+    pub(super) fn sandbox_tool_called(&mut self, tool: &str, project: Option<&str>) {
+        let shown = self
+            .settings
+            .project_dir
+            .as_ref()
+            .is_some_and(|d| project == Some(d.display().to_string().as_str()));
+        if shown && matches!(tool, "up" | "build") {
             self.sandbox.containers.open = true;
             self.containers_refresh();
         }
@@ -99,7 +125,9 @@ impl App {
         while let Ok(m) = self.sandbox.containers.rx.try_recv() {
             let c = &mut self.sandbox.containers;
             match m {
-                Msg::Report(r) => {
+                // The answer for a project shown before.
+                Msg::Report(dir, _) if self.settings.project_dir.as_ref() != Some(&dir) => {}
+                Msg::Report(_, r) => {
                     c.checking = false;
                     c.report = Some(*r);
                 }
@@ -191,7 +219,7 @@ impl App {
         }
         let mut pc = self.settings.containers();
         let mut changed = false;
-        let running = self.sandbox.running();
+        let running = self.shown_in_sandbox().is_some();
         let (summary, color) = self.containers_summary();
         let mut open = self.sandbox.containers.open;
         theme::more_row(ui, "Project containers", &summary, color, &mut open, |ui| {

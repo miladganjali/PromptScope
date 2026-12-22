@@ -16,9 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::compose::HostProgram;
-
-/// Where the project folder is inside the sandbox.
-const WORKSPACE: &str = "/workspace";
+use crate::projects::SandboxProject;
 
 /// A run, checked and ready, with what the approval shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +39,7 @@ pub struct Prepared {
 /// Check a request against the user's list.
 pub fn prepare(
     programs: &[HostProgram],
-    project: &Path,
+    project: &SandboxProject,
     name: &str,
     args: &[String],
     cwd: Option<&str>,
@@ -63,7 +61,7 @@ pub fn prepare(
         .chain(args.iter().map(|a| quote(a)))
         .collect::<Vec<_>>()
         .join(" ");
-    if let Some(c) = cwd.map(str::trim).filter(|c| !is_root(c)) {
+    if let Some(c) = cwd.map(str::trim).filter(|c| !is_root(c, project)) {
         command.push_str(&format!(" (in {c})"));
     }
     let always = p
@@ -94,21 +92,23 @@ pub fn names(programs: &[HostProgram]) -> String {
     }
 }
 
-fn is_root(c: &str) -> bool {
-    matches!(c, "" | "." | "./" | WORKSPACE | "/workspace/")
+fn is_root(c: &str, project: &SandboxProject) -> bool {
+    matches!(c, "" | "." | "./") || c.trim_end_matches('/') == project.path
 }
 
-/// The folder to run in: the project folder, or a folder in it (relative, or under
-/// `/workspace`). Never outside it.
-fn folder(project: &Path, cwd: Option<&str>) -> Result<PathBuf, String> {
+/// What comes after the project's folder in the sandbox, for a path in it.
+fn in_project<'a>(path: &'a str, project: &SandboxProject) -> Option<&'a str> {
+    path.strip_prefix(project.path.as_str())?.strip_prefix('/')
+}
+
+/// The folder to run in: the project folder, or a folder in it (relative, or by its path in
+/// the sandbox). Never outside it.
+fn folder(project: &SandboxProject, cwd: Option<&str>) -> Result<PathBuf, String> {
     let c = cwd.map(str::trim).unwrap_or("");
-    if is_root(c) {
-        return Ok(project.to_path_buf());
+    if is_root(c, project) {
+        return Ok(project.dir.clone());
     }
-    let rel = c
-        .strip_prefix("/workspace/")
-        .unwrap_or(c)
-        .trim_start_matches("./");
+    let rel = in_project(c, project).unwrap_or(c).trim_start_matches("./");
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || rel.starts_with('/')
@@ -117,11 +117,12 @@ fn folder(project: &Path, cwd: Option<&str>) -> Result<PathBuf, String> {
             .any(|x| !matches!(x, Component::Normal(_) | Component::CurDir))
     {
         return Err(format!(
-            "`cwd` must be a folder inside the project (relative, or under /workspace), not `{c}`."
+            "`cwd` must be a folder inside the project (relative, or under {}), not `{c}`.",
+            project.path
         ));
     }
-    let f = project.join(rel_path);
-    let (Ok(fc), Ok(pc)) = (f.canonicalize(), project.canonicalize()) else {
+    let f = project.dir.join(rel_path);
+    let (Ok(fc), Ok(pc)) = (f.canonicalize(), project.dir.canonicalize()) else {
         return Err(format!("There is no folder `{c}` in the project."));
     };
     if !fc.starts_with(&pc) || !fc.is_dir() {
@@ -130,16 +131,16 @@ fn folder(project: &Path, cwd: Option<&str>) -> Result<PathBuf, String> {
     Ok(f)
 }
 
-/// `/workspace/...` in an argument is the project folder on this computer.
-fn map_path(arg: &str, project: &Path) -> String {
-    let rest = if arg == WORKSPACE {
+/// The project's folder in the sandbox, in an argument, is its folder on this computer.
+fn map_path(arg: &str, project: &SandboxProject) -> String {
+    let rest = if arg == project.path {
         ""
-    } else if let Some(r) = arg.strip_prefix("/workspace/") {
+    } else if let Some(r) = in_project(arg, project) {
         r
     } else {
         return arg.to_string();
     };
-    let mut p = project.to_path_buf();
+    let mut p = project.dir.clone();
     for part in rest.split('/').filter(|s| !s.is_empty()) {
         p.push(part);
     }
@@ -706,9 +707,9 @@ pub fn pending() -> Vec<Request> {
         .collect()
 }
 
-/// Whether a run waits for the user now.
-pub fn waiting() -> bool {
-    !PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+/// Whether a run of this project waits for the user now.
+pub fn waiting(project: &Path) -> bool {
+    pending().iter().any(|r| r.project == project)
 }
 
 pub fn answer(id: u64, a: Answer) {
@@ -755,6 +756,52 @@ mod tests {
             path: PathBuf::from(name),
             ask,
             allowed: vec![],
+        }
+    }
+
+    fn prepare(
+        programs: &[HostProgram],
+        dir: &Path,
+        name: &str,
+        args: &[String],
+        cwd: Option<&str>,
+    ) -> Result<Prepared, String> {
+        super::prepare(
+            programs,
+            &SandboxProject::only(dir.to_path_buf()),
+            name,
+            args,
+            cwd,
+        )
+    }
+
+    #[test]
+    fn a_second_project_maps_its_own_path_only() {
+        let t = project();
+        let p = SandboxProject {
+            dir: t.path().to_path_buf(),
+            slug: "client".into(),
+            path: "/workspaces/client".into(),
+        };
+        let ps = [program("yarn", true)];
+        let run = |cwd: &str| {
+            let args = ["/workspaces/client/web/a.js", "/workspace/web/a.js"].map(String::from);
+            super::prepare(&ps, &p, "yarn", &args, Some(cwd))
+        };
+        let r = run("/workspaces/client/web").unwrap();
+        assert_eq!(r.folder, t.path().join("web"));
+        assert_eq!(
+            r.args[0],
+            t.path().join("web").join("a.js").display().to_string()
+        );
+        assert_eq!(r.args[1], "/workspace/web/a.js", "another project's path");
+        assert_eq!(run("/workspaces/client/").unwrap().folder, t.path());
+        for bad in [
+            "/workspace/web",
+            "/workspaces/clientx",
+            "/workspaces/client/../x",
+        ] {
+            assert!(run(bad).is_err(), "{bad}");
         }
     }
 

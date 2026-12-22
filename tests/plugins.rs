@@ -103,7 +103,7 @@ async fn start_with(
                     .flatten()
             }),
         }),
-        project: None,
+        projects: vec![],
         log_dir: dir.join("logs"),
         ca_dir: dir.to_path_buf(),
         company_proxy: None,

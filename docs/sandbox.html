@@ -51,6 +51,7 @@
         <li><a href="#how">How it works</a></li>
         <li><a href="#kinds">Terminal or desktop</a></li>
         <li><a href="#start">Start it</a></li>
+        <li><a href="#projects">Several projects</a></li>
         <li><a href="#image">Where the image comes from</a></li>
         <li><a href="#clipboard">Copy and paste</a></li>
         <li><a href="#notify">Notifications and voice</a></li>
@@ -82,7 +83,7 @@
         <li>A firewall inside the container drops all outgoing traffic, except the relay's connection to PromptScope on your machine.</li>
         <li>PromptScope decrypts HTTPS with a certificate authority of its own. It forwards each request unchanged, optionally through your company proxy, and captures model calls like any other agent's. Captures are listed with the agent <code>sandbox</code> and the full URL.</li>
         <li>The relay adds a random password to each request, new for every start. Only the relay knows it, so apps inside the sandbox never see it and need no proxy settings of their own.</li>
-        <li>Your project folder is mounted as <code>/workspace</code>.</li>
+        <li>Your project folder is mounted as <code>/workspace</code>. With <a href="#projects">several projects</a> open, the others are at <code>/workspaces/&lt;name&gt;</code>.</li>
         <li>The sandbox's home folder is a Docker volume, so sign-ins survive a restart.</li>
       </ul>
       <p>If your project runs as a Docker Compose stack, agents in the sandbox can manage it too, without Docker inside the sandbox. See <a href="containers.html">Project containers</a>.</p>
@@ -118,12 +119,25 @@
       <div class="code"><div class="code-head"><span class="code-lang">shell</span><button class="copy-btn" type="button">Copy</button></div><pre>promptscope sandbox kind terminal   # or desktop; nothing is deleted
 promptscope sandbox build      # --local: build the base here instead of downloading it
 promptscope sandbox start --project . --open
+promptscope sandbox start --project shop --project client   # several projects
 promptscope sandbox shell      # in another terminal
 promptscope sandbox paste      # send your clipboard or screenshot (--watch: every copy)
 promptscope sandbox copy       # copy the sandbox's clipboard here
 promptscope sandbox update     # update the agents in the running sandbox
 promptscope sandbox stop
 promptscope sandbox proxy      # only the intercept proxy, for your own container or VM</pre></div>
+
+      <h2 id="projects">Several projects<a class="anchor" href="#projects" aria-label="Link to Several projects">#</a></h2>
+      <p>Each open project has a tab under the header, and all of them share one sandbox.</p>
+      <ul>
+        <li><strong>Open the projects first</strong> with <strong>+ Add project</strong>, then click <strong>Start sandbox</strong>. Docker can't add a folder to a running container, so adding or removing a project later needs a restart, which closes the terminals in the sandbox. PromptScope says so and asks first.</li>
+        <li><strong>Open terminal</strong> opens in the folder of the tab's project, with that project's account. The first project is at <code>/workspace</code>, others at <code>/workspaces/&lt;name&gt;</code>. A project keeps its place, so <code>claude --continue</code> finds its last chat after a restart.</li>
+        <li><strong>Agents can read and change every project in the sandbox</strong>, and reach the ports and sites you allowed for any of them. Keep projects apart by closing the tab of one and restarting the sandbox.</li>
+        <li><strong>Containers and programs stay per project.</strong> The agents' tools take the project they work in, and refuse when it isn't clear. If two projects have a service with the same name, such as <code>db</code>, that name may lead to either; the container's full name leads to one.</li>
+        <li><strong>DevTools comments</strong> go to an agent working in the project that lists the site. If none runs there, the comment waits and you get a notification.</li>
+        <li>Calls from VS Code in the desktop don't say which project they are for. With several projects open they are listed as <em>Project not recorded</em>.</li>
+        <li>On the command line, <code>sandbox shell</code> and <code>sandbox containers</code> use the project whose folder you are in; <code>--project &lt;name&gt;</code> chooses another.</li>
+      </ul>
 
       <h2 id="image">Where the image comes from<a class="anchor" href="#image" aria-label="Link to Where the image comes from">#</a></h2>
       <p>The sandbox image has two parts:</p>

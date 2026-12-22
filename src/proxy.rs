@@ -23,6 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::agents::Upstream;
 use crate::capture::{Meta, write_capture};
 use crate::net::redact_proxy_url;
+use crate::projects::SandboxProject;
 use crate::render::{Capture, decode, detect_format, parse_json};
 
 pub const BURST_THRESHOLD: usize = 20;
@@ -131,7 +132,8 @@ impl BurstGuard {
 pub(crate) struct Shared {
     agent: String,
     log_dir: PathBuf,
-    project: Option<PathBuf>,
+    /// The projects a request may be from; the only one is recorded with every capture.
+    projects: Vec<SandboxProject>,
     client: reqwest::Client,
     sink: EventSink,
     guard: Mutex<BurstGuard>,
@@ -143,7 +145,7 @@ impl Shared {
     pub(crate) fn new(
         agent: &str,
         log_dir: PathBuf,
-        project: Option<PathBuf>,
+        projects: Vec<SandboxProject>,
         company_proxy: Option<&str>,
         sink: EventSink,
         full_url: bool,
@@ -161,12 +163,22 @@ impl Shared {
         Ok(Arc::new(Self {
             agent: agent.to_string(),
             log_dir,
-            project,
+            projects,
             client,
             sink,
             guard: Mutex::new(BurstGuard::new(BURST_THRESHOLD, BURST_WINDOW)),
             full_url,
         }))
+    }
+
+    /// The project folder to record: the one the request names, else the only one.
+    fn project(&self, named: Option<&str>) -> Option<PathBuf> {
+        let p = match (named, self.projects.as_slice()) {
+            (_, [one]) => Some(one),
+            (Some(slug), all) => all.iter().find(|p| p.slug == slug),
+            (None, _) => None,
+        };
+        p.map(|p| p.dir.clone())
     }
 }
 
@@ -227,7 +239,11 @@ pub async fn start(cfg: ProxyConfig, sink: EventSink) -> Result<ProxyHandle> {
     let shared = Shared::new(
         &cfg.agent,
         cfg.log_dir.clone(),
-        cfg.project.clone(),
+        cfg.project
+            .clone()
+            .map(SandboxProject::only)
+            .into_iter()
+            .collect(),
         cfg.company_proxy.as_deref(),
         sink,
         false,
@@ -324,6 +340,9 @@ pub(crate) async fn forward(st: &Arc<Shared>, upstream_at: &Upstream, req: Reque
         .remove(crate::accounts::HEADER)
         .and_then(|v| v.to_str().ok().map(str::to_string))
         .filter(|s| crate::accounts::valid_slug(s));
+    // Which project's terminal, from the sandbox's relay. Not sent on either.
+    let project = parts.headers.remove(crate::projects::HEADER);
+    let project = st.project(project.as_ref().and_then(|v| v.to_str().ok()));
     let request_body = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(b) => b,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -430,7 +449,7 @@ pub(crate) async fn forward(st: &Arc<Shared>, upstream_at: &Upstream, req: Reque
                 response_body: buf,
                 account,
             };
-            on_complete(&shared, capture);
+            on_complete(&shared, capture, project.as_deref());
         }
     });
 
@@ -444,7 +463,7 @@ fn path_only(url: &str) -> String {
     url.split('?').next().unwrap_or("").to_string()
 }
 
-fn on_complete(st: &Shared, c: Capture) {
+fn on_complete(st: &Shared, c: Capture, project: Option<&std::path::Path>) {
     let path = path_only(&c.url);
     let body = parse_json(&String::from_utf8_lossy(&decode(
         &c.request_body,
@@ -478,7 +497,7 @@ fn on_complete(st: &Shared, c: Capture) {
         Burst::Suppress => return,
     }
 
-    match write_capture(&st.log_dir, &c, format, st.project.as_deref()) {
+    match write_capture(&st.log_dir, &c, format, project) {
         Ok(meta) => (st.sink)(ProxyEvent::Captured(meta)),
         Err(e) => (st.sink)(ProxyEvent::WriteError {
             at: Utc::now(),

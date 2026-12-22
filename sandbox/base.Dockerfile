@@ -70,16 +70,19 @@ LC_ALL=C.UTF-8
 DONT_PROMPT_WSL_INSTALL=1
 ENABLE_TOOL_SEARCH=true
 EOF
-# A shell opened for a named account (PROMPTSCOPE_ACCOUNT, see promptscope-shell) names it
-# to the relay as the proxy user, so PromptScope can tag that account's calls. The password
-# is a fixed word, not a secret: Node sends no proxy credentials without one.
+# A shell opened for a project (PROMPTSCOPE_PROJECT) or a named account (PROMPTSCOPE_ACCOUNT,
+# see promptscope-shell) names them to the relay, so PromptScope can tag their calls: the
+# account as the proxy user, the project in the password, which is no secret here.
 RUN sed 's/^/export /' /etc/promptscope/agent.env > /etc/profile.d/promptscope.sh \
     && printf '%s\n' \
-       'case "$PROMPTSCOPE_ACCOUNT" in' \
-       '  ""|*[!a-z0-9-]*) ;;' \
-       '  *) for v in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do' \
-       '       export "$v=http://$PROMPTSCOPE_ACCOUNT:account@127.0.0.1:3128"; done ;;' \
-       'esac' >> /etc/profile.d/promptscope.sh
+       'ps_user=promptscope; ps_pass=none' \
+       'case "$PROMPTSCOPE_ACCOUNT" in ""|*[!a-z0-9-]*) ;; *) ps_user="$PROMPTSCOPE_ACCOUNT" ;; esac' \
+       'case "$PROMPTSCOPE_PROJECT" in ""|*[!a-z0-9-]*) ;; *) ps_pass="project.$PROMPTSCOPE_PROJECT" ;; esac' \
+       'if [ "$ps_user:$ps_pass" != promptscope:none ]; then' \
+       '  for v in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do' \
+       '    export "$v=http://$ps_user:$ps_pass@127.0.0.1:3128"; done' \
+       'fi' \
+       'unset ps_user ps_pass' >> /etc/profile.d/promptscope.sh
 
 # The relay: listens on 127.0.0.1:3128 inside the sandbox and adds the proxy token on the
 # way to PromptScope, so apps need no credentials and never see the token.
@@ -106,18 +109,20 @@ async def pipe(r, w):
 
 SLUG = re.compile(rb"[a-z0-9][a-z0-9-]{0,31}")
 
-def account(lines):
-    """The proxy user a client named (a shell opened for an account), if it is a slug."""
+def tags(lines):
+    """The account and project a client named (see /etc/profile.d/promptscope.sh): slugs or None."""
     for l in lines:
         if l.lower().startswith(b"proxy-authorization:"):
             v = l.split(b":", 1)[1].strip()
             if v[:6].lower() == b"basic ":
                 try:
-                    user = base64.b64decode(v[6:].strip()).split(b":", 1)[0]
+                    user, _, word = base64.b64decode(v[6:].strip()).partition(b":")
                 except Exception:
-                    return None
-                return user if SLUG.fullmatch(user) and user != b"promptscope" else None
-    return None
+                    return None, None
+                project = word[8:] if word.startswith(b"project.") else b""
+                return (user if SLUG.fullmatch(user) and user != b"promptscope" else None,
+                        project if SLUG.fullmatch(project) else None)
+    return None, None
 
 async def handle(cr, cw):
     try:
@@ -132,10 +137,13 @@ async def handle(cr, cw):
     if not connect:
         # One request per connection, so every request carries the token.
         keep.append(b"Connection: close")
-    keep = [l for l in keep if not l.lower().startswith(b"x-promptscope-account:")]
-    acct = account(lines[1:])
+    keep = [l for l in keep if not l.lower().startswith(
+        (b"x-promptscope-account:", b"x-promptscope-project:"))]
+    acct, project = tags(lines[1:])
     if acct:
         keep.append(b"X-PromptScope-Account: " + acct)
+    if project:
+        keep.append(b"X-PromptScope-Project: " + project)
     new_head = lines[0] + b"\r\n" + b"".join(l + b"\r\n" for l in keep) + AUTH + b"\r\n"
     try:
         ur, uw = await asyncio.open_connection(UP_HOST, UP_PORT)
@@ -173,6 +181,12 @@ unset PS_CA_PEM
 PS_PROXY_PORT="${PS_PROXY_PORT:-8899}"
 PS_HOST_IP="$(getent ahostsv4 host.docker.internal | awk 'NR==1{print $1}')"
 [ -n "$PS_HOST_IP" ] || { echo "host.docker.internal does not resolve" >&2; exit 1; }
+
+# /workspace is the first project. When that one is closed, the name leads to the first that
+# is open, for the desktop and shells that start there.
+if [ -n "${PS_FIRST_PROJECT:-}" ] && [ "$PS_FIRST_PROJECT" != /workspace ]; then
+  cd / && rmdir /workspace && ln -s "$PS_FIRST_PROJECT" /workspace && cd /workspace
+fi
 
 # CA: system store (curl, python, git, VS Code), NSS (Chromium/Electron), Firefox policy.
 cp /etc/promptscope/ca.pem /usr/local/share/ca-certificates/promptscope-sandbox.crt
@@ -321,21 +335,27 @@ EOF
 
 COPY <<'EOF' /usr/local/bin/promptscope-shell
 #!/bin/sh
-# A login shell in /workspace inside tmux (see /etc/promptscope/tmux.conf). Closing the
-# terminal ends the shell, as it would without tmux.
+# A login shell in the project's folder inside tmux (see /etc/promptscope/tmux.conf). Closing
+# the terminal ends the shell, as it would without tmux.
+# With PROMPTSCOPE_PROJECT set (a-z, 0-9, -), its calls are tagged with that project.
 # With PROMPTSCOPE_ACCOUNT set (a-z, 0-9, -), Claude Code and Codex keep their sign-in in
 # that account's own folders, and its calls are tagged with it. Each account has its own
 # tmux server, so terminals of different accounts never share settings.
-cd /workspace 2>/dev/null || cd
+case "$PWD/" in
+  /workspace/*|/workspaces/*) ;;
+  *) cd /workspace 2>/dev/null || cd ;;
+esac
+p="$PROMPTSCOPE_PROJECT"
 case "$PROMPTSCOPE_ACCOUNT" in
-  ""|*[!a-z0-9-]*) exec tmux -f /etc/promptscope/tmux.conf new-session "bash -l" ;;
+  ""|*[!a-z0-9-]*) exec tmux -f /etc/promptscope/tmux.conf new-session -c "$PWD" \
+    -e "PROMPTSCOPE_PROJECT=$p" "bash -l" ;;
 esac
 a="$PROMPTSCOPE_ACCOUNT"
 claude="$HOME/.accounts/$a/claude"
 codex="$HOME/.accounts/$a/codex"
 mkdir -p "$claude" "$codex"
-exec tmux -L "acct-$a" -f /etc/promptscope/tmux.conf new-session \
-    -e "PROMPTSCOPE_ACCOUNT=$a" -e "CLAUDE_CONFIG_DIR=$claude" -e "CODEX_HOME=$codex" \
+exec tmux -L "acct-$a" -f /etc/promptscope/tmux.conf new-session -c "$PWD" \
+    -e "PROMPTSCOPE_PROJECT=$p" -e "PROMPTSCOPE_ACCOUNT=$a" -e "CLAUDE_CONFIG_DIR=$claude" -e "CODEX_HOME=$codex" \
     -e "ANTHROPIC_CUSTOM_HEADERS=X-PromptScope-Account: $a" "bash -l"
 EOF
 

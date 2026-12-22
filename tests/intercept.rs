@@ -33,13 +33,20 @@ async fn fake_anthropic() -> u16 {
 type Events = Arc<Mutex<Vec<ProxyEvent>>>;
 
 async fn start_intercept(dir: &Path) -> (InterceptHandle, Events) {
+    start_with_projects(dir, vec![]).await
+}
+
+async fn start_with_projects(
+    dir: &Path,
+    projects: Vec<promptscope::projects::SandboxProject>,
+) -> (InterceptHandle, Events) {
     let events: Events = Arc::default();
     let e = events.clone();
     let cfg = InterceptConfig {
         also_listen: vec![],
         containers: None,
         plugins: None,
-        project: None,
+        projects,
         log_dir: dir.join("logs"),
         ca_dir: dir.to_path_buf(),
         company_proxy: None,
@@ -160,7 +167,7 @@ async fn also_listens_on_extra_addresses_and_still_wants_the_token() {
         also_listen: vec![extra],
         containers: None,
         plugins: None,
-        project: None,
+        projects: vec![],
         log_dir: dir.path().join("logs"),
         ca_dir: dir.path().to_path_buf(),
         company_proxy: None,
@@ -198,7 +205,7 @@ async fn refuses_this_computers_own_addresses() {
         also_listen: vec![],
         containers: None,
         plugins: None,
-        project: None,
+        projects: vec![],
         log_dir: dir.path().join("logs"),
         ca_dir: dir.path().to_path_buf(),
         company_proxy: None,
@@ -280,6 +287,60 @@ async fn tags_sandbox_calls_with_the_relay_account_header() {
     let metas = promptscope::capture::list_captures(&dir.path().join("logs"));
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].account.as_deref(), Some("work"));
+}
+
+/// The relay names the project the same way. With several projects, a call that names none,
+/// or an unknown one, is not put under a guess.
+#[tokio::test]
+async fn records_the_project_the_relay_names_and_keeps_it_from_the_provider() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let s = seen.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let s = s.clone();
+        async move {
+            s.lock()
+                .unwrap()
+                .extend(req.headers().keys().map(|k| k.to_string()));
+            Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap()
+        }
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let project = |slug: &str, path: &str| promptscope::projects::SandboxProject {
+        dir: format!("/code/{slug}").into(),
+        slug: slug.into(),
+        path: path.into(),
+    };
+    let shop = project("shop", "/workspace");
+    let two = vec![shop.clone(), project("client", "/workspaces/client")];
+    for (projects, tag, want) in [
+        (two.clone(), Some("client"), Some("/code/client")),
+        (two.clone(), Some("nope"), None),
+        (two, None, None),
+        (vec![shop], None, Some("/code/shop")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _) = start_with_projects(dir.path(), projects).await;
+        let mut req = client(&format!("http://{PROXY_USER}:tok123@{}", h.addr), None)
+            .post(format!("http://127.0.0.1:{up}/v1/messages"))
+            .body(r#"{"model":"m","messages":[{"role":"user","content":"ping"}]}"#);
+        if let Some(t) = tag {
+            req = req.header("x-promptscope-project", t);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 200);
+        wait_for_md(&dir.path().join("logs")).await;
+        let metas = promptscope::capture::list_captures(&dir.path().join("logs"));
+        assert_eq!(metas[0].project.as_deref(), want, "{tag:?}");
+    }
+    let seen = seen.lock().unwrap();
+    assert!(
+        !seen.is_empty() && !seen.iter().any(|h| h.starts_with("x-promptscope")),
+        "{seen:?}"
+    );
 }
 
 /// `/@name` at the start of a path is an account only in the base URL of an agent on this

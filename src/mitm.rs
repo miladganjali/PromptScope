@@ -215,12 +215,12 @@ pub struct InterceptConfig {
     /// Addresses to listen on besides 127.0.0.1, on the same port: Docker Engine's bridge
     /// gateway, where containers reach the host.
     pub also_listen: Vec<IpAddr>,
-    /// The project-containers MCP server's project, when there is a project folder.
+    /// The project-containers MCP server's projects, when there are any.
     pub containers: Option<crate::mcp::Setup>,
     /// The installed plugins, whose MCP servers run on this computer (`plugins.rs`).
     pub plugins: Option<crate::plugins::Setup>,
-    /// The project folder mounted as /workspace, recorded with each capture.
-    pub project: Option<PathBuf>,
+    /// The projects in the sandbox: which one a capture is from.
+    pub projects: Vec<crate::projects::SandboxProject>,
     /// Only for tests, whose fake servers run on this computer: let the sandbox reach this
     /// computer's own addresses (`egress.rs`). Always false in PromptScope.
     pub allow_own_addresses: bool,
@@ -275,12 +275,12 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
             cfg.log_dir.clone(),
         )
     });
-    let notify = crate::notify::Notifier::new(sink.clone());
+    let notify = crate::notify::Notifier::new(sink.clone(), cfg.projects.clone());
     let event_sink = sink.clone();
     let shared = Shared::new(
         "sandbox",
         cfg.log_dir.clone(),
-        cfg.project.clone(),
+        cfg.projects.clone(),
         cfg.company_proxy.as_deref(),
         sink,
         true,
@@ -519,13 +519,9 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
             return simple(StatusCode::BAD_REQUEST, "CONNECT needs host:port");
         };
         let (host, port) = split_authority(&authority, 443);
-        // The account the sandbox relay named for this tunnel: every request inside it.
-        let account = req
-            .headers()
-            .get(crate::accounts::HEADER)
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| crate::accounts::valid_slug(s))
-            .map(str::to_string);
+        // The account and the project the sandbox relay named for this tunnel: those of
+        // every request inside it.
+        let tags = Tags::of(&req);
         tokio::spawn(async move {
             let upgraded = match hyper::upgrade::on(req).await {
                 Ok(u) => TokioIo::new(u),
@@ -541,7 +537,7 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
                 )
                 .await;
             } else {
-                intercept(st, upgraded, host, port, account).await;
+                intercept(st, upgraded, host, port, tags).await;
             }
         });
         return Response::new(Body::empty());
@@ -567,16 +563,35 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
 
 use crate::local::HOST_ALIAS;
 
-/// Name the tunnel's account on a request inside it, unless the request names one itself
-/// (Claude Code's `ANTHROPIC_CUSTOM_HEADERS`). `forward` reads the header and removes it.
-fn with_account(mut req: Request<Body>, account: Option<&str>) -> Request<Body> {
-    if let Some(a) = account
-        && !req.headers().contains_key(crate::accounts::HEADER)
-        && let Ok(v) = header::HeaderValue::from_str(a)
-    {
-        req.headers_mut().insert(crate::accounts::HEADER, v);
+/// PromptScope's own headers, which say who a request in the sandbox is from.
+const TAG_HEADERS: [&str; 2] = [crate::accounts::HEADER, crate::projects::HEADER];
+
+/// The tags on a tunnel's CONNECT request.
+struct Tags(Vec<(&'static str, header::HeaderValue)>);
+
+impl Tags {
+    fn of<B>(req: &Request<B>) -> Self {
+        Self(
+            TAG_HEADERS
+                .into_iter()
+                .filter_map(|name| {
+                    let v = req.headers().get(name)?;
+                    crate::accounts::valid_slug(v.to_str().ok()?).then(|| (name, v.clone()))
+                })
+                .collect(),
+        )
     }
-    req
+
+    /// Put the tunnel's tags on a request inside it, unless the request has its own (Claude
+    /// Code's `ANTHROPIC_CUSTOM_HEADERS`). `forward` reads the headers and removes them.
+    fn put(&self, mut req: Request<Body>) -> Request<Body> {
+        for (name, value) in &self.0 {
+            if !req.headers().contains_key(*name) {
+                req.headers_mut().insert(*name, value.clone());
+            }
+        }
+        req
+    }
 }
 
 /// Decrypt the tunnel with a certificate for `host` and forward each request inside it.
@@ -585,7 +600,7 @@ async fn intercept(
     io: TokioIo<hyper::upgrade::Upgraded>,
     host: String,
     port: u16,
-    account: Option<String>,
+    tags: Tags,
 ) {
     let config = match st.ca.server_config(&host) {
         Ok(c) => c,
@@ -603,7 +618,7 @@ async fn intercept(
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = st.clone();
         let upstream = upstream.clone();
-        let req = with_account(req.map(Body::new), account.as_deref());
+        let req = tags.put(req.map(Body::new));
         async move {
             Ok::<_, Infallible>(if is_upgrade(&req) {
                 upgrade(&st, &upstream, req).await
@@ -667,7 +682,9 @@ async fn upgrade(st: &Arc<State>, upstream: &Upstream, mut req: Request<Body>) -
         path.split('?').next().unwrap_or("/")
     );
     let client_side = hyper::upgrade::on(&mut req);
-    req.headers_mut().remove(crate::accounts::HEADER);
+    for name in TAG_HEADERS {
+        req.headers_mut().remove(name);
+    }
     // The head only: an upgrade request has no body, and the body may not cross an await.
     let (parts, _) = req.into_parts();
     let result = upgrade_upstream(st, upstream, &path, &parts.method, &parts.headers).await;

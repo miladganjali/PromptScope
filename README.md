@@ -59,6 +59,17 @@ Run `promptscope` with no arguments, or double-click it.
 4. Things you set once are under **⚙ Settings** in the header: port, log folder (default: your app-data folder), **company proxy** (*Auto* uses `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from your environment or a `.env` file, *Manual* takes a URL such as `http://user:password@proxy:8080`, *Off* connects directly), **Prices** and **Reset sandbox**.
 5. **Help** in the header opens the [guide](https://miladganjali.github.io/PromptScope/) and the page with the newest PromptScope, updates the agents in the running sandbox, and shows your version (**About**).
 
+### Several projects
+
+You can work on several projects at the same time, each in its own tab under the header.
+
+- **+ Add project** opens another folder. It starts with the account and agent of the tab you add it from; what you change afterwards (account, agent, sandbox or this computer, containers, programs) is that project's own. **✕** closes a tab and keeps its files, settings and chats.
+- **In the sandbox**, all open projects are in **one** sandbox, with one Start and Stop. **Open terminal** opens in the project of the tab. The first project is at `/workspace`, others at `/workspaces/<name>`, and a project keeps its place, so `claude --continue` finds its chat again.
+- **Open the projects before you press Start.** Docker can't add a folder to a running container, so adding one later needs a restart of the sandbox, which closes the terminals in it. PromptScope asks first and never restarts by itself.
+- **Agents in the sandbox can read and change every project in it**, and reach the ports and sites you allowed for any of them. The programs and containers you allow stay per project. Close the tabs of projects that must not see each other, and restart the sandbox.
+- **On this computer**, each project has its own logger and port (8787, 8788, …), so several can run at once.
+- **Requests** can show **All projects** or **This project**.
+
 ### Several accounts
 
 If you use one computer for a company account and a personal one, PromptScope can keep both signed in, so you don't have to log out and in again. This works for **Claude Code** and **Codex**.
@@ -76,7 +87,7 @@ The **Usage** tab, next to **Requests**, adds up the tokens of every captured ca
 
 - **Charts** at the top: cost (or tokens, with the Cost / Tokens switch) per hour, day or week, stacked by project, and the total per model. The four biggest projects get their own colour, the same one their card below shows; the rest are grouped as *Other*. Point at a bar to see its numbers.
 
-- **Project** is the project folder the sandbox or the logging was started with. Captures made before PromptScope recorded it are listed under *Project not recorded*.
+- **Project** is the folder of the project the terminal or the logging was opened for. Captures made before PromptScope recorded it are listed under *Project not recorded*, and so are calls from VS Code in the desktop when several projects are open.
 - **Session** is the agent's own session id when it sends one (Claude Code does). For other agents, calls less than 30 minutes apart count as one session.
 - Each session shows its input, cache write, cache read and output tokens, and the **cost**. Click a session to see its requests; the ✕ on the session button in Requests shows every request again.
 - The totals come from `usage.db`, a small SQLite index in the log folder that each call is added to as it is captured, so they stay quick with thousands of captures. The capture files remain the record: captures copied into the folder are added, deleted ones drop out, and a deleted `usage.db` is rebuilt from the files.
@@ -151,7 +162,7 @@ sandbox app ──▶ relay (in the container) ──▶ PromptScope intercept p
   - **Full desktop**: everything above plus a Linux desktop in the browser with VS Code and Firefox, for the GUI agents.
   - Switching deletes nothing: both images stay on disk, and the project folder and the home volume (sign-ins, files in `~`) are shared, so switching back starts at once. Agents whose sign-in needs a browser inside the sandbox use their copy-the-code sign-in in the terminal image.
 - **Image:** the base and the open-source agents come ready-made from GitHub (`ghcr.io/miladganjali/promptscope-sandbox-base`). VS Code, Claude Code and Copilot may not be republished, so PromptScope installs them on your machine from their vendors, on top. If the download fails, it builds everything locally instead. With Docker Engine, PromptScope also listens on the Docker bridge address (usually `172.17.0.1`) so the sandbox can reach it. A host firewall such as `ufw` may need to allow port 8899 on `docker0`.
-- **Desktop:** the desktop kind opens in the browser at `http://127.0.0.1:6080`. It has a password, new for each start, so other web pages can't open it; **Open desktop** (or `promptscope sandbox desktop`) opens it with the password. Your project folder is mounted as `/workspace` in both kinds.
+- **Desktop:** the desktop kind opens in the browser at `http://127.0.0.1:6080`. It has a password, new for each start, so other web pages can't open it; **Open desktop** (or `promptscope sandbox desktop`) opens it with the password. Your project folder is mounted as `/workspace` in both kinds ([several projects](#several-projects): `/workspaces/<name>`).
 - **Firewall:** a firewall in the container drops everything except the relay's connection to PromptScope.
 - **Decryption:** PromptScope decrypts HTTPS with its own certificate. Only the sandbox trusts that certificate, and its key never leaves your machine.
 - **Password:** the relay adds a random password, new for each start, that the apps inside never see.
@@ -172,7 +183,8 @@ In the window, use the **Sandbox** card. From the command line:
 ```bash
 promptscope sandbox build                     # once: downloads the base, installs the rest (--local: build all here)
 promptscope sandbox start --project . --open  # logs calls in this terminal (--mic: allow voice input)
-promptscope sandbox shell                     # a shell inside, from another terminal
+promptscope sandbox start --project shop --project client   # several projects in one sandbox
+promptscope sandbox shell                     # a shell inside, from another terminal (--project: in which one)
 promptscope sandbox paste                     # send your clipboard or screenshot (--watch: every copy)
 promptscope sandbox copy                      # copy the sandbox's clipboard here
 promptscope sandbox update                    # update the agents in the running sandbox
@@ -207,6 +219,7 @@ If your project runs as a compose stack, agents in the sandbox can manage it wit
 ```bash
 promptscope sandbox containers on | check | approve | off
 promptscope sandbox containers strict          # refuse risky settings even when approved (--off: allow)
+# with several projects open: add --project <name>, or run it in the project's folder
 promptscope sandbox containers allow web      # let the agent run commands in `web` (--deny: take it back)
 ```
 
@@ -216,7 +229,7 @@ See [the project containers page](https://miladganjali.github.io/PromptScope/con
 
 Some work is faster or only possible on your own computer: `yarn install` and builds on a big project, or Blender and Unreal. Under **Sandbox → Programs on this computer**, list the programs agents in the sandbox may run there, per project. Type a name (`yarn`, `node`, `blender`) to find it on your PATH, or **Browse…** for the program file.
 
-The agents get two tools: `host_programs` lists them, and `run_on_host` runs one in the project folder on your computer. It takes a program and its arguments, with no shell, so nothing can be chained onto an allowed command. Paths under `/workspace` become the project folder.
+The agents get two tools: `host_programs` lists them, and `run_on_host` runs one in the project folder on your computer. It takes a program and its arguments, with no shell, so nothing can be chained onto an allowed command. Paths under the project's folder in the sandbox (`/workspace`) become the project folder.
 
 For each program you choose:
 - **Ask each time** (the default): each new command waits for your OK in the window. The prompt shows the command, and for `yarn`, `npm` and `pnpm` the `package.json` script it runs. **Always allow this command** stops asking for that exact command until its script changes.
@@ -317,6 +330,7 @@ A release starts `.github/workflows/sandbox-image.yml`, which publishes the sand
 | `src/capture.rs` | Writing and reading capture files |
 | `src/net.rs` | `.env`, `HTTPS_PROXY` / `NO_PROXY`, password redaction |
 | `src/launch.rs` | Opening a terminal in the project folder |
+| `src/projects.rs` | The open projects, their choices and their place in the sandbox |
 | `src/session.rs`, `src/settings.rs` | Turning saved settings into a running setup |
 
 ## License

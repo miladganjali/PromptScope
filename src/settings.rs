@@ -1,7 +1,7 @@
 //! Settings saved between runs (OS config folder, `settings.json`). A company-proxy password
 //! is never written to disk.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,11 @@ pub struct Settings {
     pub values: Values,
     pub port: u16,
     pub log_dir: Option<PathBuf>,
+    /// The project shown (`projects.rs`); the fields for the agent, the account, the port and
+    /// where it runs are this project's.
     pub project_dir: Option<PathBuf>,
+    /// Every project opened so far, with its choices.
+    pub projects: Vec<crate::projects::Entry>,
     pub company_proxy: CompanyProxy,
     /// Dark window theme (the default) or light.
     pub dark: bool,
@@ -67,6 +71,7 @@ impl Default for Settings {
             port: DEFAULT_PORT,
             log_dir: None,
             project_dir: None,
+            projects: vec![],
             company_proxy: CompanyProxy::Auto,
             dark: true,
             sandbox_proxy_port: crate::sandbox::DEFAULT_PROXY_PORT,
@@ -120,10 +125,12 @@ pub fn default_log_dir() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        settings_path()
+        let mut s: Self = settings_path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        s.sync_project();
+        s
     }
 
     pub fn save(&self) -> Result<()> {
@@ -131,6 +138,7 @@ impl Settings {
             return Ok(());
         };
         let mut copy = self.clone();
+        copy.sync_project();
         if let CompanyProxy::Manual { url } = &copy.company_proxy {
             copy.company_proxy = CompanyProxy::Manual {
                 url: strip_password(url),
@@ -172,16 +180,19 @@ impl Settings {
     pub fn containers(&self) -> crate::compose::ProjectContainers {
         self.project_dir
             .as_deref()
-            .and_then(|d| self.containers.get(&crate::compose::key(d)))
-            .cloned()
+            .map(|d| self.containers_of(d))
             .unwrap_or_default()
     }
 
     /// Change the containers settings of the current project folder.
     pub fn set_containers(&mut self, pc: crate::compose::ProjectContainers) {
-        if let Some(d) = &self.project_dir {
-            self.containers.insert(crate::compose::key(d), pc);
+        if let Some(d) = self.project_dir.clone() {
+            self.set_containers_of(&d, pc);
         }
+    }
+
+    pub fn set_containers_of(&mut self, dir: &Path, pc: crate::compose::ProjectContainers) {
+        self.containers.insert(crate::compose::key(dir), pc);
     }
 
     /// The chosen account, if it still exists.
