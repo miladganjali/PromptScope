@@ -121,6 +121,7 @@ promptscope sandbox start --project . --open
 promptscope sandbox shell      # in another terminal
 promptscope sandbox paste      # send your clipboard or screenshot (--watch: every copy)
 promptscope sandbox copy       # copy the sandbox's clipboard here
+promptscope sandbox update     # update the agents in the running sandbox
 promptscope sandbox stop
 promptscope sandbox proxy      # only the intercept proxy, for your own container or VM</pre></div>
 
@@ -172,12 +173,17 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
       </div>
       <p>To add more, use the <a href="#build-script">build script</a>, or list apt packages, or npm packages as <code>npm:&lt;name&gt;</code>, under <code>extra_packages</code> in the settings file, then build again.</p>
 
+      <h3 id="update-agents">Update the agents</h3>
+      <p>While the sandbox runs, click <strong>Update agents</strong> in the Sandbox card (also in the <strong>Help</strong> menu), or run <code>promptscope sandbox update</code>. It installs the newest version of every CLI agent in <code>~/.local</code>, in the sandbox's home folder. That folder is kept, so the new versions are still there after the next start. Then close and reopen your agent terminals.</p>
+      <p>Agents can also update themselves there, without root. Updates change nothing about the network: the downloads go through PromptScope and your company proxy like all other traffic, and fail if the proxy blocks <code>registry.npmjs.org</code> (or <code>pypi.org</code>, for Mistral Vibe).</p>
+      <p><strong>Reset sandbox</strong> goes back to the versions in the image, and removes your sign-ins. VS Code and its extensions are part of the image and are not updated this way.</p>
+
       <h3 id="build-script">Your build script</h3>
       <p>Under <strong>⚙ Settings → Image build script</strong> you can write a bash script that runs as root at the end of the image build, for either kind. Use it for tools you want ready at every start, instead of installing them after each one:</p>
       <div class="code"><pre>apt-get update
 apt-get install -y wget jq
 npm install -g pnpm</pre></div>
-      <p>Click <strong>Save</strong>, then <strong>Set up sandbox image</strong> again. The script runs with <code>set -e</code>, so the first failing command stops the build and its error appears in the build log. In the settings file it is <code>build_script</code>.</p>
+      <p>Click <strong>Save</strong>, then <strong>Set up sandbox image</strong> again. The script runs with <code>set -e</code>, so the first failing command stops the build and its error appears in the log. In the settings file it is <code>build_script</code>.</p>
       <div class="callout warn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
         <p><strong>PromptScope does not check this script or guarantee what it installs.</strong> A failing script stops the build, and what it installs runs next to your agents, with their access to your project. Only add software you trust.</p>

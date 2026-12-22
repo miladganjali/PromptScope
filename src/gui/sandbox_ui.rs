@@ -18,6 +18,8 @@ use crate::sandbox::{self as sb, Status};
 
 const STATUS_EVERY: Duration = Duration::from_secs(5);
 
+pub(super) const UPDATE_AGENTS_TIP: &str = "Installs the newest Claude Code, Codex, Gemini, Copilot and OpenCode in the sandbox's home folder, which is kept when it stops. The downloads go through PromptScope and your company proxy.";
+
 enum Msg {
     Status(Status),
     /// Settings from before there was a choice of kind: the kind to keep.
@@ -276,6 +278,7 @@ impl App {
                                         "Sandbox running. Its model calls appear in the list. Desktop: {}",
                                         sb::desktop_url(self.settings.sandbox_desktop_port)
                                     ),
+                                    "Updating agents" => "Agents updated. Close and reopen agent terminals to use the new versions.".to_string(),
                                     "Stopping" => "Sandbox stopped.".to_string(),
                                     _ => "Sandbox reset: sign-ins inside it are gone.".to_string(),
                                 },
@@ -350,6 +353,22 @@ impl App {
                 let _ = tx.send(Msg::Line(line));
             }
             Ok(())
+        });
+    }
+
+    pub(super) fn can_update_agents(&self) -> bool {
+        self.sandbox.running() && self.sandbox.busy.is_none()
+    }
+
+    /// Update the CLI agents in the running sandbox. The sandbox's card shows how it goes.
+    pub(super) fn update_agents(&mut self) {
+        self.settings.run_in_sandbox = true;
+        self.sandbox.log.clear();
+        self.sandbox.show_log = true;
+        self.sandbox_job("Updating agents", |tx| {
+            sb::update_agents(|l| {
+                let _ = tx.send(Msg::Line(l));
+            })
         });
     }
 
@@ -511,7 +530,7 @@ impl App {
         }
     }
 
-    /// Step 3: set up, start or stop, with the messages and the build log.
+    /// Step 3: set up, start or stop, with the messages and the log.
     fn sandbox_start_ui(&mut self, ui: &mut egui::Ui, numbered: bool) {
         let p = pal(ui);
         let busy = self.sandbox.busy.is_some();
@@ -619,9 +638,9 @@ impl App {
         }
         if !self.sandbox.log.is_empty() {
             let label = if self.sandbox.show_log {
-                "Hide build log"
+                "Hide log"
             } else {
-                "Show build log"
+                "Show log"
             };
             if ui.small_button(label).clicked() {
                 self.sandbox.show_log = !self.sandbox.show_log;
@@ -748,6 +767,17 @@ impl App {
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Agents").small().strong().color(p.muted));
+        if ui
+            .add_enabled(
+                !busy,
+                theme::secondary_button("Update agents")
+                    .min_size(egui::vec2(ui.available_width(), 30.0)),
+            )
+            .on_hover_text(UPDATE_AGENTS_TIP)
+            .clicked()
+        {
+            self.update_agents();
+        }
         let mut notify = self.settings.notify_agents;
         if ui
             .checkbox(&mut notify, "Notify me when an agent finishes or needs me")

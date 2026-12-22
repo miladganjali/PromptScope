@@ -1316,8 +1316,8 @@ fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
 }
 
 /// After the sandbox starts: offer the project-containers tools to its agents (or take them
-/// away when that is off), and join the stack's networks if it already runs. Returns notes
-/// for the log; nothing here stops the sandbox from starting.
+/// away when that is off), let the agents update themselves, and join the stack's networks
+/// if it already runs. Returns notes for the log; nothing here stops the sandbox from starting.
 pub fn prepare_containers(
     project_dir: &Path,
     pc: &crate::compose::ProjectContainers,
@@ -1331,6 +1331,9 @@ pub fn prepare_containers(
         Err(e) => notes.push(format!(
             "PromptScope tools: could not update the agents' settings: {e:#}"
         )),
+    }
+    if let Err(e) = allow_self_update() {
+        notes.push(format!("Agents cannot update themselves: {e:#}"));
     }
     if pc.enabled && pc.join_network {
         let joined = crate::compose::Project::new(project_dir, pc)
@@ -1346,6 +1349,76 @@ pub fn prepare_containers(
         }
     }
     notes
+}
+
+/// The CLI agents the image installs with npm (base.Dockerfile and agents.Dockerfile).
+const NPM_AGENTS: &[&str] = &[
+    "@anthropic-ai/claude-code",
+    "@github/copilot",
+    "@openai/codex",
+    "@google/gemini-cli",
+    "opencode-ai",
+];
+
+/// Starts the line `update_script` prints when some agents could not be updated.
+const UPDATE_FAILED: &str = "Could not update:";
+
+/// Installs the newest version of every CLI agent in the agent user's own `~/.local`. The
+/// image's copies belong to root and come back with every start; the home volume is kept,
+/// and `~/.local/bin` comes first in the PATH. It works from the home folder, so an .npmrc
+/// in the project has no say in where the agents come from.
+fn update_script() -> String {
+    format!(
+        r#"cd ~ && mkdir -p ~/.local/bin || exit 1
+echo "This downloads a few hundred MB and can take several minutes."
+failed=
+for p in {}; do
+  echo "Updating $p…"
+  npm install -g --prefix ~/.local --no-fund --no-audit "$p@latest" || failed="$failed $p"
+done
+if command -v vibe >/dev/null; then
+  echo "Updating mistral-vibe…"
+  pipx install --force mistral-vibe || failed="$failed mistral-vibe"
+else
+  echo "Mistral Vibe is not installed in this sandbox: skipping it."
+fi
+npm ls -g --depth=0 --prefix ~/.local || true
+[ -z "$failed" ] || {{ echo "{UPDATE_FAILED}$failed"; exit 1; }}"#,
+        NPM_AGENTS.join(" ")
+    )
+}
+
+/// Update the CLI agents in the running sandbox, calling `on_line` for each line of output.
+/// It runs as the agent user, so the downloads go through PromptScope like everything else.
+pub fn update_agents(mut on_line: impl FnMut(String)) -> Result<()> {
+    if !run(&["inspect", "-f", "{{.State.Running}}", CONTAINER]).is_ok_and(|s| s == "true") {
+        bail!("the sandbox is not running: start it first");
+    }
+    let mut cmd = docker();
+    // A login shell, for the proxy settings.
+    cmd.args(["exec", "-u", "agent", "-e", "HOME=/home/agent", CONTAINER]);
+    cmd.args(["bash", "-lc", &update_script()]);
+    let mut failed = None;
+    stream(cmd, None, &mut |line: String| {
+        if line.starts_with(UPDATE_FAILED) {
+            failed = Some(line.clone());
+        }
+        on_line(line);
+    })
+    .map_err(|e| match failed {
+        Some(f) => anyhow::anyhow!("{f}. The log says why."),
+        None => e,
+    })
+}
+
+/// Let the agents' own updaters work: `npm install -g` as the agent user goes to `~/.local`
+/// (see `update_script`), unless the user chose another place.
+fn allow_self_update() -> Result<()> {
+    exec_agent(
+        "cd ~ && mkdir -p .local/bin && { grep -qsE '^ *prefix *=' .npmrc || npm config set prefix ~/.local; }",
+        &[],
+    )
+    .map(|_| ())
 }
 
 /// Where pictures sent to the sandbox are saved, so an agent can also be given the path.
@@ -1851,6 +1924,27 @@ mod tests {
             tag.chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         );
+    }
+
+    #[test]
+    fn updates_cover_the_agents_of_the_image() {
+        let mut installed: Vec<&str> = [BASE_DOCKERFILE, AGENTS_DOCKERFILE]
+            .iter()
+            .flat_map(|d| d.lines())
+            .filter_map(|l| l.strip_prefix("RUN npm install -g --no-fund --no-audit "))
+            .flat_map(|l| l.trim_end_matches('\\').split_whitespace())
+            .collect();
+        installed.sort_unstable();
+        let mut updated = NPM_AGENTS.to_vec();
+        updated.sort_unstable();
+        assert_eq!(installed, updated);
+        assert!(BASE_DOCKERFILE.contains("pipx install mistral-vibe"));
+        let script = update_script();
+        assert!(
+            script.contains("npm install -g --prefix ~/.local "),
+            "{script}"
+        );
+        assert!(script.contains(&NPM_AGENTS.join(" ")), "{script}");
     }
 
     #[test]
