@@ -24,6 +24,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::Request;
 use promptscope::mitm::{Ca, InterceptConfig, InterceptHandle, new_token, start};
+use promptscope::projects::SandboxProject;
 use promptscope::sandbox::{SandboxKind, base_image, engine_gateway};
 use tokio::net::TcpListener;
 
@@ -118,11 +119,23 @@ async fn start_promptscope(
     company_proxy: Option<&str>,
     allow_own_addresses: bool,
 ) -> InterceptHandle {
+    let own = allow_own_addresses;
+    start_with_projects(dir, port, token, company_proxy, own, vec![]).await
+}
+
+async fn start_with_projects(
+    dir: &Path,
+    port: u16,
+    token: &str,
+    company_proxy: Option<&str>,
+    allow_own_addresses: bool,
+    projects: Vec<SandboxProject>,
+) -> InterceptHandle {
     let cfg = InterceptConfig {
         also_listen: engine_gateway().into_iter().collect(),
         containers: None,
         plugins: None,
-        project: None,
+        projects,
         log_dir: dir.join("logs"),
         ca_dir: dir.to_path_buf(),
         company_proxy: company_proxy.map(str::to_string),
@@ -168,6 +181,17 @@ fn sandbox_image(kind: SandboxKind) -> String {
 /// Starts the sandbox image the way PromptScope does (same entrypoint, firewall and relay),
 /// under a test name, and waits until the relay answers.
 async fn start_sandbox(image: &str, proxy_port: u16, token: &str, ca_pem: &str) -> Container {
+    start_sandbox_with(image, proxy_port, token, ca_pem, &[]).await
+}
+
+/// `extra`: more arguments for `docker run`, such as the projects' folders.
+async fn start_sandbox_with(
+    image: &str,
+    proxy_port: u16,
+    token: &str,
+    ca_pem: &str,
+    extra: &[&str],
+) -> Container {
     let name = format!(
         "promptscope-firewall-test-{}",
         token[..8].to_ascii_lowercase()
@@ -187,6 +211,7 @@ async fn start_sandbox(image: &str, proxy_port: u16, token: &str, ca_pem: &str) 
     if engine_gateway().is_some() {
         args.extend(["--add-host", "host.docker.internal:host-gateway"]);
     }
+    args.extend_from_slice(extra);
     args.extend(["-e", &port_env, "-e", &ca_env, image]);
     let run = docker(&args);
     assert!(run.status.success(), "docker run: {}", text(&run));
@@ -362,6 +387,111 @@ async fn sandbox_traffic_only_leaves_through_promptscope() {
         1,
         "the site was reached with PromptScope closed"
     );
+}
+
+/// Two projects in one sandbox: a terminal opened for each starts in that project's folder,
+/// and its model calls are recorded under that project (and the account it was opened with),
+/// whatever the agent itself says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Docker and the sandbox image; run with --ignored"]
+async fn terminals_of_two_projects_are_told_apart() {
+    let image = sandbox_image(SandboxKind::Terminal);
+    let dir = tempfile::tempdir().unwrap();
+    let token = new_token();
+    let project = |slug: &str| {
+        let folder = dir.path().join(slug);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("name.txt"), slug).unwrap();
+        SandboxProject {
+            dir: folder,
+            slug: slug.into(),
+            path: format!("/workspaces/{slug}"),
+        }
+    };
+    let projects = vec![project("client"), project("my-app")];
+    let (site_port, _) = counting_server(&[]).await;
+    let ps = start_with_projects(dir.path(), 0, &token, None, true, projects.clone()).await;
+    let ca = Ca::load_or_create(dir.path()).unwrap();
+    let mounts: Vec<String> = projects
+        .iter()
+        .map(|p| format!("type=bind,source={},target={}", p.dir.display(), p.path))
+        .collect();
+    let extra = [
+        "--mount",
+        &mounts[0],
+        "--mount",
+        &mounts[1],
+        "-e",
+        "PS_FIRST_PROJECT=/workspaces/client",
+    ];
+    let c = start_sandbox_with(&image, ps.addr.port(), &token, &ca.cert_pem, &extra).await;
+
+    // No project is at /workspace: the name leads to the first one.
+    let first = text(&c.exec("agent", &["cat", "/workspace/name.txt"]));
+    assert_eq!(first, "client");
+
+    // Open a terminal as PromptScope does, and type into it. The header is an agent
+    // pretending to be in the other project: the relay must drop it.
+    for (p, account) in [(&projects[0], ""), (&projects[1], "work")] {
+        let (tag, acct) = (
+            format!("PROMPTSCOPE_PROJECT={}", p.slug),
+            format!("PROMPTSCOPE_ACCOUNT={account}"),
+        );
+        let opened = docker(&[
+            "exec",
+            "-d",
+            "-t",
+            "-u",
+            "agent",
+            "-e",
+            &tag,
+            "-e",
+            &acct,
+            "-w",
+            &p.path,
+            &c.0,
+            "promptscope-shell",
+        ]);
+        assert!(opened.status.success(), "{}", text(&opened));
+        let line = format!(
+            "cp name.txt ~/seen-{slug}; curl -s --noproxy '' -H 'X-PromptScope-Project: other' \
+             -d '{{\"model\":\"{slug}\",\"messages\":[]}}' http://127.0.0.1:{site_port}/v1/messages",
+            slug = p.slug
+        );
+        // Type it in the terminal that is in this project's folder, once it is there.
+        let send = format!(
+            r#"for i in $(seq 40); do
+                 for s in /tmp/tmux-$(id -u)/*; do
+                   pane=$(tmux -S "$s" list-panes -a -F '#{{pane_id}} #{{pane_current_path}}' 2>/dev/null | grep ' {}$' | cut -d' ' -f1)
+                   [ -n "$pane" ] && sleep 1 && exec tmux -S "$s" send-keys -t "$pane" "$0" Enter
+                 done; sleep 0.5
+               done; echo "no terminal in {}"; exit 1"#,
+            p.path, p.path
+        );
+        let sent = c.exec("agent", &["bash", "-c", &send, &line]);
+        assert!(sent.status.success(), "{}", text(&sent));
+    }
+
+    let mut calls = vec![];
+    for _ in 0..60 {
+        calls = promptscope::capture::list_captures(&dir.path().join("logs"));
+        if calls.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(calls.len(), 2, "both terminals' calls are recorded");
+    for (p, account) in [(&projects[0], None), (&projects[1], Some("work"))] {
+        let m = calls
+            .iter()
+            .find(|m| m.model.as_deref() == Some(&p.slug))
+            .unwrap();
+        assert_eq!(m.project, Some(p.dir.display().to_string()));
+        assert_eq!(m.account.as_deref(), account);
+        let seen = text(&c.exec("agent", &["sh", "-c", "cat ~/seen-$0", &p.slug]));
+        assert_eq!(seen, p.slug, "the terminal is in its project's folder");
+    }
+    ps.stop().await;
 }
 
 /// The desktop's VNC server asks for a password (new for each start), so a web page that

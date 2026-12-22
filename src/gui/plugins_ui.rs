@@ -121,7 +121,7 @@ impl App {
         let tx = self.sandbox.plugins.tx.clone();
         let ctx = self.ctx.clone();
         let (pc, plugins, accounts) = (
-            self.settings.containers(),
+            self.settings.with_containers(self.sandbox.projects()),
             self.settings.plugins.clone(),
             self.settings.accounts.clone(),
         );

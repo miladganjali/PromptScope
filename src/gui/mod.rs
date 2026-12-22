@@ -7,11 +7,13 @@ mod containers_ui;
 mod help_ui;
 mod host_ui;
 mod plugins_ui;
+mod projects_ui;
 mod sandbox_ui;
 mod theme;
 mod usage_ui;
 mod viewer;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -101,6 +103,8 @@ enum Row {
         at: DateTime<Utc>,
         text: String,
         kind: NoteKind,
+        /// The project folder it is about, when known.
+        project: Option<String>,
     },
 }
 
@@ -122,10 +126,26 @@ fn call_row(c: &crate::mcp::Call) -> Row {
         at: c.at,
         text: c.text(),
         kind: NoteKind::Tool { ok: c.ok },
+        project: c.project.clone(),
     }
 }
 
+/// Whether the list shows a row when it is limited to one project's folder. Notes that name
+/// no project stay: they may be about it.
+fn row_in(row: &Row, only: Option<&str>) -> bool {
+    let Some(only) = only else {
+        return true;
+    };
+    match row {
+        Row::Capture(m) => m.project.as_deref() == Some(only),
+        Row::Note { project, .. } => project.as_deref().is_none_or(|p| p == only),
+    }
+}
+
+/// A logger for an agent on this computer.
 struct Running {
+    /// The project's name, for the status.
+    project: String,
     handle: ProxyHandle,
     route: String,
     log_dir: PathBuf,
@@ -144,7 +164,9 @@ struct App {
     mode: ProxyMode,
     manual_proxy: String,
     rt: tokio::runtime::Runtime,
-    running: Option<Running>,
+    /// By project folder (`compose::key`; empty when no project is chosen).
+    loggers: BTreeMap<String, Running>,
+    projects_ui: projects_ui::ProjectsState,
     tx: Sender<ProxyEvent>,
     rx: Receiver<ProxyEvent>,
     ctx: egui::Context,
@@ -188,7 +210,8 @@ impl App {
             mode,
             manual_proxy,
             rt,
-            running: None,
+            loggers: Default::default(),
+            projects_ui: Default::default(),
             tx,
             rx,
             ctx: cc.egui_ctx.clone(),
@@ -226,10 +249,19 @@ impl App {
         self.settings.log_dir()
     }
 
-    fn capture_count(&self) -> usize {
+    /// Where the shown captures are: a logger's folder while one runs, else the setting.
+    fn shown_log_dir(&self) -> PathBuf {
+        self.loggers
+            .values()
+            .next()
+            .map(|r| r.log_dir.clone())
+            .unwrap_or_else(|| self.log_dir())
+    }
+
+    fn capture_count(&self, only: Option<&str>) -> usize {
         self.rows
             .iter()
-            .filter(|r| matches!(r, Row::Capture(_)))
+            .filter(|r| matches!(r, Row::Capture(_)) && row_in(r, only))
             .count()
     }
 
@@ -291,15 +323,8 @@ impl App {
                         .on_hover_text("Its model calls appear in the list");
                     any = true;
                 }
-                if let Some(r) = &self.running {
-                    badge(ui, format!("● Logging on {}", r.handle.addr), p.success).on_hover_text(
-                        format!(
-                            "For an agent on this computer. Sending traffic to {}",
-                            r.route
-                        ),
-                    );
-                    any = true;
-                }
+                self.loggers_badge(ui);
+                any |= !self.loggers.is_empty();
                 if !any {
                     badge(ui, "Nothing is running", p.muted);
                 }
@@ -366,7 +391,11 @@ impl App {
                     false,
                     format!("Listening on http://{} · {}", handle.addr, p.route()),
                 ));
-                self.running = Some(Running {
+                let project = self.settings.project_dir.as_deref();
+                self.keep_logger(Running {
+                    project: project
+                        .map(crate::projects::folder_name)
+                        .unwrap_or_else(|| "No project".into()),
                     handle,
                     route: p.route(),
                     log_dir: p.log_dir.clone(),
@@ -377,8 +406,8 @@ impl App {
     }
 
     fn stop(&mut self) {
-        if let Some(r) = self.running.take() {
-            self.rt.block_on(r.handle.stop());
+        let dir = self.settings.project_dir.clone();
+        if self.stop_logger(dir.as_deref()) {
             self.message = Some((false, "Stopped.".into()));
         }
     }
@@ -395,6 +424,7 @@ impl App {
                 } => Row::Note {
                     at,
                     text: format!("{method} {path} → {status} (housekeeping, not logged)"),
+                    project: None,
                     kind: NoteKind::Housekeeping,
                 },
                 ProxyEvent::UpstreamError {
@@ -405,25 +435,29 @@ impl App {
                 } => Row::Note {
                     at,
                     text: format!("{method} {path} → upstream error: {message}"),
+                    project: None,
                     kind: NoteKind::Error,
                 },
                 ProxyEvent::BurstSuppressed { at, key } => Row::Note {
                     at,
                     text: format!("{key} repeating fast; captures paused until it calms down"),
+                    project: None,
                     kind: NoteKind::Warning,
                 },
                 ProxyEvent::WriteError { at, message } => Row::Note {
                     at,
                     text: format!("could not write capture: {message}"),
+                    project: None,
                     kind: NoteKind::Error,
                 },
                 ProxyEvent::ToolCall(c) => {
-                    self.sandbox_tool_called(&c.tool);
+                    self.sandbox_tool_called(&c.tool, c.project.as_deref());
                     call_row(&c)
                 }
                 ProxyEvent::Microphone(e) => Row::Note {
                     at: e.at(),
                     text: e.text(),
+                    project: None,
                     kind: match e {
                         crate::mic::Event::Refused { .. } => NoteKind::Warning,
                         crate::mic::Event::Failed { .. } => NoteKind::Error,
@@ -439,6 +473,7 @@ impl App {
                     Row::Note {
                         at: n.at,
                         text: n.text(),
+                        project: None,
                         kind: NoteKind::Agent,
                     }
                 }
@@ -476,17 +511,19 @@ impl App {
             );
             // What runs in the other mode keeps running: say so, with a way back.
             let other = if sandbox {
-                self.running
+                self.logger()
                     .is_some()
                     .then_some("Logging for an agent on this computer is running.")
             } else {
-                self.sandbox.running().then_some("The sandbox is running.")
+                self.shown_in_sandbox()
+                    .is_some()
+                    .then_some("This project is in the running sandbox.")
             };
             if let Some(text) = other {
                 ui.add_space(theme::S2);
                 theme::note(
                     ui,
-                    &format!("{text} Switch back to stop it."),
+                    &format!("{text} Switch back to use or stop it."),
                     p.accent,
                     p.text,
                 );
@@ -521,7 +558,7 @@ impl App {
     /// the agent.
     fn local_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
-        let running = self.running.is_some();
+        let running = self.logger().is_some();
         let agent_chosen = self
             .settings
             .agent_id
@@ -547,10 +584,13 @@ impl App {
         )
         .on_hover_text("Where \"Launch agent\" opens a terminal");
         let mut project = self.settings.project_dir.clone();
-        if folder_row(ui, &mut project, "not set", "project") {
-            self.settings.project_dir = project;
-            self.sandbox.containers.report = None;
-            self.save();
+        if ui
+            .add_enabled_ui(!running, |ui| {
+                folder_row(ui, &mut project, "not set", "project")
+            })
+            .inner
+        {
+            self.replace_project(project);
         }
 
         ui.add_space(theme::S4);
@@ -688,12 +728,12 @@ impl App {
             .anchor(egui::Align2::CENTER_TOP, [0.0, 70.0])
             .show(ctx, |ui| {
                 let p = pal(ui);
-                let busy = self.running.is_some() || self.sandbox.running();
+                let busy = !self.loggers.is_empty() || self.sandbox.running();
                 section_title(ui, "Logging");
-                ui.add_enabled_ui(self.running.is_none(), |ui| {
+                ui.add_enabled_ui(self.logger().is_none(), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Port").color(p.muted))
-                            .on_hover_text("Where an agent on this computer sends its calls");
+                            .on_hover_text("Where an agent on this computer sends its calls. Each project has its own port.");
                         if ui
                             .add(egui::DragValue::new(&mut self.settings.port).range(1..=65535))
                             .changed()
@@ -884,13 +924,13 @@ impl App {
         }
         ui.add_space(8.0);
         self.terminal_picker(ui);
-        let can_launch = self.running.is_some() && self.settings.project_dir.is_some();
+        let can_launch = self.logger().is_some() && self.settings.project_dir.is_some();
         let resp = ui.add_enabled(
             can_launch,
             primary_button(&pal(ui), "Open the agent in a terminal")
                 .min_size(egui::vec2(ui.available_width(), theme::BUTTON_H)),
         );
-        let resp = if self.running.is_none() {
+        let resp = if self.logger().is_none() {
             resp.on_disabled_hover_text("Start the logger first")
         } else {
             resp.on_disabled_hover_text("Choose a project folder first")
@@ -931,16 +971,20 @@ impl App {
     }
 
     fn requests_ui(&mut self, ui: &mut egui::Ui) {
-        let dir = self
-            .running
+        let dir = self.shown_log_dir();
+        let several = self.settings.projects.iter().filter(|e| e.open).count() > 1;
+        let only = self
+            .settings
+            .project_dir
             .as_ref()
-            .map(|r| r.log_dir.clone())
-            .unwrap_or_else(|| self.log_dir());
+            .filter(|_| several && self.projects_ui.only_this)
+            .map(|d| d.display().to_string());
+        let only = only.as_deref();
         let p = pal(ui);
         // Wraps when the panel is narrow: the buttons move to a line of their own rather than
         // being drawn on top of the count.
         ui.horizontal_wrapped(|ui| {
-            let n = self.capture_count();
+            let n = self.capture_count(only);
             self.tabs_ui(ui);
             ui.add_space(6.0);
             match &self.session_filter {
@@ -962,6 +1006,14 @@ impl App {
                     ui.add_space(6.0);
                     ui.checkbox(&mut self.hide_housekeeping, "Hide housekeeping")
                         .on_hover_text("Token counts and other calls that are not logged");
+                    if several {
+                        ui.add_space(6.0);
+                        let labels = ["All projects", "This project"];
+                        let chosen = self.projects_ui.only_this as usize;
+                        if let Some(i) = theme::segmented(ui, &labels, chosen, 92.0) {
+                            self.projects_ui.only_this = i == 1;
+                        }
+                    }
                 }
             }
             theme::wrapping_right(ui, "buttons", |ui| {
@@ -983,7 +1035,7 @@ impl App {
         ui.add_space(6.0);
 
         // Fixed columns; the path takes the rest. The heading stays put above the list.
-        const COLS: [(&str, f32); 6] = [
+        let mut cols = vec![
             ("Time", 78.0),
             ("From", 112.0),
             ("Model", 220.0),
@@ -991,6 +1043,12 @@ impl App {
             ("Duration", 84.0),
             ("Tokens in → out", 150.0),
         ];
+        let show_project = several && only.is_none();
+        if show_project {
+            cols[2].1 = 160.0;
+            cols[5].1 = 120.0;
+            cols.push(("Project", 90.0));
+        }
         let row_h = 26.0;
         let font = egui::TextStyle::Body.resolve(ui.style());
         let mono = egui::TextStyle::Monospace.resolve(ui.style());
@@ -998,7 +1056,7 @@ impl App {
         let cells = |rect: egui::Rect| -> Vec<egui::Rect> {
             let mut x = rect.left() + 10.0;
             let mut out = vec![];
-            for (_, w) in COLS {
+            for (_, w) in &cols {
                 out.push(egui::Rect::from_min_max(
                     egui::pos2(x, rect.top()),
                     egui::pos2((x + w - 8.0).min(rect.right()), rect.bottom()),
@@ -1013,7 +1071,7 @@ impl App {
         };
         let (head, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
-        let names: Vec<&str> = COLS.iter().map(|(n, _)| *n).chain(["Path"]).collect();
+        let names: Vec<&str> = cols.iter().map(|(n, _)| *n).chain(["Path"]).collect();
         for (cell, name) in cells(head).into_iter().zip(names) {
             ui.painter_at(cell).text(
                 cell.left_center(),
@@ -1050,7 +1108,7 @@ impl App {
                 .enumerate()
                 .filter(|(_, r)| match (r, &self.session_filter) {
                     (Row::Capture(m), Some(f)) => f.bases.contains(&m.base),
-                    (Row::Capture(_), None) => true,
+                    (Row::Capture(_), None) => row_in(r, only),
                     _ => false,
                 })
                 .map(|(i, _)| i)
@@ -1091,6 +1149,8 @@ impl App {
                             Row::Capture(m) if f.bases.contains(&m.base) => {}
                             _ => continue,
                         }
+                    } else if !row_in(row, only) {
+                        continue;
                     }
                     if let Row::Note {
                         kind: NoteKind::Housekeeping,
@@ -1202,13 +1262,23 @@ impl App {
                                 &mono,
                                 p.muted,
                             );
-                            text(c[6], url_path(&m.url).to_string(), &mono, p.muted);
+                            let project = m
+                                .project
+                                .as_deref()
+                                .map(|d| crate::projects::folder_name(std::path::Path::new(d)));
+                            let path = url_path(&m.url);
+                            if show_project {
+                                let name = project.clone().unwrap_or_else(|| "–".into());
+                                text(c[6], name, &font, p.text);
+                            }
+                            text(c[c.len() - 1], path.to_string(), &mono, p.muted);
                             let resp = resp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(format!(
-                                    "{} {}",
+                                    "{} {}\nProject: {}",
                                     m.method,
-                                    m.url.split('?').next().unwrap_or("")
+                                    m.url.split('?').next().unwrap_or(""),
+                                    project.as_deref().unwrap_or("not recorded")
                                 ));
                             if resp.clicked() {
                                 clicked = Some(i);
@@ -1217,7 +1287,7 @@ impl App {
                                 ui.scroll_to_rect(rect, None);
                             }
                         }
-                        Row::Note { at, text, kind } => {
+                        Row::Note { at, text, kind, .. } => {
                             let (color, tag) = match kind {
                                 NoteKind::Housekeeping => (p.muted, None),
                                 NoteKind::Warning => (p.warn, Some("warning")),
@@ -1305,6 +1375,17 @@ impl eframe::App for App {
             )
             .show_separator_line(false)
             .show(ui, |ui| self.header_ui(ui));
+        if self.settings.projects.iter().any(|e| e.open) {
+            egui::Panel::top("projects")
+                .frame(
+                    Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::symmetric(14, 6)),
+                )
+                .show_separator_line(false)
+                .show(ui, |ui| self.projects_bar(ui));
+        }
         egui::Panel::left("setup")
             .resizable(true)
             .default_size(420.0)
@@ -1358,6 +1439,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.settings_window(&ctx);
         self.about_window(&ctx);
+        self.projects_windows(&ctx);
         self.host_approval_window(&ctx);
     }
 }

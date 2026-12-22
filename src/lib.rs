@@ -24,6 +24,7 @@ pub mod net;
 pub mod notify;
 pub mod plugins;
 pub mod prices;
+pub mod projects;
 pub mod proxy;
 pub mod render;
 pub mod sandbox;

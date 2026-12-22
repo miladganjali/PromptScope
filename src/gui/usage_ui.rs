@@ -124,11 +124,7 @@ impl App {
 
     /// Start adding up again when the captures, prices or period changed.
     fn refresh_usage(&mut self) {
-        let dir = self
-            .running
-            .as_ref()
-            .map(|r| r.log_dir.clone())
-            .unwrap_or_else(|| self.log_dir());
+        let dir = self.shown_log_dir();
         let st = &mut self.usage;
         if let Some(rx) = &st.pending {
             match rx.try_recv() {

@@ -175,10 +175,7 @@ impl App {
         else {
             return;
         };
-        self.settings.accounts.retain(|x| x.slug != slug);
-        if self.settings.account.as_deref() == Some(slug) {
-            self.settings.account = None;
-        }
+        self.settings.forget_account(slug);
         self.accounts_ui.confirm_remove = None;
         self.accounts_ui.message = Some((
             false,

@@ -23,6 +23,17 @@ pub(super) struct HostState {
     alerted: Option<u64>,
 }
 
+impl HostState {
+    /// Another project is shown: what was typed belongs to the one before.
+    pub(super) fn project_changed(&mut self) {
+        *self = Self {
+            open: self.open,
+            alerted: self.alerted,
+            ..Default::default()
+        };
+    }
+}
+
 impl App {
     /// Wake the window when an agent asks to run something.
     pub(super) fn host_watch(&self) {
@@ -288,7 +299,7 @@ impl App {
         if changed {
             self.settings.set_containers(pc.clone());
             self.save();
-            if self.sandbox.running() && (before || pc.offers_tools()) {
+            if self.shown_in_sandbox().is_some() && (before || pc.offers_tools()) {
                 self.containers_register(pc);
             }
         }
@@ -314,6 +325,14 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 let p = pal(ui);
+                ui.label(
+                    RichText::new(format!(
+                        "For the project {}",
+                        crate::projects::folder_name(&r.project)
+                    ))
+                    .strong(),
+                )
+                .on_hover_text(r.project.display().to_string());
                 ui.label(RichText::new("Command").small().strong().color(p.muted));
                 code_box(ui, &r.run.command, "host-approval-command");
                 ui.label(

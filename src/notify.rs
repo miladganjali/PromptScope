@@ -18,6 +18,7 @@ use axum::http::{Method, Request, Response, StatusCode};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::projects::{self, SandboxProject};
 use crate::proxy::{EventSink, ProxyEvent};
 
 /// The largest body read. The hooks send a few hundred bytes; Codex adds the last reply.
@@ -40,7 +41,7 @@ pub struct Notice {
     pub agent: String,
     /// What the agent said, for `Waiting` (e.g. "Claude needs your permission to use Bash").
     pub message: Option<String>,
-    /// The folder the agent works in, by its last name.
+    /// The project the agent works in, or else its folder's last name.
     pub project: Option<String>,
     /// The named account the agent runs with.
     pub account: Option<String>,
@@ -119,6 +120,12 @@ pub fn parse(body: &[u8]) -> Option<Notice> {
     })
 }
 
+/// The folder the agent works in, as it sent it.
+fn folder(body: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v["cwd"].as_str().map(str::to_string)
+}
+
 /// One line of at most `max` characters, without control characters.
 fn clean(s: &str, max: usize) -> String {
     let one: String = s
@@ -181,11 +188,18 @@ pub struct AgentPane {
     pub idle: bool,
 }
 
-static LAST_PANE: Mutex<Option<AgentPane>> = Mutex::new(None);
+/// The agents that reported, the last one first. A few are enough: closed ones drop out.
+static LAST_PANES: Mutex<Vec<AgentPane>> = Mutex::new(vec![]);
 
-/// The terminal of the agent that last reported, if its hook said which.
-pub fn last_agent_pane() -> Option<AgentPane> {
-    LAST_PANE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// The terminals of the agents that reported, if their hooks said which: the last one first.
+pub fn last_agent_panes() -> Vec<AgentPane> {
+    LAST_PANES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn keep_pane(list: &mut Vec<AgentPane>, p: AgentPane) {
+    list.retain(|x| x.pane != p.pane || x.account != p.account);
+    list.insert(0, p);
+    list.truncate(20);
 }
 
 /// The pane in what `promptscope-notify` sent, checked: tmux ids only.
@@ -213,13 +227,16 @@ pub fn is_notify_request<B>(req: &Request<B>) -> bool {
 
 pub struct Notifier {
     sink: EventSink,
+    /// The projects in the sandbox, to say which one an agent works in.
+    projects: Vec<SandboxProject>,
     filter: Mutex<Filter>,
 }
 
 impl Notifier {
-    pub fn new(sink: EventSink) -> Self {
+    pub fn new(sink: EventSink, projects: Vec<SandboxProject>) -> Self {
         Self {
             sink,
+            projects,
             filter: Mutex::new(Filter::default()),
         }
     }
@@ -231,11 +248,15 @@ impl Notifier {
         let Ok(bytes) = axum::body::to_bytes(Body::new(req.into_body()), MAX_BODY).await else {
             return status(StatusCode::PAYLOAD_TOO_LARGE);
         };
-        let Some(notice) = parse(&bytes) else {
+        let Some(mut notice) = parse(&bytes) else {
             return status(StatusCode::BAD_REQUEST);
         };
+        // By its name on this computer: in the sandbox the first one is just "workspace".
+        if let Some(p) = folder(&bytes).and_then(|f| projects::at_path(&self.projects, &f)) {
+            notice.project = Some(p.name());
+        }
         if let Some(p) = agent_pane(&bytes, &notice) {
-            *LAST_PANE.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+            keep_pane(&mut LAST_PANES.lock().unwrap_or_else(|e| e.into_inner()), p);
         }
         let keep = self
             .filter

@@ -13,6 +13,7 @@ use super::{App, code_box};
 use crate::clipboard;
 use crate::launch::{launch_agent, open_url};
 use crate::mitm::{self, InterceptHandle};
+use crate::projects::SandboxProject;
 use crate::proxy;
 use crate::sandbox::{self as sb, Status};
 
@@ -43,6 +44,8 @@ pub(super) struct SandboxState {
     log: Vec<String>,
     show_log: bool,
     intercept: Option<InterceptHandle>,
+    /// The projects it started with; they stay the same until it stops.
+    projects: Vec<SandboxProject>,
     confirm_reset: bool,
     message: Option<(bool, String)>,
     /// The last clipboard transfer's note: (is error, text).
@@ -74,6 +77,7 @@ impl Default for SandboxState {
             log: vec![],
             show_log: false,
             intercept: None,
+            projects: vec![],
             confirm_reset: false,
             message: None,
             clip_note: None,
@@ -94,6 +98,16 @@ impl Default for SandboxState {
 impl SandboxState {
     pub(super) fn running(&self) -> bool {
         self.intercept.is_some()
+    }
+
+    /// No long job is going on.
+    pub(super) fn idle(&self) -> bool {
+        self.busy.is_none()
+    }
+
+    /// The projects in the running sandbox. Empty when it does not run.
+    pub(super) fn projects(&self) -> &[SandboxProject] {
+        if self.running() { &self.projects } else { &[] }
     }
 
     /// An agent in the sandbox is using the microphone right now.
@@ -303,17 +317,33 @@ impl App {
     }
 
     fn sandbox_start(&mut self) {
-        let Some(project) = self.settings.project_dir.clone() else {
-            self.sandbox.message = Some((
-                true,
-                "Choose a project folder first: it becomes /workspace.".into(),
-            ));
+        self.sandbox_start_after(false);
+    }
+
+    /// Start it again with the projects that are open now. The user said yes to losing the
+    /// terminals in it.
+    pub(super) fn sandbox_restart(&mut self) {
+        if let Some(m) = self.sandbox.mic.take() {
+            m.set_allowed(false);
+        }
+        if let Some(h) = self.sandbox.intercept.take() {
+            self.rt.block_on(h.stop());
+        }
+        self.sandbox_start_after(true);
+    }
+
+    /// Start the sandbox with every open project that uses it, stopping the one that runs
+    /// first when `stop`.
+    fn sandbox_start_after(&mut self, stop: bool) {
+        let projects = self.settings.sandbox_projects();
+        if projects.is_empty() {
+            self.sandbox.message = Some((true, "Choose a project folder first.".into()));
             return;
-        };
+        }
         self.sync_proxy_setting();
         self.save();
         let token = mitm::new_token();
-        let cfg = sb::intercept_config(&self.settings, &self.env, &token);
+        let cfg = sb::intercept_config(&self.settings, &projects, &self.env, &token);
         let ca_cert = mitm::Ca::cert_path(&cfg.ca_dir);
         self.sandbox.mic = cfg.mic.clone();
         if self.loaded_dir.as_ref() != Some(&cfg.log_dir) {
@@ -335,21 +365,25 @@ impl App {
         };
         let proxy_port = handle.addr.port();
         self.sandbox.intercept = Some(handle);
+        self.sandbox.projects = projects.clone();
         let spec = self.settings.image_spec();
         let desktop_port = self.settings.sandbox_desktop_port;
-        let containers = self.settings.containers();
+        let settings = self.settings.with_containers(&projects);
         let accounts = self.settings.accounts.clone();
         let plugins = self.settings.plugins.clone();
         self.sandbox_job("Starting", move |tx| {
+            if stop {
+                sb::stop()?;
+            }
             sb::start(&sb::StartOptions {
                 spec: &spec,
-                project_dir: &project,
+                projects: &projects,
                 ca_cert: &ca_cert,
                 proxy_port,
                 desktop_port,
                 token: &token,
             })?;
-            for line in sb::prepare_containers(&project, &containers, &plugins, &accounts) {
+            for line in sb::prepare_containers(&settings, &plugins, &accounts) {
                 let _ = tx.send(Msg::Line(line));
             }
             Ok(())
@@ -362,7 +396,11 @@ impl App {
 
     /// Update the CLI agents in the running sandbox. The sandbox's card shows how it goes.
     pub(super) fn update_agents(&mut self) {
-        self.settings.run_in_sandbox = true;
+        if !self.settings.run_in_sandbox
+            && let Some(p) = self.sandbox.projects().first().cloned()
+        {
+            self.show_project(&p.dir);
+        }
         self.sandbox.log.clear();
         self.sandbox.show_log = true;
         self.sandbox_job("Updating agents", |tx| {
@@ -434,17 +472,21 @@ impl App {
     fn sandbox_running_head(&mut self, ui: &mut egui::Ui) {
         let kind = self.settings.image_spec().kind;
         theme::section_title(ui, "Sandbox is running");
-        let project = self
-            .settings
-            .project_dir
-            .as_ref()
-            .and_then(|d| d.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let projects: Vec<String> = self
+            .sandbox
+            .projects()
+            .iter()
+            .map(SandboxProject::name)
+            .collect();
         theme::hint(
             ui,
-            &format!("{project} · {} · Stop it to change these.", kind.label()),
+            &format!(
+                "{} · {} · Stop it to change the kind.",
+                projects.join(", "),
+                kind.label()
+            ),
         );
+        self.sandbox_changes_ui(ui);
     }
 
     /// Steps 1 and 2: the project folder and the kind of sandbox.
@@ -454,10 +496,17 @@ impl App {
         let running = self.sandbox.running();
         // 1. Project folder
         theme::step(ui, 1, "Project folder", self.settings.project_dir.is_some());
+        let open = self.settings.sandbox_projects();
+        let path = open
+            .iter()
+            .find(|p| Some(&p.dir) == self.settings.project_dir.as_ref())
+            .map_or(crate::projects::WORKSPACE, |p| p.path.as_str());
         ui.label(
-            RichText::new("The folder with your code. The sandbox sees it as /workspace.")
-                .small()
-                .color(p.muted),
+            RichText::new(format!(
+                "The folder with your code. The sandbox sees it as {path}."
+            ))
+            .small()
+            .color(p.muted),
         );
         let mut project = self.settings.project_dir.clone();
         if ui
@@ -466,9 +515,7 @@ impl App {
             })
             .inner
         {
-            self.settings.project_dir = project;
-            self.sandbox.containers.report = None;
-            self.save();
+            self.replace_project(project);
         }
         if running {
             ui.label(
@@ -608,6 +655,19 @@ impl App {
                         self.sandbox_stop();
                     }
                 } else {
+                    let open = self.settings.sandbox_projects();
+                    if open.len() > 1 {
+                        let names: Vec<String> = open.iter().map(SandboxProject::name).collect();
+                        ui.label(
+                            RichText::new(format!(
+                                "Starts one sandbox with your {} open projects: {}. Agents in it can read and change all of them.",
+                                open.len(),
+                                names.join(", ")
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+                    }
                     let can = !busy
                         && self.sandbox.status.is_some()
                         && self.settings.project_dir.is_some();
@@ -617,10 +677,10 @@ impl App {
                         resp.on_disabled_hover_text("Choose a project folder first")
                     } else if kind == sb::SandboxKind::Terminal {
                         resp.on_hover_text(
-                            "Shares the project folder as /workspace. Then open a terminal in it.",
+                            "Shares the open projects' folders. Then open a terminal in it.",
                         )
                     } else {
-                        resp.on_hover_text("Shares the project folder as /workspace and opens the desktop in your browser.")
+                        resp.on_hover_text("Shares the open projects' folders and opens the desktop in your browser.")
                     };
                     if resp.clicked() {
                         self.sandbox_start();
@@ -703,17 +763,30 @@ impl App {
             } else {
                 primary_button(&p, "Open terminal")
             };
-            if ui
-                .add_enabled(!busy, terminal.min_size(egui::vec2(w, theme::BUTTON_H)))
-                .on_hover_text("A shell inside the sandbox, in /workspace: run claude, codex, gemini, copilot or opencode there")
-                .clicked()
+            let shown = self.shown_in_sandbox().cloned();
+            let r = ui
+                .add_enabled(
+                    !busy && shown.is_some(),
+                    terminal.min_size(egui::vec2(w, theme::BUTTON_H)),
+                )
+                .on_disabled_hover_text(if busy {
+                    "Wait until the sandbox is ready"
+                } else {
+                    "This project is not in the running sandbox"
+                })
+                .on_hover_text(format!(
+                    "A shell inside the sandbox, in {}: run claude, codex, gemini, copilot or opencode there",
+                    shown.as_ref().map_or("the project", |p| p.path.as_str())
+                ));
+            if r.clicked()
+                && let Some(project) = shown
             {
                 let dir = std::env::temp_dir();
                 let account = self.settings.current_account().map(|a| a.slug.clone());
                 if account.is_some() {
                     // Make the account's folders and give the agents in them the tools.
                     let _ = sb::configure_agents(
-                        &self.settings.containers(),
+                        &self.settings.with_containers(self.sandbox.projects()),
                         &self.settings.plugins,
                         &self.settings.accounts,
                     );
@@ -721,7 +794,7 @@ impl App {
                 self.sandbox.message = match launch_agent(
                     &dir,
                     &[],
-                    Some(&sb::shell_command(account.as_deref())),
+                    Some(&sb::shell_command(&project, account.as_deref())),
                     self.settings.terminal.as_deref(),
                 ) {
                     Ok(_) => None,
@@ -789,7 +862,7 @@ impl App {
             if self.sandbox.running() {
                 // configure_agents reads the saved setting; agents started from now on use it.
                 if let Err(e) = sb::configure_agents(
-                    &self.settings.containers(),
+                    &self.settings.with_containers(self.sandbox.projects()),
                     &self.settings.plugins,
                     &self.settings.accounts,
                 ) {

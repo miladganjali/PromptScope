@@ -8,10 +8,18 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+use crate::projects::{SandboxProject, WORKSPACE};
+
 pub const IMAGE: &str = "promptscope-sandbox";
 pub const CONTAINER: &str = "promptscope-sandbox";
 pub const HOME_VOLUME: &str = "promptscope-home";
 pub const DEFAULT_PROXY_PORT: u16 = 8899;
+/// On the container: the projects in it, as JSON.
+const PROJECTS_LABEL: &str = "promptscope.projects";
+
+/// A project in the sandbox and what the user allows its agents.
+pub type ProjectSettings = (SandboxProject, crate::compose::ProjectContainers);
+
 pub const DEFAULT_DESKTOP_PORT: u16 = 6080;
 /// The published base image (desktop, firewall, relay, open-source agents).
 const BASE_DOCKERFILE: &str = include_str!("../sandbox/base.Dockerfile");
@@ -410,7 +418,8 @@ fn stream(mut cmd: Command, input: Option<String>, on_line: &mut impl FnMut(Stri
 
 pub struct StartOptions<'a> {
     pub spec: &'a ImageSpec,
-    pub project_dir: &'a Path,
+    /// The projects' folders to share, each at its own path. At least one.
+    pub projects: &'a [SandboxProject],
     pub ca_cert: &'a Path,
     pub proxy_port: u16,
     pub desktop_port: u16,
@@ -420,18 +429,32 @@ pub struct StartOptions<'a> {
 /// (Re)create the container. The old one is removed first: it holds the previous run's
 /// token. Sign-ins live in the home volume and are kept.
 pub fn start(o: &StartOptions) -> Result<()> {
-    if !o.project_dir.is_dir() {
-        bail!("project folder does not exist: {}", o.project_dir.display());
+    let Some(first) = o.projects.first() else {
+        bail!("choose a project folder first");
+    };
+    for p in o.projects {
+        if !p.dir.is_dir() {
+            bail!("project folder does not exist: {}", p.dir.display());
+        }
     }
     let tag = image_tag(o.spec);
     if !image_exists(&tag) {
         bail!("set up the sandbox image first");
     }
     let _ = run(&["rm", "-f", CONTAINER]);
-    let workspace = format!(
-        "type=bind,source={},target=/workspace",
-        o.project_dir.display()
-    );
+    let folders: Vec<String> = o
+        .projects
+        .iter()
+        .map(|p| format!("type=bind,source={},target={}", p.dir.display(), p.path))
+        .collect();
+    let label = format!("{PROJECTS_LABEL}={}", serde_json::to_string(o.projects)?);
+    // Where /workspace leads when no project is there itself.
+    let start = if o.projects.iter().any(|p| p.path == WORKSPACE) {
+        WORKSPACE
+    } else {
+        first.path.as_str()
+    };
+    let start = format!("PS_FIRST_PROJECT={start}");
     // The public certificate goes in as a variable, not a file mount: Docker Desktop can
     // serve a stale copy of a single bind-mounted Windows file.
     let ca = format!(
@@ -459,15 +482,20 @@ pub fn start(o: &StartOptions) -> Result<()> {
         "NET_ADMIN",
         "--shm-size",
         "1g",
-        "--mount",
-        &workspace,
+        "--label",
+        &label,
         "--mount",
         &home,
+        "-e",
+        &start,
         "-e",
         &port,
         "-e",
         &ca,
     ]);
+    for f in &folders {
+        args.extend(["--mount", f]);
+    }
     // Only the desktop has a page to publish.
     if o.spec.kind == SandboxKind::Desktop {
         args.extend(["-p", &publish]);
@@ -502,6 +530,16 @@ pub fn start(o: &StartOptions) -> Result<()> {
     Ok(())
 }
 
+/// The projects in the sandbox that runs now, whoever started it. Empty when none runs, or
+/// when an older PromptScope started it.
+pub fn running_projects() -> Vec<SandboxProject> {
+    let format = format!("{{{{index .Config.Labels \"{PROJECTS_LABEL}\"}}}}");
+    run(&["inspect", "-f", &format, CONTAINER])
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 /// Run a script in the sandbox as the desktop's user, with `input` on its stdin.
 /// Programs whose tmux pane is an agent's terminal.
 const AGENT_COMMANDS: &[&str] = &["claude", "codex"];
@@ -514,15 +552,19 @@ struct Pane {
     id: String,
     command: String,
     activity: u64,
+    /// The folder it is in.
+    folder: String,
 }
 
 /// The panes of every tmux server in the sandbox, from lines "<socket> <pane> <command>
-/// <activity>".
+/// <activity> <folder>".
 fn parse_panes(text: &str) -> Vec<Pane> {
     text.lines()
         .filter_map(|l| {
-            let mut f = l.split_whitespace();
+            // The folder is last: it may have spaces in it.
+            let mut f = l.splitn(5, ' ');
             let (socket, id, command, activity) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            let folder = f.next().unwrap_or("").to_string();
             let account = match socket {
                 "default" => None,
                 s => Some(s.strip_prefix("acct-")?.to_string()),
@@ -539,26 +581,29 @@ fn parse_panes(text: &str) -> Vec<Pane> {
                 id: id.to_string(),
                 command: command.to_string(),
                 activity: activity.parse().unwrap_or(0),
+                folder,
             })
         })
         .collect()
 }
 
-/// Of the panes running an agent, the one the agent's hook named last (when it still runs
-/// one), else the one used most recently.
+/// Of the panes running an agent in one of the projects `within` (empty: anywhere), the one
+/// an agent's hook named last (when it still runs one), else the one used most recently.
 fn choose_agent_pane(
     panes: &[Pane],
-    hinted: Option<&crate::notify::AgentPane>,
+    hinted: &[crate::notify::AgentPane],
+    within: &[SandboxProject],
 ) -> Option<crate::notify::AgentPane> {
     let agents: Vec<&Pane> = panes
         .iter()
         .filter(|p| AGENT_COMMANDS.contains(&p.command.as_str()))
+        .filter(|p| within.is_empty() || crate::projects::at_path(within, &p.folder).is_some())
         .collect();
-    if let Some(h) = hinted
-        && agents
+    if let Some(h) = hinted.iter().find(|h| {
+        agents
             .iter()
             .any(|p| p.id == h.pane && p.account == h.account)
-    {
+    }) {
         return Some(h.clone());
     }
     agents
@@ -571,11 +616,13 @@ fn choose_agent_pane(
         })
 }
 
-/// The terminal of the agent in the sandbox that a message for "the agent" goes to.
+/// The terminal of the agent in the sandbox that a message about the projects `within` goes
+/// to (empty: about any).
 pub fn find_agent_pane(
-    hinted: Option<&crate::notify::AgentPane>,
+    hinted: &[crate::notify::AgentPane],
+    within: &[SandboxProject],
 ) -> Result<Option<crate::notify::AgentPane>> {
-    let script = r#"for s in /tmp/tmux-$(id -u)/*; do [ -S "$s" ] && tmux -S "$s" list-panes -a -F "${s##*/} #{pane_id} #{pane_current_command} #{window_activity}" 2>/dev/null; done; true"#;
+    let script = r#"for s in /tmp/tmux-$(id -u)/*; do [ -S "$s" ] && tmux -S "$s" list-panes -a -F "${s##*/} #{pane_id} #{pane_current_command} #{window_activity} #{pane_current_path}" 2>/dev/null; done; true"#;
     let out = docker()
         .args(["exec", "-u", "agent", CONTAINER, "sh", "-c", script])
         .stdin(Stdio::null())
@@ -584,6 +631,7 @@ pub fn find_agent_pane(
     Ok(choose_agent_pane(
         &parse_panes(&String::from_utf8_lossy(&out.stdout)),
         hinted,
+        within,
     ))
 }
 
@@ -1029,16 +1077,16 @@ print(", ".join(changed))
 
 /// The script with what to give the agents in front of it.
 fn agents_script(
-    pc: &crate::compose::ProjectContainers,
+    projects: &[ProjectSettings],
     plugins: &crate::plugins::ForAgents,
     accounts: &[crate::accounts::Account],
     notify: bool,
 ) -> String {
     let mut servers = serde_json::Map::new();
-    if pc.offers_tools() {
+    if projects.iter().any(|(_, pc)| pc.offers_tools()) {
         servers.insert("promptscope".into(), crate::mcp::URL.into());
     }
-    if crate::browser::offered(pc) {
+    if projects.iter().any(|(_, pc)| crate::browser::offered(pc)) {
         servers.insert(
             crate::browser::NAME.into(),
             crate::plugins::url(crate::browser::NAME, crate::browser::NAME).into(),
@@ -1071,7 +1119,7 @@ fn agents_script(
         .collect();
     let payload = serde_json::json!({
         "servers": servers,
-        "note": agent_note(pc, plugins),
+        "note": agent_note(projects, plugins),
         "skills": skills,
         "accounts": accounts,
         "notify": notify,
@@ -1082,12 +1130,12 @@ fn agents_script(
     )
 }
 
-/// Give the agents in the sandbox what they may use now: the promptscope MCP tools when the
+/// Give the agents in the sandbox what they may use now: the promptscope MCP tools when a
 /// project has something to offer (containers, programs or ports on this computer), and the
 /// MCP servers and skills of the plugins that are on; take away what is gone. Tells the
 /// agents in their instructions files. Returns the files changed.
 pub fn configure_agents(
-    pc: &crate::compose::ProjectContainers,
+    projects: &[ProjectSettings],
     plugins: &[crate::plugins::PluginEntry],
     accounts: &[crate::accounts::Account],
 ) -> Result<String> {
@@ -1095,33 +1143,71 @@ pub fn configure_agents(
     let notify = crate::settings::Settings::load().notify_agents;
     let out = exec_agent(
         "python3 -",
-        agents_script(pc, &given, accounts, notify).as_bytes(),
+        agents_script(projects, &given, accounts, notify).as_bytes(),
     )?;
-    install_docker_hint(pc)?;
+    install_docker_hint(projects)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 /// What agents in the sandbox read at the start of each session (CLAUDE.md, AGENTS.md…):
 /// where things run and which tools reach the user's computer.
-pub fn agent_note(
-    pc: &crate::compose::ProjectContainers,
-    plugins: &crate::plugins::ForAgents,
-) -> String {
-    if !pc.offers_tools() && plugins.plugins.is_empty() {
+pub fn agent_note(projects: &[ProjectSettings], plugins: &crate::plugins::ForAgents) -> String {
+    let tools = projects.iter().any(|(_, pc)| pc.offers_tools());
+    let several = projects.len() > 1;
+    if !tools && !several && plugins.plugins.is_empty() {
         return String::new();
     }
     let mut n = String::from(
-        "## PromptScope sandbox\n\n\
-         You run in the PromptScope sandbox, a Linux container. The project in /workspace is \
-         the user's folder on their own computer, shared with this sandbox.",
+        "## PromptScope sandbox\n\nYou run in the PromptScope sandbox, a Linux container.",
     );
-    if pc.offers_tools() {
+    if several {
+        n.push_str(
+            " Several of the user's projects are open in it, each a folder on their own computer:\n\n",
+        );
+        for (p, _) in projects {
+            n.push_str(&format!("- `{}`: {}\n", p.slug, p.path));
+        }
+        n.push_str(
+            "\nYour project is the one your current folder is in. Work only there: other agents \
+             may be working in the others. Change another project only when the user asks.",
+        );
+        if tools {
+            n.push_str(
+                " Give the `promptscope` tools your project's name above as `project`; what the \
+                 user allows differs per project.",
+            );
+        }
+    } else {
+        let path = projects.first().map_or(WORKSPACE, |(p, _)| p.path.as_str());
+        n.push_str(&format!(
+            " The project in {path} is the user's folder on their own computer, shared with this \
+             sandbox."
+        ));
+    }
+    if tools {
         n.push_str(
             " The `promptscope` MCP server links you to that computer; if you don't have its \
              tools, ask the user to start a new session.",
         );
     }
     n.push('\n');
+    for (p, pc) in projects {
+        let part = project_note(pc, &p.path);
+        if several && !part.is_empty() {
+            n.push_str(&format!(
+                "\n### Only for project `{}` ({})\n",
+                p.slug, p.path
+            ));
+        }
+        n.push_str(&part);
+    }
+    n.push_str(&plugins_note(plugins));
+    n
+}
+
+/// What one project offers its agents, for `agent_note`.
+fn project_note(pc: &crate::compose::ProjectContainers, path: &str) -> String {
+    let mut n = String::new();
     if !pc.host_programs.is_empty() {
         let names = crate::host::names(&pc.host_programs);
         n.push_str(&format!(
@@ -1178,7 +1264,7 @@ pub fn agent_note(
             "- **A Chrome on the user's computer** (the `{}` MCP tools) opens only those \
              sites. When the user points at a part of the site, open the page there \
              (`navigate_page`, `take_screenshot`, `take_snapshot`), find that part, then change \
-             the files in /workspace and look again. Other sites, local files and Chrome's own \
+             the files in {path} and look again. Other sites, local files and Chrome's own \
              pages are refused.\n\
              - **The user's comments on the page:** the user points at parts of the site by \
              leaving comments in that Chrome's DevTools, on an element or a network request. \
@@ -1189,7 +1275,7 @@ pub fn agent_note(
              \"this part\", call `get_devtools_comments` the same way (it waits up to \
              30 seconds; call it again while they write). Each comment comes with the element's \
              uid (use it with `take_snapshot`, `evaluate_script` or `reveal_in_devtools`) or a \
-             network request's reqid (`get_network_request`). Fix each one in /workspace, check \
+             network request's reqid (`get_network_request`). Fix each one in {path}, check \
              it in the page, then `resolve_devtools_comment` with a one-line reply saying what \
              you changed. When they ask you to watch for comments, keep calling \
              `get_devtools_comments` and handle each as it comes until they say stop.\n",
@@ -1203,7 +1289,6 @@ pub fn agent_note(
              with `docker`, which is not available here.\n",
         );
     }
-    n.push_str(&plugins_note(plugins));
     n
 }
 
@@ -1252,8 +1337,8 @@ fn plugins_note(plugins: &crate::plugins::ForAgents) -> String {
 
 /// What `docker` prints inside the sandbox, which has no Docker on purpose. Agents try
 /// `docker` first; this tells them what to use instead.
-pub fn docker_hint(pc: &crate::compose::ProjectContainers) -> String {
-    let mut body = if pc.enabled {
+pub fn docker_hint(projects: &[ProjectSettings]) -> String {
+    let mut body = if projects.iter().any(|(_, pc)| pc.enabled) {
         "This project's containers run on the user's computer, outside the sandbox.\n\
          Use the \"promptscope\" MCP tools instead of docker / docker compose:\n\
          \x20 containers_status, container_logs, compose_config, restart, start, stop,\n\
@@ -1266,13 +1351,20 @@ pub fn docker_hint(pc: &crate::compose::ProjectContainers) -> String {
          You then get MCP tools to see, start, rebuild and read the logs of the containers.\n"
             .to_string()
     };
-    if !pc.host_programs.is_empty() {
+    let mut programs: Vec<&str> = projects
+        .iter()
+        .flat_map(|(_, pc)| &pc.host_programs)
+        .map(|p| p.name.as_str())
+        .collect();
+    programs.sort_unstable();
+    programs.dedup();
+    if !programs.is_empty() {
         body.push_str(&format!(
             "Programs the user allows on their computer ({}) run there with the run_on_host tool.\n",
-            crate::host::names(&pc.host_programs)
+            programs.join(", ")
         ));
     }
-    if pc.offers_tools() {
+    if projects.iter().any(|(_, pc)| pc.offers_tools()) {
         body.push_str(
             "If you don't have these tools, ask the user to start a new agent session.\n",
         );
@@ -1283,7 +1375,7 @@ pub fn docker_hint(pc: &crate::compose::ProjectContainers) -> String {
 }
 
 /// Put `docker` and `docker-compose` in the sandbox, printing `docker_hint`.
-fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
+fn install_docker_hint(projects: &[ProjectSettings]) -> Result<()> {
     let mut child = docker()
         .args([
             "exec",
@@ -1304,7 +1396,7 @@ fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
         .stdin
         .take()
         .context("docker exec stdin")?
-        .write_all(docker_hint(pc).as_bytes())?;
+        .write_all(docker_hint(projects).as_bytes())?;
     let out = child.wait_with_output()?;
     if !out.status.success() {
         bail!(
@@ -1315,17 +1407,32 @@ fn install_docker_hint(pc: &crate::compose::ProjectContainers) -> Result<()> {
     Ok(())
 }
 
+/// Service names that containers of more than one project use. In the sandbox, which is on
+/// all their networks, such a name may lead to either.
+fn shared_services(stacks: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut by_name: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (project, services) in stacks {
+        for s in services {
+            by_name.entry(s).or_default().push(project);
+        }
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, p)| p.len() > 1)
+        .map(|(s, p)| format!("`{s}` ({})", p.join(" and ")))
+        .collect()
+}
+
 /// After the sandbox starts: offer the project-containers tools to its agents (or take them
 /// away when that is off), let the agents update themselves, and join the stack's networks
 /// if it already runs. Returns notes for the log; nothing here stops the sandbox from starting.
 pub fn prepare_containers(
-    project_dir: &Path,
-    pc: &crate::compose::ProjectContainers,
+    projects: &[ProjectSettings],
     plugins: &[crate::plugins::PluginEntry],
     accounts: &[crate::accounts::Account],
 ) -> Vec<String> {
     let mut notes = vec![];
-    match configure_agents(pc, plugins, accounts) {
+    match configure_agents(projects, plugins, accounts) {
         Ok(files) if !files.is_empty() => notes.push(format!("PromptScope tools: updated {files}")),
         Ok(_) => {}
         Err(e) => notes.push(format!(
@@ -1335,10 +1442,17 @@ pub fn prepare_containers(
     if let Err(e) = allow_self_update() {
         notes.push(format!("Agents cannot update themselves: {e:#}"));
     }
-    if pc.enabled && pc.join_network {
-        let joined = crate::compose::Project::new(project_dir, pc)
+    let mut stacks = vec![];
+    for (project, pc) in projects {
+        if !(pc.enabled && pc.join_network) {
+            continue;
+        }
+        let joined = crate::compose::Project::new(&project.dir, pc)
             .and_then(|p| p.config())
-            .and_then(|cfg| crate::compose::join_networks(&cfg));
+            .and_then(|cfg| {
+                stacks.push((project.slug.clone(), cfg.services()));
+                crate::compose::join_networks(&cfg)
+            });
         match joined {
             Ok(nets) if !nets.is_empty() => notes.push(format!(
                 "Project containers: the sandbox joined {}",
@@ -1347,6 +1461,13 @@ pub fn prepare_containers(
             Ok(_) => {}
             Err(e) => notes.push(format!("Project containers: {e:#}")),
         }
+    }
+    let shared = shared_services(&stacks);
+    if !shared.is_empty() {
+        notes.push(format!(
+            "Project containers: these service names are in more than one project: {}. In the sandbox such a name may lead to either; the container's full name (see `containers_status`) leads to one.",
+            shared.join(", ")
+        ));
     }
     notes
 }
@@ -1682,17 +1803,18 @@ pub fn desktop_link(port: u16) -> Result<String> {
     )
 }
 
-/// A shell in the sandbox, for a terminal window on the host.
-/// A shell in the sandbox, in tmux so Ctrl+V pastes text from the sandbox's clipboard (see
+/// A shell in the sandbox for a terminal window on the host, in the project's folder and
+/// tagged with it: in tmux so Ctrl+V pastes text from the sandbox's clipboard (see
 /// `promptscope-shell` in base.Dockerfile).
-pub fn shell_command(account: Option<&str>) -> String {
+pub fn shell_command(project: &SandboxProject, account: Option<&str>) -> String {
     // A slug is a-z, 0-9 and -, so it needs no quoting.
     let account = account
         .filter(|a| crate::accounts::valid_slug(a))
         .map(|a| format!("-e PROMPTSCOPE_ACCOUNT={a} "))
         .unwrap_or_default();
     format!(
-        "docker exec -it -u agent -e DISPLAY=:1 {account}-w /workspace {CONTAINER} promptscope-shell"
+        "docker exec -it -u agent -e DISPLAY=:1 {account}-e PROMPTSCOPE_PROJECT={} -w {} {CONTAINER} promptscope-shell",
+        project.slug, project.path
     )
 }
 
@@ -1713,9 +1835,11 @@ pub fn company_proxy(
     )
 }
 
-/// The intercept proxy's config for these settings and this run's token.
+/// The intercept proxy's config for these settings, the projects in the sandbox and this
+/// run's token.
 pub fn intercept_config(
     settings: &crate::settings::Settings,
+    projects: &[SandboxProject],
     env: &crate::net::EnvMap,
     token: &str,
 ) -> crate::mitm::InterceptConfig {
@@ -1729,23 +1853,16 @@ pub fn intercept_config(
         allow_own_addresses: false,
         mic: Some(crate::mic::Mic::new(settings.sandbox_mic)),
         also_listen: engine_gateway().into_iter().collect(),
-        project: settings.project_dir.clone(),
+        projects: projects.to_vec(),
         plugins: Some(crate::plugins::Setup {
             root: crate::settings::plugins_dir(),
             load: std::sync::Arc::new(|| crate::settings::Settings::load().plugins),
             secret: crate::plugins::os_secrets(),
         }),
-        containers: settings.project_dir.clone().map(|dir| {
-            let project = dir.clone();
-            crate::mcp::Setup {
-                project_dir: dir,
-                // Read again on every call, so a change in PromptScope applies at once.
-                load: std::sync::Arc::new(move || {
-                    let mut s = crate::settings::Settings::load();
-                    s.project_dir = Some(project.clone());
-                    s.containers()
-                }),
-            }
+        containers: (!projects.is_empty()).then(|| crate::mcp::Setup {
+            projects: projects.to_vec(),
+            // Read again on every call, so a change in PromptScope applies at once.
+            load: std::sync::Arc::new(|dir| crate::settings::Settings::load().containers_of(dir)),
         }),
     }
 }
@@ -1762,7 +1879,7 @@ mod tests {
             ..Default::default()
         });
         pc.host_ports = vec![8081];
-        let n = agent_note(&pc, &Default::default());
+        let n = agent_note(&at(&pc), &Default::default());
         assert!(n.contains("Programs on the user's computer: yarn"), "{n}");
         assert!(n.contains("yarn ask the user"), "{n}");
         assert!(
@@ -1770,14 +1887,88 @@ mod tests {
             "{n}"
         );
         assert!(!n.contains("Project containers"), "containers are off: {n}");
-        let hint = docker_hint(&pc);
+        let hint = docker_hint(&at(&pc));
         assert!(
             hint.contains("turn on") && hint.contains("run_on_host"),
             "{hint}"
         );
         pc.enabled = true;
-        assert!(agent_note(&pc, &Default::default()).contains("Project containers"));
-        assert!(docker_hint(&pc).contains("containers_status"));
+        assert!(agent_note(&at(&pc), &Default::default()).contains("Project containers"));
+        assert!(docker_hint(&at(&pc)).contains("containers_status"));
+    }
+
+    /// One project with these settings.
+    fn at(pc: &crate::compose::ProjectContainers) -> Vec<ProjectSettings> {
+        vec![(
+            SandboxProject::only(PathBuf::from("/code/shop")),
+            pc.clone(),
+        )]
+    }
+
+    fn client() -> SandboxProject {
+        SandboxProject {
+            dir: PathBuf::from("/code/client"),
+            slug: "client".into(),
+            path: "/workspaces/client".into(),
+        }
+    }
+
+    #[test]
+    fn the_note_for_several_projects_says_what_each_offers() {
+        let pc = crate::compose::ProjectContainers {
+            host_sites: vec!["client.test".into()],
+            browser: true,
+            ..Default::default()
+        };
+        let mut projects = at(&Default::default());
+        assert!(agent_note(&projects, &Default::default()).is_empty());
+        projects.push((client(), pc));
+        let n = agent_note(&projects, &Default::default());
+        for part in [
+            "- `shop`: /workspace\n",
+            "- `client`: /workspaces/client\n",
+            "Work only there",
+            "as `project`",
+            "### Only for project `client` (/workspaces/client)",
+            "the files in /workspaces/client and look again",
+        ] {
+            assert!(n.contains(part), "{part} is missing: {n}");
+        }
+        assert!(!n.contains("Only for project `shop`"), "{n}");
+    }
+
+    #[test]
+    fn a_message_about_a_project_goes_to_an_agent_in_its_folder() {
+        let panes = super::parse_panes(
+            "default %0 claude 100 /workspaces/client/my web\ndefault %1 claude 300 /workspace\n",
+        );
+        assert_eq!(panes[0].folder, "/workspaces/client/my web");
+        let shop_hint = crate::notify::AgentPane {
+            pane: "%1".into(),
+            account: None,
+            idle: true,
+        };
+        let hints = [shop_hint];
+        let p = super::choose_agent_pane(&panes, &hints, &[client()]).unwrap();
+        assert_eq!(p.pane, "%0", "not the agent that spoke last elsewhere");
+        let other = SandboxProject {
+            path: "/workspaces/other".into(),
+            ..client()
+        };
+        assert!(super::choose_agent_pane(&panes, &hints, &[other]).is_none());
+    }
+
+    #[test]
+    fn service_names_two_projects_share_are_named() {
+        let stack =
+            |p: &str, s: &[&str]| (p.to_string(), s.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            shared_services(&[
+                stack("shop", &["db", "web"]),
+                stack("client", &["api", "db"])
+            ]),
+            ["`db` (shop and client)"]
+        );
     }
 
     #[test]
@@ -1786,7 +1977,7 @@ mod tests {
             "default %0 claude 100\ndefault %1 bash 300\nacct-company %0 codex 200\nweird %9 claude 999\nacct-../x %2 claude 999\n",
         );
         assert_eq!(panes.len(), 3, "{panes:?}");
-        let chosen = super::choose_agent_pane(&panes, None).unwrap();
+        let chosen = super::choose_agent_pane(&panes, &[], &[]).unwrap();
         assert_eq!(
             (chosen.pane.as_str(), chosen.account.as_deref()),
             ("%0", Some("company")),
@@ -1797,10 +1988,11 @@ mod tests {
             account: None,
             idle: false,
         };
-        let chosen = super::choose_agent_pane(&panes, Some(&hint)).unwrap();
+        let chosen = super::choose_agent_pane(&panes, std::slice::from_ref(&hint), &[]).unwrap();
         assert_eq!(chosen, hint, "the hook's pane wins while it runs an agent");
         assert!(
-            super::choose_agent_pane(&super::parse_panes("default %1 bash 1\n"), None).is_none()
+            super::choose_agent_pane(&super::parse_panes("default %1 bash 1\n"), &[], &[])
+                .is_none()
         );
     }
 
@@ -1821,14 +2013,14 @@ mod tests {
             host_sites: vec!["example.com".into()],
             ..Default::default()
         };
-        let n = agent_note(&pc, &Default::default());
+        let n = agent_note(&at(&pc), &Default::default());
         assert!(
             n.contains("Sites on the user's computer: example.com"),
             "{n}"
         );
         assert!(!n.contains("get_devtools_comments"), "no browser yet: {n}");
         pc.browser = true;
-        let n = agent_note(&pc, &Default::default());
+        let n = agent_note(&at(&pc), &Default::default());
         for part in [
             "open_devtools",
             "get_devtools_comments",
@@ -1888,10 +2080,20 @@ mod tests {
 
     #[test]
     fn shells_start_in_tmux_for_the_clipboard_keys() {
-        assert!(shell_command(None).ends_with(" promptscope-shell"));
-        assert!(!shell_command(None).contains("PROMPTSCOPE_ACCOUNT"));
-        assert!(shell_command(Some("work")).contains(" -e PROMPTSCOPE_ACCOUNT=work -w "));
-        assert!(!shell_command(Some("bad; rm")).contains("PROMPTSCOPE_ACCOUNT"));
+        let p = SandboxProject {
+            dir: PathBuf::from("/code/client"),
+            slug: "client".into(),
+            path: "/workspaces/client".into(),
+        };
+        let cmd = shell_command(&p, None);
+        assert!(
+            cmd.contains(" -e PROMPTSCOPE_PROJECT=client -w /workspaces/client ")
+                && cmd.ends_with(" promptscope-shell"),
+            "{cmd}"
+        );
+        assert!(!cmd.contains("PROMPTSCOPE_ACCOUNT"));
+        assert!(shell_command(&p, Some("work")).contains(" -e PROMPTSCOPE_ACCOUNT=work "));
+        assert!(!shell_command(&p, Some("bad; rm")).contains("PROMPTSCOPE_ACCOUNT"));
         for part in [
             "/usr/local/bin/promptscope-shell",
             "/usr/local/bin/promptscope-paste",
@@ -2037,7 +2239,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(agents_script(pc, plugins, accounts, notify).as_bytes())
+                .write_all(agents_script(&at(pc), plugins, accounts, notify).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
@@ -2206,7 +2408,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(agents_script(&pc, &none, &work, notify).as_bytes())
+                .write_all(agents_script(&at(&pc), &none, &work, notify).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(

@@ -11,6 +11,7 @@ use crate::agents::{AGENTS, find_agent, setup_commands};
 use crate::capture::{load_capture, meta_for_file};
 use crate::launch::launch_agent;
 use crate::net::{CompanyProxy, load_dotenv, process_env};
+use crate::projects::SandboxProject;
 use crate::proxy::{BURST_THRESHOLD, ProxyEvent};
 use crate::render::render_markdown;
 use crate::session::plan;
@@ -137,9 +138,11 @@ pub enum SandboxCmd {
     },
     /// Start the sandbox and log its traffic in this terminal.
     Start {
-        /// Project folder to mount as /workspace (default: the saved one, else this folder).
+        /// Project folder to share. Repeat it to work on several projects at once: the
+        /// sandbox then has exactly these. Default: the projects open in PromptScope, else
+        /// this folder.
         #[arg(long)]
-        project: Option<PathBuf>,
+        project: Vec<PathBuf>,
         /// Also open the desktop in the browser.
         #[arg(long)]
         open: bool,
@@ -155,7 +158,12 @@ pub enum SandboxCmd {
     Stop,
     /// Open a shell in the running sandbox, in this terminal.
     Shell {
-        /// Claude Code / Codex account for this shell (see `promptscope accounts`).
+        /// The project to open it in: its name or folder. Default: the one you are in, else
+        /// the only one.
+        #[arg(long)]
+        project: Option<String>,
+        /// Claude Code / Codex account for this shell (see `promptscope accounts`), `usual`
+        /// for the usual sign-in. Default: the project's account.
         #[arg(long)]
         account: Option<String>,
     },
@@ -176,6 +184,9 @@ pub enum SandboxCmd {
     Proxy,
     /// Let sandbox agents manage the project's Docker Compose containers.
     Containers {
+        /// The project: its name or folder. Default: the one you are in, else the only one.
+        #[arg(long, global = true)]
+        project: Option<String>,
         #[command(subcommand)]
         action: ContainersCmd,
     },
@@ -587,6 +598,10 @@ fn wizard(settings: &mut Settings) -> Result<()> {
 }
 
 fn apply_args(settings: &mut Settings, a: &RunArgs) {
+    // First: the other choices are this project's.
+    if let Some(v) = &a.project {
+        settings.show_project(&std::path::absolute(v).unwrap_or_else(|_| v.clone()));
+    }
     if let Some(v) = &a.agent {
         settings.agent_id = Some(v.clone());
         if a.provider.is_none() {
@@ -613,9 +628,6 @@ fn apply_args(settings: &mut Settings, a: &RunArgs) {
     }
     if let Some(v) = &a.log_dir {
         settings.log_dir = Some(std::path::absolute(v).unwrap_or_else(|_| v.clone()));
-    }
-    if let Some(v) = &a.project {
-        settings.project_dir = Some(std::path::absolute(v).unwrap_or_else(|_| v.clone()));
     }
     if let Some(v) = &a.company_proxy {
         settings.company_proxy = CompanyProxy::parse(v);
@@ -774,6 +786,9 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
             if !spec.build_script.trim().is_empty() {
                 println!("  with your build script (build_script in the settings)");
             }
+            for p in sb::running_projects() {
+                println!("  project: {} → {}", p.dir.display(), p.path);
+            }
         }
         SandboxCmd::Kind { kind } => {
             let kind = match kind {
@@ -818,11 +833,17 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
                 println!("Removed.");
             }
         }
-        SandboxCmd::Shell { account } => {
-            let settings = Settings::load();
+        SandboxCmd::Shell { project, account } => {
+            let running = running_projects(&settings);
+            let project = pick_project(&running, project.as_deref())?;
             let account = match account {
                 Some(name) => choose_account(&settings, &name)?,
-                None => None,
+                None => settings
+                    .projects
+                    .iter()
+                    .find(|e| crate::projects::same_dir(&e.dir, &project.dir))
+                    .and_then(|e| e.account.clone())
+                    .filter(|slug| settings.accounts.iter().any(|a| &a.slug == slug)),
             };
             let mut args: Vec<String> = ["exec", "-it", "-u", "agent", "-e", "DISPLAY=:1"]
                 .map(String::from)
@@ -830,13 +851,14 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
             if let Some(slug) = &account {
                 // The account's folders and the PromptScope tools in them.
                 let _ = sb::configure_agents(
-                    &settings.containers(),
+                    &settings.with_containers(&running),
                     &settings.plugins,
                     &settings.accounts,
                 );
                 args.extend(["-e".into(), format!("PROMPTSCOPE_ACCOUNT={slug}")]);
             }
-            args.extend(["-w", "/workspace", sb::CONTAINER].map(String::from));
+            args.extend(["-e".into(), format!("PROMPTSCOPE_PROJECT={}", project.slug)]);
+            args.extend(["-w", &project.path, sb::CONTAINER].map(String::from));
             if account.is_some() {
                 args.push("promptscope-shell".into());
             } else {
@@ -886,7 +908,8 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
         SandboxCmd::Proxy => {
             load_dotenv();
             let token = crate::mitm::new_token();
-            let cfg = sb::intercept_config(&settings, &process_env(), &token);
+            let project = settings.project_dir.clone().map(SandboxProject::only);
+            let cfg = sb::intercept_config(&settings, project.as_slice(), &process_env(), &token);
             let ca_cert = crate::mitm::Ca::cert_path(&cfg.ca_dir);
             let rt = tokio::runtime::Runtime::new()?;
             let log_dir = cfg.log_dir.clone();
@@ -914,22 +937,43 @@ Press Ctrl+C to stop.
             });
             rt.block_on(handle.stop());
         }
-        SandboxCmd::Containers { action } => containers(action, &mut settings)?,
+        SandboxCmd::Containers { project, action } => {
+            containers(action, project.as_deref(), &mut settings)?
+        }
         SandboxCmd::Start { project, open, mic } => {
             load_dotenv();
             let env = process_env();
-            if let Some(p) = project {
-                settings.project_dir = Some(std::path::absolute(&p).unwrap_or(p));
+            let mut projects = vec![];
+            for p in &project {
+                let dir = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                if !dir.is_dir() {
+                    bail!("project folder does not exist: {}", dir.display());
+                }
+                settings.show_project(&dir);
+                settings.run_in_sandbox = true;
+                settings.sync_project();
+                projects.extend(
+                    settings
+                        .project_at(&dir)
+                        .filter(|new| !projects.contains(new)),
+                );
+            }
+            if project.is_empty() {
+                projects = settings.sandbox_projects();
+            } else {
                 settings.save()?;
             }
-            let project_dir = settings
-                .project_dir
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_default();
-            settings.project_dir = Some(project_dir.clone());
+            if projects.is_empty() {
+                let dir = settings
+                    .project_dir
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_default();
+                settings.show_project(&dir);
+                projects.extend(settings.project_at(&dir));
+            }
             let token = crate::mitm::new_token();
-            let cfg = sb::intercept_config(&settings, &env, &token);
+            let cfg = sb::intercept_config(&settings, &projects, &env, &token);
             if mic && let Some(m) = &cfg.mic {
                 m.set_allowed(true);
             }
@@ -943,7 +987,7 @@ Press Ctrl+C to stop.
             ))?;
             if let Err(e) = sb::start(&sb::StartOptions {
                 spec: &spec,
-                project_dir: &project_dir,
+                projects: &projects,
                 ca_cert: &ca_cert,
                 proxy_port: handle.addr.port(),
                 desktop_port: settings.sandbox_desktop_port,
@@ -953,8 +997,7 @@ Press Ctrl+C to stop.
                 return Err(e);
             }
             for note in sb::prepare_containers(
-                &project_dir,
-                &settings.containers(),
+                &settings.with_containers(&projects),
                 &settings.plugins,
                 &settings.accounts,
             ) {
@@ -963,7 +1006,7 @@ Press Ctrl+C to stop.
             let desktop = spec.kind == sb::SandboxKind::Desktop;
             let url = sb::desktop_url(settings.sandbox_desktop_port);
             println!(
-                "\nSandbox running ({}).\n{}  workspace: {} → /workspace\n  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n  microphone: {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
+                "\nSandbox running ({}).\n{}{}  proxy:     http://{} (only the sandbox has the token)\n  logs:      {}\n  microphone: {}\n\nOpen a shell with `promptscope sandbox shell`. Press Ctrl+C to stop.\n",
                 spec.kind.label(),
                 if desktop {
                     format!(
@@ -972,7 +1015,10 @@ Press Ctrl+C to stop.
                 } else {
                     String::new()
                 },
-                project_dir.display(),
+                projects
+                    .iter()
+                    .map(|p| format!("  project:   {} → {}\n", p.dir.display(), p.path))
+                    .collect::<String>(),
                 handle.addr,
                 settings.log_dir().display(),
                 if mic_on {
@@ -1002,16 +1048,68 @@ Press Ctrl+C to stop.
     Ok(())
 }
 
-fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
-    let dir = settings.project_dir.clone().context(
-        "choose a project folder first (`promptscope sandbox start --project <folder>`)",
-    )?;
-    let mut pc = settings.containers();
+/// The projects in the running sandbox. One started by an older PromptScope does not say:
+/// it has the saved project, at /workspace.
+fn running_projects(settings: &Settings) -> Vec<SandboxProject> {
+    let mut list = crate::sandbox::running_projects();
+    if list.is_empty() {
+        list.extend(settings.project_dir.clone().map(SandboxProject::only));
+    }
+    list
+}
+
+/// The project named `key` (its name or folder); without a key the one this terminal is in,
+/// else the only one.
+fn pick_project<'a>(
+    projects: &'a [SandboxProject],
+    key: Option<&str>,
+) -> Result<&'a SandboxProject> {
+    let names = || crate::projects::list(projects);
+    if let Some(key) = key {
+        let dir = std::path::absolute(key).unwrap_or_else(|_| key.into());
+        return crate::projects::find(projects, key)
+            .or_else(|| {
+                projects
+                    .iter()
+                    .find(|p| crate::projects::same_dir(&p.dir, &dir))
+            })
+            .with_context(|| format!("there is no project `{key}`; projects: {}", names()));
+    }
+    let here = std::env::current_dir().unwrap_or_default();
+    // The innermost, when one project is inside another.
+    let around = projects
+        .iter()
+        .filter(|p| {
+            here.ancestors()
+                .any(|a| crate::projects::same_dir(a, &p.dir))
+        })
+        .max_by_key(|p| p.dir.components().count());
+    match (around, projects) {
+        (Some(p), _) => Ok(p),
+        (None, [one]) => Ok(one),
+        (None, []) => {
+            bail!("choose a project folder first (`promptscope sandbox start --project <folder>`)")
+        }
+        (None, _) => bail!(
+            "several projects are open: say which with --project <name>; projects: {}",
+            names()
+        ),
+    }
+}
+
+fn containers(action: ContainersCmd, project: Option<&str>, settings: &mut Settings) -> Result<()> {
+    let open: Vec<SandboxProject> = settings
+        .open_projects()
+        .iter()
+        .map(crate::projects::Entry::in_sandbox)
+        .collect();
+    let dir = pick_project(&open, project)?.dir.clone();
+    let mut pc = settings.containers_of(&dir);
     let running = crate::sandbox::status(&settings.image_spec()) == crate::sandbox::Status::Running;
     match action {
         ContainersCmd::On | ContainersCmd::Off => {
             pc.enabled = matches!(action, ContainersCmd::On);
-            settings.set_containers(pc.clone());
+            settings.set_containers_of(&dir, pc.clone());
             settings.save()?;
             println!(
                 "Project containers are {} for {}.",
@@ -1019,13 +1117,17 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 dir.display()
             );
             if running {
-                crate::sandbox::configure_agents(&pc, &settings.plugins, &settings.accounts)?;
+                crate::sandbox::configure_agents(
+                    &settings.with_containers(&running_projects(settings)),
+                    &settings.plugins,
+                    &settings.accounts,
+                )?;
                 println!("Updated the agents in the running sandbox (start a new agent session).");
             }
         }
         ContainersCmd::Strict { off } => {
             pc.strict = !off;
-            settings.set_containers(pc.clone());
+            settings.set_containers_of(&dir, pc.clone());
             settings.save()?;
             println!(
                 "{}",
@@ -1038,7 +1140,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
         }
         ContainersCmd::Profiles { names } => {
             pc.profiles = names;
-            settings.set_containers(pc.clone());
+            settings.set_containers_of(&dir, pc.clone());
             settings.save()?;
             let r = crate::compose::report(&dir, &pc)?;
             println!(
@@ -1064,7 +1166,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
             if !deny {
                 pc.exec_services.push(service.clone());
             }
-            settings.set_containers(pc);
+            settings.set_containers_of(&dir, pc);
             settings.save()?;
             println!(
                 "The agent {} run commands in `{service}`.",
@@ -1113,7 +1215,7 @@ fn containers(action: ContainersCmd, settings: &mut Settings) -> Result<()> {
                 }
                 crate::compose::save_approved(&dir, &r.config)?;
                 pc.approved = Some(r.hash.clone());
-                settings.set_containers(pc.clone());
+                settings.set_containers_of(&dir, pc.clone());
                 settings.save()?;
                 println!(
                     "Approved: the agent can start and rebuild the stack with this configuration."
@@ -1305,7 +1407,7 @@ pub fn plugins(action: PluginsCmd) -> Result<()> {
         settings.save()?;
         if crate::sandbox::status(&settings.image_spec()) == crate::sandbox::Status::Running {
             crate::sandbox::configure_agents(
-                &settings.containers(),
+                &settings.with_containers(&running_projects(&settings)),
                 &settings.plugins,
                 &settings.accounts,
             )?;

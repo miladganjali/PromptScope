@@ -7,6 +7,7 @@
 //! the one compose project of the project folder, never on Docker in general; `compose.rs`
 //! checks and approves what `up` and `build` run.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::compose::{self, Config, Project, ProjectContainers};
+use crate::projects::{self, SandboxProject};
 use crate::proxy::{EventSink, ProxyEvent};
 
 /// The address agents in the sandbox use.
@@ -41,7 +43,7 @@ Programs on the user's computer: host_programs lists the programs the user allow
 npx, cypress or blender) and the ports you may open there. run_on_host runs one in the project folder on the \
 user's computer: use it instead of running those programs here, because the user's computer has the real \
 tools, browsers and links, and is faster. Pass the program and its arguments separately; there is no shell, \
-so no pipes or &&. Paths under /workspace are mapped to the project folder. For something that keeps \
+so no pipes or &&. Paths under the project's folder here are mapped to its folder there. For something that keeps \
 running (a dev server, a watcher) pass background: true, then read its output with host_output (it can wait \
 for a line such as `Local:`) and stop it with host_stop. A server on the user's computer is reached from \
 this sandbox at http://host.docker.internal:<port>: the ports your background runs listen on open by \
@@ -50,26 +52,97 @@ themselves while they run (host_output shows them), and host_programs lists any 
 user's computer (names such as example.com) that you may open by their name.
 
 Calls that take longer than about 40 seconds go on in the background: then call job_status to see how they \
-ended, and never start them again meanwhile. A run may need the user's approval in PromptScope: if a call \
+ended, and never start them again meanwhile. \
+When several projects are open in this sandbox, tools take a `project`: name the one you work in, and only \
+that one. A run may need the user's approval in PromptScope: if a call \
 says it is waiting, ask the user to answer it, then call job_status.";
 
-/// Where the server finds the project and its current settings (read on every call, so a
-/// change in PromptScope applies at once).
+/// Where the server finds the sandbox's projects and their current settings (read on every
+/// call, so a change in PromptScope applies at once).
 #[derive(Clone)]
 pub struct Setup {
-    pub project_dir: PathBuf,
-    pub load: Arc<dyn Fn() -> ProjectContainers + Send + Sync>,
+    pub projects: Vec<SandboxProject>,
+    pub load: LoadSettings,
+}
+
+/// The settings of the project in a folder.
+pub type LoadSettings = Arc<dyn Fn(&Path) -> ProjectContainers + Send + Sync>;
+
+impl Setup {
+    fn all(&self) -> impl Iterator<Item = ProjectContainers> + '_ {
+        self.projects.iter().map(|p| (self.load)(&p.dir))
+    }
+
+    /// What the one Chrome on the user's computer may open: the sites of every project that
+    /// has it turned on.
+    pub fn browser(&self) -> ProjectContainers {
+        let mut sum = ProjectContainers::default();
+        for pc in self.all().filter(crate::browser::offered) {
+            sum.browser = true;
+            for s in pc.host_sites {
+                if !sum.host_sites.contains(&s) {
+                    sum.host_sites.push(s);
+                }
+            }
+        }
+        sum
+    }
+
+    /// The projects whose site a page is, for messages about it.
+    pub fn projects_of_page(&self, url: &str) -> Vec<SandboxProject> {
+        let Ok(u) = reqwest::Url::parse(url) else {
+            return vec![];
+        };
+        let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else {
+            return vec![];
+        };
+        self.projects
+            .iter()
+            .filter(|p| {
+                let pc = (self.load)(&p.dir);
+                crate::browser::offered(&pc)
+                    && crate::local::site_listed(&pc.host_sites, host, port)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The project a call is for: the only one, the one it names, or the one its `cwd` is in.
+    /// Never a guess, since each project allows different things.
+    fn pick(&self, args: &Value) -> Result<&SandboxProject, String> {
+        let named = args["project"].as_str().map(str::trim).unwrap_or("");
+        if !named.is_empty() {
+            return projects::find(&self.projects, named).ok_or_else(|| {
+                format!(
+                    "There is no project `{named}` here. Projects: {}.",
+                    projects::list(&self.projects)
+                )
+            });
+        }
+        if let [one] = self.projects.as_slice() {
+            return Ok(one);
+        }
+        args["cwd"]
+            .as_str()
+            .and_then(|c| projects::at_path(&self.projects, c.trim()))
+            .ok_or_else(|| {
+                format!(
+                    "Several projects are open in this sandbox. Say which one you work in with `project`: {}.",
+                    projects::list(&self.projects)
+                )
+            })
+    }
 }
 
 pub struct Server {
     setup: Setup,
     sink: EventSink,
     log_dir: PathBuf,
-    /// The call that changes the stack, while it runs: only one at a time, so a retry
-    /// cannot run `docker compose up` twice at once.
-    running: std::sync::Mutex<Option<Running>>,
-    /// How the last call that went on in the background ended, for `job_status`.
-    finished: std::sync::Mutex<Option<Finished>>,
+    /// By project (its slug): the call that changes the stack, while it runs. Only one at a
+    /// time, so a retry cannot run `docker compose up` twice at once.
+    running: std::sync::Mutex<BTreeMap<String, Running>>,
+    /// By project: how the last call that went on in the background ended, for `job_status`.
+    finished: std::sync::Mutex<BTreeMap<String, Finished>>,
 }
 
 struct Running {
@@ -88,6 +161,11 @@ struct Finished {
 /// MCP clients give up on a call after about a minute, so a call answers within this
 /// time and keeps going in the background if it needs longer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(40);
+
+/// Tools about background runs, which have a number of their own, so they need no project.
+fn needs_no_project(tool: &str) -> bool {
+    matches!(tool, "host_output" | "host_stop")
+}
 
 /// Tools that only read, so they run even while another call changes the stack.
 fn reads_only(tool: &str) -> bool {
@@ -118,6 +196,9 @@ pub struct Call {
     pub at: DateTime<Utc>,
     pub tool: String,
     pub args: String,
+    /// The project folder, when the call is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub ok: bool,
     /// The first line of the result.
     pub result: String,
@@ -167,7 +248,36 @@ pub(crate) fn addressed_to_relay<B>(req: &Request<B>) -> bool {
     }
 }
 
-fn tools() -> Value {
+/// The tools, with a `project` argument when there are several projects to choose from.
+fn tools(projects: &[SandboxProject]) -> Value {
+    let mut list = tool_list();
+    if projects.len() < 2 {
+        return list;
+    }
+    let slugs: Vec<&str> = projects.iter().map(|p| p.slug.as_str()).collect();
+    let project = json!({
+        "type": "string",
+        "enum": slugs,
+        "description": format!("The project you work in, by your current folder: {}", projects::list(projects)),
+    });
+    for t in list.as_array_mut().into_iter().flatten() {
+        let name = t["name"].as_str().unwrap_or("").to_string();
+        if needs_no_project(&name) {
+            continue;
+        }
+        t["inputSchema"]["properties"]["project"] = project.clone();
+        if matches!(name.as_str(), "job_status" | "host_programs") {
+            continue; // without one, they answer for every project
+        }
+        match t["inputSchema"]["required"].as_array_mut() {
+            Some(r) => r.push(json!("project")),
+            None => t["inputSchema"]["required"] = json!(["project"]),
+        }
+    }
+    list
+}
+
+fn tool_list() -> Value {
     let service = json!({"type": "string", "description": "A service name from the compose file"});
     let optional_service =
         json!({"type": "string", "description": "A service name; leave out for all services"});
@@ -208,11 +318,11 @@ fn tools() -> Value {
          "description": "The programs on the user's computer that run_on_host may run, and whether each run needs the user's approval.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "run_on_host",
-         "description": "Run one of the allowed programs on the user's computer (not in this sandbox), in the project folder. No shell: give the program and its arguments separately. Paths under /workspace are mapped to the project folder there.",
+         "description": "Run one of the allowed programs on the user's computer (not in this sandbox), in the project folder. No shell: give the program and its arguments separately. Paths under the project's folder here are mapped to its folder there.",
          "inputSchema": {"type": "object", "properties": {
              "program": {"type": "string", "description": "A name from host_programs, e.g. yarn"},
              "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments, one per item, e.g. [\"run\", \"build\"]"},
-             "cwd": {"type": "string", "description": "A folder in the project to run in (relative, or under /workspace); default the project folder"},
+             "cwd": {"type": "string", "description": "A folder in the project to run in (relative, or its path in this sandbox); default the project folder"},
              "timeout_seconds": {"type": "integer", "description": "Stop it after this long (default 600, at most 3600). Not for background runs"},
              "background": {"type": "boolean", "description": "Keep it running after the call (a dev server, a watcher): returns a job number for host_output and host_stop"}},
            "required": ["program"]}},
@@ -246,19 +356,21 @@ impl Server {
             setup,
             sink,
             log_dir,
-            running: std::sync::Mutex::new(None),
-            finished: std::sync::Mutex::new(None),
+            running: Default::default(),
+            finished: Default::default(),
         })
     }
 
     /// Whether the user lets the sandbox open this port on this computer.
     pub fn host_port_allowed(&self, port: u16) -> bool {
-        (self.setup.load)().host_ports.contains(&port)
+        self.setup.all().any(|pc| pc.host_ports.contains(&port))
     }
 
     /// Whether the user lets the sandbox open this local site (`local.rs`).
     pub fn host_site_allowed(&self, host: &str, port: u16) -> bool {
-        crate::local::site_listed(&(self.setup.load)().host_sites, host, port)
+        self.setup
+            .all()
+            .any(|pc| crate::local::site_listed(&pc.host_sites, host, port))
     }
 
     /// Answer one HTTP request.
@@ -338,7 +450,7 @@ impl Server {
                 )
             }
             "ping" => rpc_result(id, json!({})),
-            "tools/list" => rpc_result(id, json!({"tools": tools()})),
+            "tools/list" => rpc_result(id, json!({"tools": tools(&self.setup.projects)})),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("").to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -361,14 +473,24 @@ impl Server {
     /// the background, and `job_status` tells how it ended.
     async fn call_in_time(self: Arc<Self>, name: String, args: Value) -> ToolResult {
         if name == "job_status" {
-            let r = self.job_status();
+            let r = self.job_status(&args);
             self.record(&name, &args, &r);
             return r;
         }
         let exclusive = !reads_only(&name);
+        let project = match self.setup.pick(&args) {
+            Ok(p) => Some(p.clone()),
+            Err(e) if exclusive => {
+                let e = Err(e);
+                self.record(&name, &args, &e);
+                return e;
+            }
+            Err(_) => None, // `call` says so when it needs one
+        };
+        let slug = project.as_ref().map(|p| p.slug.clone()).unwrap_or_default();
         if exclusive {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(r) = running.as_ref() {
+            if let Some(r) = running.get(&slug) {
                 let e = Err(format!(
                     "`{}` is still running (for {}). Only one call that changes the stack runs at a time: wait, then call job_status to see how it ended. Do not start it again.",
                     r.tool,
@@ -378,11 +500,14 @@ impl Server {
                 self.record(&name, &args, &e);
                 return e;
             }
-            *running = Some(Running {
-                tool: name.clone(),
-                args: describe_args(&args),
-                started: std::time::Instant::now(),
-            });
+            running.insert(
+                slug.clone(),
+                Running {
+                    tool: name.clone(),
+                    args: describe_args(&args),
+                    started: std::time::Instant::now(),
+                },
+            );
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let me = self.clone();
@@ -393,19 +518,28 @@ impl Server {
             me.record(&n, &a, &r);
             let _ = tx.send(r.clone());
             if exclusive {
-                *me.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *me.finished.lock().unwrap_or_else(|e| e.into_inner()) = Some(Finished {
-                    tool: n,
-                    args: describe_args(&a),
-                    result: r,
-                    at: std::time::Instant::now(),
-                });
+                me.running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&slug);
+                me.finished
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        slug,
+                        Finished {
+                            tool: n,
+                            args: describe_args(&a),
+                            result: r,
+                            at: std::time::Instant::now(),
+                        },
+                    );
             }
         });
         match tokio::time::timeout(ANSWER_WITHIN, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => Err("the tool crashed".into()),
-            Err(_) if crate::host::waiting() => Ok(format!(
+            Err(_) if project.is_some_and(|p| crate::host::waiting(&p.dir)) => Ok(format!(
                 "`{name}` is waiting for the user's approval in PromptScope. Ask the user to answer it there, then call job_status to see how it ended. Do not start it again."
             )),
             Err(_) => Ok(format!(
@@ -415,13 +549,26 @@ impl Server {
         }
     }
 
+    /// `job_status`: for the project it names, else for every project.
+    fn job_status(&self, args: &Value) -> ToolResult {
+        if args["project"].as_str().is_some() || self.setup.projects.len() < 2 {
+            return self.project_job(&self.setup.pick(args)?.slug);
+        }
+        let mut out = String::new();
+        for p in &self.setup.projects {
+            let text = self.project_job(&p.slug).unwrap_or_else(|e| e);
+            out.push_str(&format!("Project {}: {text}\n", p.slug));
+        }
+        Ok(out)
+    }
+
     /// What runs now, or how the last call that went on in the background ended.
-    fn job_status(&self) -> ToolResult {
+    fn project_job(&self, slug: &str) -> ToolResult {
         if let Some(r) = self
             .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+            .get(slug)
         {
             let args = if r.args.is_empty() {
                 String::new()
@@ -435,7 +582,7 @@ impl Server {
             ));
         }
         let finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
-        match finished.as_ref() {
+        match finished.get(slug) {
             None => Ok("Nothing is running, and nothing ran in the background yet.".into()),
             Some(f) => {
                 let args = if f.args.is_empty() {
@@ -453,21 +600,38 @@ impl Server {
     }
 
     /// Show the call in PromptScope and keep it in the log folder.
-    fn record(&self, tool: &str, args: &Value, result: &ToolResult) {
+    fn record(&self, tool: &str, raw: &Value, result: &ToolResult) {
         let args = if tool == "run_on_host" {
-            command_line(args)
+            command_line(raw)
         } else {
-            describe_args(args)
+            describe_args(raw)
         };
-        record_call(&self.log_dir, &self.sink, tool, args, result);
+        let project = self
+            .setup
+            .pick(raw)
+            .ok()
+            .filter(|_| !needs_no_project(tool));
+        record_call(
+            &self.log_dir,
+            &self.sink,
+            tool,
+            args,
+            project.map(|p| p.dir.as_path()),
+            result,
+        );
     }
 
     /// Run a tool. `Err` is shown to the agent as a failed call.
     pub fn call(&self, name: &str, args: &Value) -> ToolResult {
-        let pc = (self.setup.load)();
         match name {
-            "host_programs" => return Ok(host_programs(&pc)),
-            "run_on_host" => return self.run_on_host(&pc, args),
+            "host_programs" if self.setup.pick(args).is_err() && args["project"].is_null() => {
+                let mut out = String::new();
+                for p in &self.setup.projects {
+                    let list = host_programs(&(self.setup.load)(&p.dir));
+                    out.push_str(&format!("## Project {} ({})\n{list}\n", p.slug, p.path));
+                }
+                return Ok(out + &background_runs());
+            }
             "host_output" => {
                 return match args["job"].as_u64() {
                     None => Ok(crate::host::list_jobs()),
@@ -487,13 +651,20 @@ impl Server {
             }
             _ => {}
         }
+        let at = self.setup.pick(args)?;
+        let dir = &at.dir;
+        let pc = (self.setup.load)(dir);
+        match name {
+            "host_programs" => return Ok(host_programs(&pc) + &background_runs()),
+            "run_on_host" => return self.run_on_host(at, &pc, args),
+            _ => {}
+        }
         if !pc.enabled {
             return Err(
                 "Project containers are turned off in PromptScope (Sandbox → Project containers)."
                     .into(),
             );
         }
-        let dir = &self.setup.project_dir;
         let project = Project::new(dir, &pc).map_err(|e| format!("{e:#}"))?;
         let config = || project.config().map_err(|e| format!("{e:#}"));
         let service_arg = |cfg: &Config, required: bool| -> Result<Option<String>, String> {
@@ -687,7 +858,7 @@ impl Server {
         }
     }
 
-    fn run_on_host(&self, pc: &ProjectContainers, args: &Value) -> ToolResult {
+    fn run_on_host(&self, at: &SandboxProject, pc: &ProjectContainers, args: &Value) -> ToolResult {
         use crate::host::{self, Answer};
         if pc.host_programs.is_empty() {
             return Err("The user allows no programs on their computer for this project. They can add some in PromptScope (Sandbox → Programs on this computer).".into());
@@ -708,8 +879,8 @@ impl Server {
                 .ok_or("`args` must be a list of strings.")?,
             _ => return Err("`args` must be a list of strings, one argument per item.".into()),
         };
-        let dir = &self.setup.project_dir;
-        let run = host::prepare(&pc.host_programs, dir, program, &argv, args["cwd"].as_str())?;
+        let dir = &at.dir;
+        let run = host::prepare(&pc.host_programs, at, program, &argv, args["cwd"].as_str())?;
         if run.needs_approval {
             match host::ask(dir, &run, Duration::from_secs(600)) {
                 None => {
@@ -806,16 +977,16 @@ fn host_programs(pc: &ProjectContainers) -> String {
             crate::local::sites_text(&pc.host_sites)
         ));
     }
-    let jobs = crate::host::list_jobs();
-    if !jobs.starts_with("No ") {
-        out.push_str(&format!(
-            "
-Background runs:
-{jobs}
-"
-        ));
-    }
     out
+}
+
+/// The background runs, for the end of `host_programs`' answer; empty without any.
+fn background_runs() -> String {
+    let jobs = crate::host::list_jobs();
+    if jobs.starts_with("No ") {
+        return String::new();
+    }
+    format!("\nBackground runs:\n{jobs}\n")
 }
 
 fn ports(p: &[u16]) -> String {
@@ -897,6 +1068,7 @@ pub(crate) fn record_call(
     sink: &EventSink,
     tool: &str,
     args: String,
+    project: Option<&Path>,
     result: &ToolResult,
 ) {
     let (ok, text) = match result {
@@ -912,6 +1084,7 @@ pub(crate) fn record_call(
         at: Utc::now(),
         tool: tool.to_string(),
         args,
+        project: project.map(|p| p.display().to_string()),
         ok,
         result: first.chars().take(200).collect(),
     };
@@ -961,8 +1134,8 @@ mod tests {
         let logs = tempfile::tempdir().unwrap();
         let s = Server::new(
             Setup {
-                project_dir: dir,
-                load: Arc::new(move || pc.clone()),
+                projects: vec![SandboxProject::only(dir)],
+                load: Arc::new(move |_| pc.clone()),
             },
             Arc::new(move |ev| e.lock().unwrap().push(ev)),
             logs.path().to_path_buf(),
@@ -1093,6 +1266,159 @@ mod tests {
         );
     }
 
+    /// Two projects: `shop` allows a program, `client` allows nothing.
+    fn two_projects() -> (Arc<Server>, Vec<&'static str>, [tempfile::TempDir; 3]) {
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let (prog, args) = echo_program(false);
+        let shop = dirs[0].path().to_path_buf();
+        let project = |i: usize, slug: &str, path: &str| SandboxProject {
+            dir: dirs[i].path().to_path_buf(),
+            slug: slug.into(),
+            path: path.into(),
+        };
+        let setup = Setup {
+            projects: vec![
+                project(0, "shop", "/workspace"),
+                project(1, "client", "/workspaces/client"),
+            ],
+            load: Arc::new(move |d| {
+                let mut pc = ProjectContainers::default();
+                if d == shop {
+                    pc.host_programs = vec![prog.clone()];
+                    pc.host_ports = vec![5000];
+                }
+                pc.browser = true;
+                pc.host_sites = vec![
+                    if d == shop {
+                        "shop.test"
+                    } else {
+                        "client.test"
+                    }
+                    .into(),
+                ];
+                pc
+            }),
+        };
+        let s = Server::new(setup, Arc::new(|_| {}), dirs[2].path().to_path_buf());
+        (s, args, dirs)
+    }
+
+    #[test]
+    fn with_two_projects_a_call_says_which_and_each_has_its_own_permissions() {
+        let (s, args, dirs) = two_projects();
+        let run = |extra: Value| {
+            let mut a = json!({"program": "shell", "args": args});
+            for (k, v) in extra.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            s.call("run_on_host", &a)
+        };
+        let e = run(json!({})).unwrap_err();
+        assert!(
+            e.contains("Say which one") && e.contains("client (/workspaces/client)"),
+            "{e}"
+        );
+        assert!(run(json!({"project": "shop"})).unwrap().contains("hello"));
+        assert!(run(json!({"cwd": "/workspace"})).unwrap().contains("hello"));
+        // What one project allows, the other does not.
+        for other in [
+            json!({"project": "client"}),
+            json!({"cwd": "/workspaces/client"}),
+        ] {
+            let e = run(other).unwrap_err();
+            assert!(e.contains("allows no programs"), "{e}");
+        }
+        // Naming one project does not open the other's folder.
+        assert!(run(json!({"project": "shop", "cwd": "/workspaces/client"})).is_err());
+        assert!(
+            run(json!({"project": "nope"}))
+                .unwrap_err()
+                .contains("There is no project")
+        );
+        let e = s.call("containers_status", &json!({})).unwrap_err();
+        assert!(e.contains("Say which one"), "{e}");
+        let list = s.call("host_programs", &json!({})).unwrap();
+        assert!(
+            list.contains("## Project shop") && list.contains("## Project client"),
+            "{list}"
+        );
+        assert!(s.host_port_allowed(5000) && !s.host_port_allowed(5001));
+        // The log says which project.
+        rt().block_on(s.clone().call_in_time(
+            "run_on_host".into(),
+            json!({"program": "shell", "args": args, "project": "shop"}),
+        ))
+        .unwrap();
+        let calls = list_calls(dirs[2].path());
+        assert_eq!(calls[0].project, Some(dirs[0].path().display().to_string()));
+    }
+
+    #[test]
+    fn a_long_call_in_one_project_does_not_hold_up_the_other() {
+        let (s, args, _dirs) = two_projects();
+        s.running.lock().unwrap().insert(
+            "client".into(),
+            Running {
+                tool: "up".into(),
+                args: String::new(),
+                started: std::time::Instant::now(),
+            },
+        );
+        let rt = rt();
+        let call = |project: &str| {
+            let a = json!({"program": "shell", "args": args, "project": project});
+            rt.block_on(s.clone().call_in_time("run_on_host".into(), a))
+        };
+        assert!(call("shop").unwrap().contains("hello"));
+        assert!(call("client").unwrap_err().contains("still running"));
+        let all = s.job_status(&json!({})).unwrap();
+        assert!(
+            all.contains("Project shop: `run_on_host`") && all.contains("Project client: `up`"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn tools_ask_for_the_project_only_when_there_are_several() {
+        let (s, _, _dirs) = two_projects();
+        let find = |list: &Value, name: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap()["inputSchema"]
+                .clone()
+        };
+        let two = tools(&s.setup.projects);
+        assert_eq!(find(&two, "up")["required"], json!(["project"]));
+        assert_eq!(
+            find(&two, "exec")["required"],
+            json!(["service", "command", "project"])
+        );
+        assert_eq!(
+            find(&two, "up")["properties"]["project"]["enum"],
+            json!(["shop", "client"])
+        );
+        assert!(find(&two, "host_output")["properties"]["project"].is_null());
+        assert_eq!(tools(&s.setup.projects[..1]), tool_list());
+    }
+
+    #[test]
+    fn a_page_belongs_to_the_project_that_lists_its_site() {
+        let (s, _, _dirs) = two_projects();
+        assert_eq!(s.setup.browser().host_sites, ["shop.test", "client.test"]);
+        let of = |url: &str| -> Vec<String> {
+            s.setup
+                .projects_of_page(url)
+                .into_iter()
+                .map(|p| p.slug)
+                .collect()
+        };
+        assert_eq!(of("https://client.test/cart?x=1"), ["client"]);
+        assert_eq!(of("http://shop.test/"), ["shop"]);
+        assert!(of("https://example.org/").is_empty() && of("about:blank").is_empty());
+    }
+
     #[test]
     fn a_denied_host_run_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -1141,11 +1467,15 @@ mod tests {
     #[test]
     fn one_change_at_a_time_and_job_status_reports() {
         let (s, _, _) = server(ProjectContainers::default(), PathBuf::from("."));
-        *s.running.lock().unwrap() = Some(Running {
-            tool: "up".into(),
-            args: String::new(),
-            started: std::time::Instant::now(),
-        });
+        let slug = s.setup.projects[0].slug.clone();
+        s.running.lock().unwrap().insert(
+            slug.clone(),
+            Running {
+                tool: "up".into(),
+                args: String::new(),
+                started: std::time::Instant::now(),
+            },
+        );
         let rt = rt();
         let e = rt
             .block_on(s.clone().call_in_time("up".into(), json!({})))
@@ -1160,15 +1490,22 @@ mod tests {
                 .call_in_time("containers_status".into(), json!({})),
         );
         assert!(r.unwrap_err().contains("turned off"));
-        assert!(s.job_status().unwrap().contains("`up` is still running"));
-        *s.running.lock().unwrap() = None;
-        *s.finished.lock().unwrap() = Some(Finished {
-            tool: "up".into(),
-            args: String::new(),
-            result: Ok("Started the stack.".into()),
-            at: std::time::Instant::now(),
-        });
-        let t = s.job_status().unwrap();
+        assert!(
+            s.job_status(&json!({}))
+                .unwrap()
+                .contains("`up` is still running")
+        );
+        s.running.lock().unwrap().clear();
+        s.finished.lock().unwrap().insert(
+            slug,
+            Finished {
+                tool: "up".into(),
+                args: String::new(),
+                result: Ok("Started the stack.".into()),
+                at: std::time::Instant::now(),
+            },
+        );
+        let t = s.job_status(&json!({})).unwrap();
         assert!(
             t.contains("`up` finished") && t.contains("Started the stack."),
             "{t}"
