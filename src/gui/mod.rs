@@ -4,6 +4,7 @@
 mod accounts_ui;
 mod chart_ui;
 mod containers_ui;
+mod help_ui;
 mod host_ui;
 mod plugins_ui;
 mod sandbox_ui;
@@ -156,6 +157,7 @@ struct App {
     icon: Option<egui::TextureHandle>,
     sandbox: sandbox_ui::SandboxState,
     show_settings: bool,
+    show_about: bool,
     /// Open the Prices section the next time the Settings window opens.
     show_prices: bool,
     tab: Tab,
@@ -198,6 +200,7 @@ impl App {
             message: None,
             sandbox: Default::default(),
             show_settings: false,
+            show_about: false,
             show_prices: false,
             tab: Tab::Requests,
             usage: Default::default(),
@@ -274,6 +277,7 @@ impl App {
                 {
                     self.show_settings = !self.show_settings;
                 }
+                self.help_menu(ui);
                 ui.add_space(10.0);
                 // One status for everything that runs.
                 let mut any = false;
@@ -1353,6 +1357,7 @@ impl eframe::App for App {
             });
         let ctx = ui.ctx().clone();
         self.settings_window(&ctx);
+        self.about_window(&ctx);
         self.host_approval_window(&ctx);
     }
 }

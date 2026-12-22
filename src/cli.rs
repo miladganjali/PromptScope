@@ -148,6 +148,9 @@ pub enum SandboxCmd {
         #[arg(long)]
         mic: bool,
     },
+    /// Update the CLI agents in the running sandbox (Claude Code, Codex, Gemini, Copilot,
+    /// OpenCode). The new versions are kept when it stops.
+    Update,
     /// Stop the sandbox.
     Stop,
     /// Open a shell in the running sandbox, in this terminal.
@@ -796,6 +799,10 @@ pub fn sandbox(action: SandboxCmd) -> Result<()> {
             let proxy = sb::company_proxy(&settings, &process_env());
             sb::build(&spec, proxy.as_deref(), local, |line| println!("{line}"))?;
             println!("\nBuilt {}.", sb::image_tag(&spec));
+        }
+        SandboxCmd::Update => {
+            sb::update_agents(|line| println!("{line}"))?;
+            println!("\nAgents updated. Close and reopen agent terminals to use the new versions.");
         }
         SandboxCmd::Stop => {
             sb::stop()?;

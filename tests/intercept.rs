@@ -281,3 +281,22 @@ async fn tags_sandbox_calls_with_the_relay_account_header() {
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].account.as_deref(), Some("work"));
 }
+
+/// `/@name` at the start of a path is an account only in the base URL of an agent on this
+/// computer. Here it is the site's own path: npm's `/@openai/codex/…`, say.
+#[tokio::test]
+async fn passes_paths_that_start_with_an_at_sign_unchanged() {
+    let app = Router::new().fallback(|req: Request| async move { req.uri().to_string() });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _) = start_intercept(dir.path()).await;
+    let path = "/@openai/codex/-/codex-1.0.0.tgz?x=1";
+    let res = client(&format!("http://{PROXY_USER}:tok123@{}", h.addr), None)
+        .get(format!("http://127.0.0.1:{port}{path}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), path);
+}

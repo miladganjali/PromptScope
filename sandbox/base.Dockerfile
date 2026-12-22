@@ -31,8 +31,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 # Open-source CLI agents.
 RUN npm install -g --no-fund --no-audit @openai/codex @google/gemini-cli opencode-ai \
     && npm cache clean --force
-RUN PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin pipx install mistral-vibe \
-    || echo "mistral-vibe could not be installed; skipping"
+# Mistral Vibe needs a newer Python than Debian's, so uv puts one in /opt/python, next to
+# the system's. Only pipx uses it (PIPX_DEFAULT_PYTHON, also in agent.env for updates).
+RUN python3 -m venv /tmp/uv \
+    && /tmp/uv/bin/pip install --no-cache-dir uv \
+    && /tmp/uv/bin/uv python install --no-bin --no-cache --install-dir /opt/python 3.14 \
+    && ln -s /opt/python/cpython-3.14-* /opt/python/3.14 \
+    && PIPX_DEFAULT_PYTHON=/opt/python/3.14/bin/python3 PIPX_HOME=/opt/pipx \
+       PIPX_BIN_DIR=/usr/local/bin pipx install mistral-vibe --pip-args=--no-cache-dir \
+    && rm -rf /tmp/uv /opt/python/.lock /opt/python/.temp
 
 # The user that runs the desktop and the agents (no sudo), and the user that owns the
 # proxy token and is the only one allowed to reach the host.
@@ -57,6 +64,7 @@ REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 CODEX_CA_CERTIFICATE=/etc/promptscope/ca.pem
 PIP_CERT=/etc/ssl/certs/ca-certificates.crt
+PIPX_DEFAULT_PYTHON=/opt/python/3.14/bin/python3
 LANG=C.UTF-8
 LC_ALL=C.UTF-8
 DONT_PROMPT_WSL_INSTALL=1
@@ -187,6 +195,12 @@ unset PS_TOKEN
 # First-run files in the agent's home (the home is a volume that keeps sign-ins).
 runuser -u agent -- bash -s <<'SETUP'
 set -e
+# A Vibe in the home (from an update) comes before the image's. Remove one that cannot run:
+# an install that was cut short, or one whose Python is no longer in the image.
+vibe=~/.local/pipx/venvs/mistral-vibe
+if [ -e "$vibe" ] && ! { [ -x "$vibe/bin/vibe" ] && "$vibe/bin/python" -c '' 2>/dev/null; }; then
+  rm -rf "$vibe"
+fi
 mkdir -p ~/.pki/nssdb ~/.config/Code/User ~/Desktop
 if command -v certutil >/dev/null; then
   [ -f ~/.pki/nssdb/cert9.db ] || certutil -d sql:$HOME/.pki/nssdb -N --empty-password
@@ -216,7 +230,8 @@ runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/usr/bin:/bin \
       && exec python3 /usr/local/lib/promptscope-mic.py >/tmp/promptscope-mic.log 2>&1
   ' &
 
-# Anything the build could not download is installed on first start, through PromptScope.
+# VS Code extensions the build could not download are installed on first start, through
+# PromptScope.
 runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin \
   $(cat /etc/promptscope/agent.env | xargs) bash -c '
     log=~/.cache/promptscope-first-start.log; mkdir -p ~/.cache
@@ -226,7 +241,6 @@ runuser -u agent -- env -i HOME=/home/agent USER=agent PATH=/home/agent/.local/b
         ls /opt/vscode-ext | grep -qi "^${ext}-" || code --install-extension "$ext" >>"$log" 2>&1
       done
     fi
-    command -v vibe >/dev/null || pipx install mistral-vibe >>"$log" 2>&1
   ' &
 
 # Terminal image: only an X server nobody sees, for the clipboard. Work happens through
