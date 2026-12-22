@@ -1805,7 +1805,9 @@ pub fn desktop_link(port: u16) -> Result<String> {
 
 /// A shell in the sandbox for a terminal window on the host, in the project's folder and
 /// tagged with it: in tmux so Ctrl+V pastes text from the sandbox's clipboard (see
-/// `promptscope-shell` in base.Dockerfile).
+/// `promptscope-shell` in base.Dockerfile). It works pasted into any shell: the folder has
+/// two slashes because Git Bash turns `/workspace` into a Windows path, and Linux reads
+/// `//workspace` as `/workspace`.
 pub fn shell_command(project: &SandboxProject, account: Option<&str>) -> String {
     // A slug is a-z, 0-9 and -, so it needs no quoting.
     let account = account
@@ -1813,7 +1815,7 @@ pub fn shell_command(project: &SandboxProject, account: Option<&str>) -> String 
         .map(|a| format!("-e PROMPTSCOPE_ACCOUNT={a} "))
         .unwrap_or_default();
     format!(
-        "docker exec -it -u agent -e DISPLAY=:1 {account}-e PROMPTSCOPE_PROJECT={} -w {} {CONTAINER} promptscope-shell",
+        "docker exec -it -u agent -e DISPLAY=:1 {account}-e PROMPTSCOPE_PROJECT={} -w /{} {CONTAINER} promptscope-shell",
         project.slug, project.path
     )
 }
@@ -2087,7 +2089,7 @@ mod tests {
         };
         let cmd = shell_command(&p, None);
         assert!(
-            cmd.contains(" -e PROMPTSCOPE_PROJECT=client -w /workspaces/client ")
+            cmd.contains(" -e PROMPTSCOPE_PROJECT=client -w //workspaces/client ")
                 && cmd.ends_with(" promptscope-shell"),
             "{cmd}"
         );

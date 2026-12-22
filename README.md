@@ -64,7 +64,7 @@ Run `promptscope` with no arguments, or double-click it.
 You can work on several projects at the same time, each in its own tab under the header.
 
 - **+ Add project** opens another folder. It starts with the account and agent of the tab you add it from; what you change afterwards (account, agent, sandbox or this computer, containers, programs) is that project's own. **✕** closes a tab and keeps its files, settings and chats.
-- **In the sandbox**, all open projects are in **one** sandbox, with one Start and Stop. **Open terminal** opens in the project of the tab. The first project is at `/workspace`, others at `/workspaces/<name>`, and a project keeps its place, so `claude --continue` finds its chat again.
+- **In the sandbox**, all open projects are in **one** sandbox, with one Start and Stop. **Open terminal** opens in the project of the tab. The first project is at `/workspace`, others at `/workspaces/<name>`, and a project keeps its place, so `claude --continue` finds its chat again. **Copy command** next to it copies the same command, to paste into a terminal PromptScope doesn't open itself, such as the one in your editor.
 - **Open the projects before you press Start.** Docker can't add a folder to a running container, so adding one later needs a restart of the sandbox, which closes the terminals in it. PromptScope asks first and never restarts by itself.
 - **Agents in the sandbox can read and change every project in it**, and reach the ports and sites you allowed for any of them. The programs and containers you allow stay per project. Close the tabs of projects that must not see each other, and restart the sandbox.
 - **On this computer**, each project has its own logger and port (8787, 8788, …), so several can run at once.
