@@ -729,6 +729,58 @@ impl App {
         }
     }
 
+    /// The command that opens a terminal in the sandbox for this project and its account.
+    fn sandbox_terminal_command(&self, project: &crate::projects::SandboxProject) -> String {
+        let account = self.settings.current_account().map(|a| a.slug.clone());
+        if account.is_some() {
+            // Make the account's folders and give the agents in them the tools.
+            let _ = sb::configure_agents(
+                &self.settings.with_containers(self.sandbox.projects()),
+                &self.settings.plugins,
+                &self.settings.accounts,
+            );
+        }
+        sb::shell_command(project, account.as_deref())
+    }
+
+    /// Copies what "Open terminal" runs, for a terminal PromptScope cannot open itself.
+    /// Without a project the button is disabled and `not_ready` says why.
+    fn copy_command_button(
+        &self,
+        ui: &mut egui::Ui,
+        project: Option<&crate::projects::SandboxProject>,
+        not_ready: &str,
+        w: f32,
+    ) {
+        // "Copied" on the button for a moment after a click.
+        let copied_id = egui::Id::unique("terminal-command-copied");
+        let now = ui.input(|i| i.time);
+        let copied_for = ui
+            .data(|d| d.get_temp::<f64>(copied_id))
+            .map(|at| now - at)
+            .filter(|s| *s < 2.0);
+        if let Some(s) = copied_for {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(2.0 - s));
+        }
+        let copy = theme::secondary_button(if copied_for.is_some() {
+            "Copied"
+        } else {
+            "Copy command"
+        });
+        let copy = ui
+            .add_enabled(project.is_some(), copy.min_size(egui::vec2(w, theme::BUTTON_H)))
+            .on_disabled_hover_text(not_ready)
+            .on_hover_text("Copy the command that opens this terminal, to paste into any other terminal on this computer.");
+        if copy.clicked()
+            && let Some(project) = project
+        {
+            let command = self.sandbox_terminal_command(project);
+            ui.ctx().copy_text(command);
+            ui.data_mut(|d| d.insert_temp(copied_id, now));
+        }
+    }
+
     /// While it runs: open it, sign-in, clipboard.
     fn sandbox_work_ui(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
@@ -738,13 +790,16 @@ impl App {
         self.account_picker(ui, "sandbox", true);
         self.terminal_picker(ui);
         ui.add_space(4.0);
+        let desktop = kind == sb::SandboxKind::Desktop;
+        let shown = self.shown_in_sandbox().cloned();
+        let ready = !busy && shown.is_some();
+        let not_ready = if busy {
+            "Wait until the sandbox is ready"
+        } else {
+            "This project is not in the running sandbox"
+        };
         ui.horizontal(|ui| {
-            let desktop = kind == sb::SandboxKind::Desktop;
-            let w = if desktop {
-                (ui.available_width() - 8.0) / 2.0
-            } else {
-                ui.available_width()
-            };
+            let w = (ui.available_width() - 8.0) / 2.0;
             if desktop
                 && ui
                     .add_enabled(
@@ -763,45 +818,36 @@ impl App {
             } else {
                 primary_button(&p, "Open terminal")
             };
-            let shown = self.shown_in_sandbox().cloned();
             let r = ui
-                .add_enabled(
-                    !busy && shown.is_some(),
-                    terminal.min_size(egui::vec2(w, theme::BUTTON_H)),
-                )
-                .on_disabled_hover_text(if busy {
-                    "Wait until the sandbox is ready"
-                } else {
-                    "This project is not in the running sandbox"
-                })
+                .add_enabled(ready, terminal.min_size(egui::vec2(w, theme::BUTTON_H)))
+                .on_disabled_hover_text(not_ready)
                 .on_hover_text(format!(
                     "A shell inside the sandbox, in {}: run claude, codex, gemini, copilot or opencode there",
                     shown.as_ref().map_or("the project", |p| p.path.as_str())
                 ));
             if r.clicked()
-                && let Some(project) = shown
+                && let Some(project) = &shown
             {
                 let dir = std::env::temp_dir();
-                let account = self.settings.current_account().map(|a| a.slug.clone());
-                if account.is_some() {
-                    // Make the account's folders and give the agents in them the tools.
-                    let _ = sb::configure_agents(
-                        &self.settings.with_containers(self.sandbox.projects()),
-                        &self.settings.plugins,
-                        &self.settings.accounts,
-                    );
-                }
                 self.sandbox.message = match launch_agent(
                     &dir,
                     &[],
-                    Some(&sb::shell_command(&project, account.as_deref())),
+                    Some(&self.sandbox_terminal_command(project)),
                     self.settings.terminal.as_deref(),
                 ) {
                     Ok(_) => None,
                     Err(e) => Some((true, format!("{e:#}"))),
                 };
             }
+            if !desktop {
+                self.copy_command_button(ui, shown.as_ref().filter(|_| ready), not_ready, w);
+            }
         });
+        // Three buttons do not fit in one row.
+        if desktop {
+            let w = ui.available_width();
+            self.copy_command_button(ui, shown.as_ref().filter(|_| ready), not_ready, w);
+        }
         ui.add_space(4.0);
         ui.label(RichText::new("Clipboard").small().strong().color(p.muted));
         ui.horizontal(|ui| {
