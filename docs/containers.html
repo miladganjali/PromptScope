@@ -116,11 +116,11 @@ promptscope sandbox containers off</pre></div>
             <tr><td><code>build</code></td><td>Rebuild a service's image and recreate its container</td><td>approval</td></tr>
             <tr><td><code>down</code></td><td>Remove the containers and networks. Volumes, and so your data, are kept.</td><td>nothing</td></tr>
             <tr><td><code>exec</code></td><td>Run a shell command inside a service's container (at most an hour)</td><td>That service ticked under <strong>Commands</strong></td></tr>
-            <tr><td><code>job_status</code></td><td>Whether a long call still runs, or how it ended</td><td>nothing</td></tr>
+            <tr><td><code>job_status</code></td><td>Waits for a long call to end (up to 40 seconds) and says how it ended, or that it still runs</td><td>nothing</td></tr>
           </tbody>
         </table>
       </div>
-      <p>An agent gives up on a call after about a minute, so a call that takes longer, like pulling images, building or a long test run, answers after 40 seconds and goes on in the background. The agent then asks <code>job_status</code> how it ended. Only one call that changes the stack runs at a time, so a retry can't start a second <code>docker compose up</code> next to the first. Status and logs still work meanwhile.</p>
+      <p>An agent gives up on a call after about a minute, so a call that takes longer, like pulling images, building or a long test run, answers after 40 seconds and goes on in the background. The agent then asks <code>job_status</code> how it ended, which waits up to 40 seconds for it to end. Only one call that changes the stack runs at a time, so a retry can't start a second <code>docker compose up</code> next to the first. Status and logs still work meanwhile.</p>
       <p>The agent only gives service names, never Docker options. Results are cut to their last 16,000 characters, so long builds don't fill the model's context.</p>
 
       <h2 id="approval">Approval<a class="anchor" href="#approval" aria-label="Link to Approval">#</a></h2>
