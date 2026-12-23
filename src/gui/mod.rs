@@ -282,6 +282,7 @@ impl App {
                     .strong()
                     .color(p.strong),
             );
+            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(p.muted));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dark = self.settings.dark;

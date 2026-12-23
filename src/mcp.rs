@@ -51,8 +51,8 @@ themselves while they run (host_output shows them), and host_programs lists any 
 `localhost` here is this sandbox, not the user's computer. host_programs also lists the sites on the \
 user's computer (names such as example.com) that you may open by their name.
 
-Calls that take longer than about 40 seconds go on in the background: then call job_status to see how they \
-ended, and never start them again meanwhile. \
+Calls that take longer than about 40 seconds go on in the background: then call job_status, which waits for \
+them to end, and never start them again meanwhile. \
 When several projects are open in this sandbox, tools take a `project`: name the one you work in, and only \
 that one. A run may need the user's approval in PromptScope: if a call \
 says it is waiting, ask the user to answer it, then call job_status.";
@@ -161,6 +161,9 @@ struct Finished {
 /// MCP clients give up on a call after about a minute, so a call answers within this
 /// time and keeps going in the background if it needs longer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(40);
+/// How long `job_status` waits for a running call to end, so agents need not ask again and
+/// again: every question makes the model read its whole conversation once more.
+const JOB_WAIT: Duration = Duration::from_secs(40);
 
 /// Tools about background runs, which have a number of their own, so they need no project.
 fn needs_no_project(tool: &str) -> bool {
@@ -312,7 +315,7 @@ fn tool_list() -> Value {
          "description": "Stop and remove the stack's containers and networks. Volumes (data) are kept.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "job_status",
-         "description": "How the last long call ended (up, build, exec…), or that it is still running. Calls that take longer than about 40 seconds go on in the background.",
+         "description": "How the last long call ended (up, build, exec…), or that it is still running. It waits up to 40 seconds for the call to end, so do not sleep or check other tools first. Calls that take longer than about 40 seconds go on in the background.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "host_programs",
          "description": "The programs on the user's computer that run_on_host may run, and whether each run needs the user's approval.",
@@ -473,6 +476,7 @@ impl Server {
     /// the background, and `job_status` tells how it ended.
     async fn call_in_time(self: Arc<Self>, name: String, args: Value) -> ToolResult {
         if name == "job_status" {
+            self.wait_for_job(&args, JOB_WAIT).await;
             let r = self.job_status(&args);
             self.record(&name, &args, &r);
             return r;
@@ -518,15 +522,12 @@ impl Server {
             me.record(&n, &a, &r);
             let _ = tx.send(r.clone());
             if exclusive {
-                me.running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&slug);
+                // The result first: `job_status` looks for it as soon as nothing runs.
                 me.finished
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(
-                        slug,
+                        slug.clone(),
                         Finished {
                             tool: n,
                             args: describe_args(&a),
@@ -534,6 +535,10 @@ impl Server {
                             at: std::time::Instant::now(),
                         },
                     );
+                me.running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&slug);
             }
         });
         match tokio::time::timeout(ANSWER_WITHIN, rx).await {
@@ -543,9 +548,27 @@ impl Server {
                 "`{name}` is waiting for the user's approval in PromptScope. Ask the user to answer it there, then call job_status to see how it ended. Do not start it again."
             )),
             Err(_) => Ok(format!(
-                "`{name}` is still running ({} seconds so far; pulling images or building can take minutes). It goes on in the background. Call job_status in a minute to see how it ended. Do not start it again.",
+                "`{name}` is still running ({} seconds so far; pulling images or building can take minutes). It goes on in the background. Call job_status, which waits for it to end. Do not start it again.",
                 ANSWER_WITHIN.as_secs()
             )),
+        }
+    }
+
+    /// Wait until the project's running call ends, at most `limit`. Without a project to
+    /// wait for (several are open and none is named) it does not wait.
+    async fn wait_for_job(&self, args: &Value, limit: Duration) {
+        let Ok(project) = self.setup.pick(args) else {
+            return;
+        };
+        let end = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < end
+            && self
+                .running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&project.slug)
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -576,7 +599,7 @@ impl Server {
                 format!(" ({})", r.args)
             };
             return Ok(format!(
-                "`{}`{args} is still running, for {} now. Check again in a minute.",
+                "`{}`{args} is still running, for {} now. Call job_status again to keep waiting.",
                 r.tool,
                 ago(r.started)
             ));
@@ -1510,6 +1533,43 @@ mod tests {
             t.contains("`up` finished") && t.contains("Started the stack."),
             "{t}"
         );
+    }
+
+    #[test]
+    fn job_status_waits_for_the_running_call() {
+        let (s, _, _) = server(ProjectContainers::default(), PathBuf::from("."));
+        let slug = s.setup.projects[0].slug.clone();
+        s.running.lock().unwrap().insert(
+            slug.clone(),
+            Running {
+                tool: "up".into(),
+                args: String::new(),
+                started: std::time::Instant::now(),
+            },
+        );
+        let rt = rt();
+        // It gives up at the limit while the call still runs.
+        rt.block_on(s.wait_for_job(&json!({}), Duration::from_millis(50)));
+        assert!(s.job_status(&json!({})).unwrap().contains("still running"));
+        let me = s.clone();
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            me.finished.lock().unwrap().insert(
+                slug.clone(),
+                Finished {
+                    tool: "up".into(),
+                    args: String::new(),
+                    result: Ok("Started the stack.".into()),
+                    at: std::time::Instant::now(),
+                },
+            );
+            me.running.lock().unwrap().remove(&slug);
+        });
+        let t = rt
+            .block_on(s.clone().call_in_time("job_status".into(), json!({})))
+            .unwrap();
+        ends.join().unwrap();
+        assert!(t.contains("Started the stack."), "{t}");
     }
 
     #[test]
