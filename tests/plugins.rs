@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 /// Answers MCP over stdio. `initialize` says how many times it was asked, so the test sees
 /// that the bridge asks once. `ask_user` asks the client for its roots first, which
-/// PromptScope refuses; `crash` makes it exit.
+/// PromptScope refuses; `crash` makes it exit; `helper` starts a process of its own and tells the
+/// port it listens on.
 const FAKE_SERVER: &str = r#"
 import json, sys
 inits = 0
@@ -34,7 +35,12 @@ for line in sys.stdin:
         name, args = m["params"]["name"], m["params"].get("arguments", {})
         if name == "crash":
             sys.exit(1)
-        if name == "ask_user":
+        if name == "helper":
+            code = "import socket,time; s=socket.create_server(('127.0.0.1',0)); print(s.getsockname()[1],flush=True); time.sleep(60)"
+            import subprocess
+            p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            text = p.stdout.readline().decode().strip()
+        elif name == "ask_user":
             send({"jsonrpc": "2.0", "id": "s1", "method": "roots/list"})
             reply = json.loads(sys.stdin.readline())
             text = reply.get("error", {}).get("message", "no error")
@@ -254,6 +260,13 @@ async fn agents_use_a_plugin_server_on_this_computer() {
     let v = a.call(10, "echo", json!({"text": "again"})).await;
     assert_eq!(text(&v), "echo again token=s3cret");
 
+    // What the server started (as npx starts Node, and that Chrome) ends with it.
+    let port: u16 = text(&a.call(11, "helper", json!({})).await)
+        .parse()
+        .unwrap();
+    let helper_runs = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+    assert!(helper_runs());
+
     // Turned off in PromptScope: the agent is told why, with no tools.
     entries.lock().unwrap()[0].enabled = false;
     let (_, v) = a
@@ -263,7 +276,12 @@ async fn agents_use_a_plugin_server_on_this_computer() {
         )
         .await;
     assert_eq!(v["result"]["tools"], json!([]));
-    let v = a.call(11, "echo", json!({})).await;
+    let since = std::time::Instant::now();
+    while helper_runs() && since.elapsed().as_secs() < 10 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!helper_runs(), "the server's helper still runs");
+    let v = a.call(12, "echo", json!({})).await;
     assert_eq!(v["result"]["isError"], true);
     assert!(text(&v).contains("turned off"), "{v}");
 

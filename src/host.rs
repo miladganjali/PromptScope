@@ -11,11 +11,12 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::compose::HostProgram;
+use crate::group::{Group, Limits};
 use crate::projects::SandboxProject;
 
 /// A run, checked and ready, with what the approval shows.
@@ -205,8 +206,11 @@ fn preview(program: &str, args: &[String], folder: &Path) -> (Vec<String>, Optio
     (lines, Some(hashed))
 }
 
-/// Run it, killing the program and everything it started after `timeout`. Returns
-/// whether it succeeded and the end of its output.
+/// The runs agents wait for now, so `stop_all` can end them too.
+static WAITED: Mutex<Vec<Weak<Group>>> = Mutex::new(vec![]);
+
+/// Run it, killing it after `timeout`. Whatever it started ends with it. Returns whether it
+/// succeeded and the end of its output.
 pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
     let mut cmd = Command::new(&p.exe);
     cmd.args(&p.args)
@@ -228,6 +232,12 @@ pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", p.exe.display()))?;
+    let group = Arc::new(Group::of_child(&child, Some(Limits::for_run())));
+    {
+        let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+        waited.retain(|g| g.strong_count() > 0);
+        waited.push(Arc::downgrade(&group));
+    }
     let read = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = vec![];
@@ -254,19 +264,27 @@ pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) if start.elapsed() >= timeout => {
-                kill_tree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(format!("{e}")),
         }
     };
-    let text = crate::compose::cap_output(
+    let limit = group.limit_reached();
+    // Also after it ended by itself: what it left running would go on unseen, and would keep
+    // the output open.
+    group.kill();
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let mut text = crate::compose::cap_output(
         &out.join().unwrap_or_default(),
         &err.join().unwrap_or_default(),
     );
+    if let Some(why) = limit.filter(|_| !status.is_some_and(|s| s.success())) {
+        text.push_str(&format!("\n(PromptScope: {why})"));
+    }
     Ok(match status {
         Some(s) => (s.success(), text),
         None => (
@@ -284,6 +302,7 @@ struct Job {
     command: String,
     log: PathBuf,
     child: std::process::Child,
+    group: Group,
     started: Instant,
     /// How it ended, once it has.
     ended: Option<String>,
@@ -324,13 +343,29 @@ pub fn start(p: &Prepared, log_dir: &Path) -> Result<u64, String> {
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", p.exe.display()))?;
+    let group = Group::of_child(&child, Some(Limits::for_run()));
     jobs().push(Job {
         id,
         command: p.command.clone(),
         log,
         child,
+        group,
         started: Instant::now(),
         ended: None,
+    });
+    // Notice its end at once, so what it left running ends too.
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let mut list = jobs();
+            let Some(j) = list.iter_mut().find(|j| j.id == id) else {
+                break;
+            };
+            refresh(j);
+            if j.ended.is_some() {
+                break;
+            }
+        }
     });
     Ok(id)
 }
@@ -343,10 +378,15 @@ fn refresh(j: &mut Job) {
     if j.ended.is_none()
         && let Ok(Some(s)) = j.child.try_wait()
     {
-        j.ended = Some(match s.code() {
+        let mut how = match s.code() {
             Some(c) => format!("exited with code {c}"),
             None => "was stopped".into(),
-        });
+        };
+        if let Some(why) = j.group.limit_reached().filter(|_| !s.success()) {
+            how.push_str(&format!(" ({why})"));
+        }
+        j.ended = Some(how);
+        j.group.kill();
     }
 }
 
@@ -453,6 +493,13 @@ pub fn output(
     }
 }
 
+fn end(j: &mut Job) {
+    j.group.kill();
+    let _ = j.child.kill();
+    let _ = j.child.wait();
+    j.ended = Some("was stopped".into());
+}
+
 /// Stop a job and everything it started.
 pub fn stop(id: u64) -> Result<String, String> {
     let mut list = jobs();
@@ -462,10 +509,7 @@ pub fn stop(id: u64) -> Result<String, String> {
         .ok_or_else(|| format!("There is no background run {id}."))?;
     refresh(j);
     if j.ended.is_none() {
-        kill_tree(j.child.id());
-        let _ = j.child.kill();
-        let _ = j.child.wait();
-        j.ended = Some("was stopped".into());
+        end(j);
     }
     Ok(state(j))
 }
@@ -594,38 +638,19 @@ fn parse_netstat(text: &str) -> Vec<(u16, u32)> {
         .collect()
 }
 
-/// Stop every background run: when the sandbox stops or PromptScope quits.
+/// Stop every run, also those an agent waits for: when the sandbox stops or PromptScope
+/// quits.
 pub fn stop_all() {
+    let waited = std::mem::take(&mut *WAITED.lock().unwrap_or_else(|e| e.into_inner()));
+    for g in waited.iter().filter_map(Weak::upgrade) {
+        g.kill();
+    }
     let mut list = jobs();
     for j in list.iter_mut() {
         refresh(j);
         if j.ended.is_none() {
-            kill_tree(j.child.id());
-            let _ = j.child.kill();
-            let _ = j.child.wait();
-            j.ended = Some("was stopped".into());
+            end(j);
         }
-    }
-}
-
-fn kill_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 }
 
@@ -986,6 +1011,30 @@ mod tests {
         let (ok, out) = run(&p, Duration::from_secs(2)).unwrap();
         assert!(!ok && out.contains("stopped after 2 seconds"), "{out}");
         assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    /// A run that leaves a process behind: it ends with the run, which does not wait for it.
+    #[test]
+    fn what_a_run_leaves_behind_ends_with_it() {
+        let t = project();
+        let (exe, args) = if cfg!(windows) {
+            std::fs::write(
+                t.path().join("leave.cmd"),
+                "@ping -n 2 127.0.0.1 >nul\r\n@start /b ping -n 61 127.0.0.1\r\n@echo done\r\n",
+            )
+            .unwrap();
+            ("cmd.exe", s(&["/C", ".\\leave.cmd"]))
+        } else {
+            ("sh", s(&["-c", "sleep 60 & echo done"]))
+        };
+        let mut leaver = program("leaver", false);
+        leaver.path = PathBuf::from(exe);
+        let p = prepare(&[leaver], t.path(), "leaver", &args, None).unwrap();
+        let start = Instant::now();
+        // The output stays open as long as the process left behind lives.
+        let (ok, out) = run(&p, Duration::from_secs(50)).unwrap();
+        assert!(ok && out.contains("done"), "{out}");
+        assert!(start.elapsed() < Duration::from_secs(30), "it waited");
     }
 
     #[test]
