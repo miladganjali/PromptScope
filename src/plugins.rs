@@ -923,7 +923,9 @@ struct Running {
     /// Its answer to `initialize`, given to every agent.
     init: Value,
     fingerprint: String,
-    /// Stopped when dropped.
+    /// Both stopped when dropped: the program, and all it started (`npx` starts Node, which
+    /// starts the server, which may start Chrome).
+    _group: Option<crate::group::Group>,
     _process: tokio::process::Child,
 }
 
@@ -952,9 +954,18 @@ impl Running {
             .kill_on_drop(true);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000);
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut process = cmd
             .spawn()
             .map_err(|e| format!("could not start {}: {e}", launch.program.display()))?;
+        #[cfg(windows)]
+        let group = process
+            .id()
+            .zip(process.raw_handle())
+            .map(|(pid, h)| crate::group::Group::of(pid, h, None));
+        #[cfg(unix)]
+        let group = process.id().map(|pid| crate::group::Group::of(pid, None));
         let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
             return Err("could not talk to the plugin's server".into());
         };
@@ -993,6 +1004,7 @@ impl Running {
             pipe,
             init,
             fingerprint: launch.fingerprint,
+            _group: group,
             _process: process,
         })
     }

@@ -1,6 +1,6 @@
 [package]
 name = "promptscope"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 authors = ["Milad GanjAli"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -48,9 +48,13 @@ x509-parser = "0.18"
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

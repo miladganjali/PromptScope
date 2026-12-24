@@ -13,6 +13,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod compose;
 pub mod egress;
+pub mod group;
 pub mod gui;
 pub mod host;
 pub mod launch;
