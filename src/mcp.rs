@@ -51,6 +51,12 @@ themselves while they run (host_output shows them), and host_programs lists any 
 `localhost` here is this sandbox, not the user's computer. host_programs also lists the sites on the \
 user's computer (names such as example.com) that you may open by their name.
 
+Heavy work (test suites, builds, browser tests) can overload the user's computer. host_programs says how much \
+CPU and memory it and Docker have now: look before you start heavy work. Run one heavy thing at a time, \
+wherever it runs (this sandbox, the user's computer or a container). Test runners start a worker for each CPU \
+core: give a small fixed number, such as `jest --maxWorkers=2`. While you work run only the tests that matter, \
+and the full suite once at the end. All runs on the user's computer share one limit on memory and processes.
+
 Calls that take longer than about 40 seconds go on in the background: then call job_status, which waits for \
 them to end, and never start them again meanwhile. \
 When several projects are open in this sandbox, tools take a `project`: name the one you work in, and only \
@@ -318,10 +324,10 @@ fn tool_list() -> Value {
          "description": "How the last long call ended (up, build, exec…), or that it is still running. It waits up to 40 seconds for the call to end, so do not sleep or check other tools first. Calls that take longer than about 40 seconds go on in the background.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "host_programs",
-         "description": "The programs on the user's computer that run_on_host may run, and whether each run needs the user's approval.",
+         "description": "The programs on the user's computer that run_on_host may run, whether each run needs the user's approval, and how much CPU and memory the computer and Docker have now.",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "run_on_host",
-         "description": "Run one of the allowed programs on the user's computer (not in this sandbox), in the project folder. No shell: give the program and its arguments separately. Paths under the project's folder here are mapped to its folder there.",
+         "description": "Run one of the allowed programs on the user's computer (not in this sandbox), in the project folder. No shell: give the program and its arguments separately. Paths under the project's folder here are mapped to its folder there. Heavy runs one at a time, with few workers (e.g. jest --maxWorkers=2).",
          "inputSchema": {"type": "object", "properties": {
              "program": {"type": "string", "description": "A name from host_programs, e.g. yarn"},
              "args": {"type": "array", "items": {"type": "string"}, "description": "The arguments, one per item, e.g. [\"run\", \"build\"]"},
@@ -342,7 +348,7 @@ fn tool_list() -> Value {
              "job": {"type": "integer", "description": "The job number run_on_host gave"}},
            "required": ["job"]}},
         {"name": "exec",
-         "description": "Run a shell command inside a running service container (sh -c). Only for services the user allowed in PromptScope.",
+         "description": "Run a shell command inside a running service container (sh -c). Only for services the user allowed in PromptScope. Heavy runs one at a time, with few workers.",
          "inputSchema": {"type": "object", "properties": {
              "service": service,
              "command": {"type": "string", "description": "The command, run with sh -c"},
@@ -653,7 +659,7 @@ impl Server {
                     let list = host_programs(&(self.setup.load)(&p.dir));
                     out.push_str(&format!("## Project {} ({})\n{list}\n", p.slug, p.path));
                 }
-                return Ok(out + &background_runs());
+                return Ok(out + &computer());
             }
             "host_output" => {
                 return match args["job"].as_u64() {
@@ -678,7 +684,7 @@ impl Server {
         let dir = &at.dir;
         let pc = (self.setup.load)(dir);
         match name {
-            "host_programs" => return Ok(host_programs(&pc) + &background_runs()),
+            "host_programs" => return Ok(host_programs(&pc) + &computer()),
             "run_on_host" => return self.run_on_host(at, &pc, args),
             _ => {}
         }
@@ -1003,13 +1009,15 @@ fn host_programs(pc: &ProjectContainers) -> String {
     out
 }
 
-/// The background runs, for the end of `host_programs`' answer; empty without any.
-fn background_runs() -> String {
+/// The end of `host_programs`' answer: what the computer has, and the background runs.
+fn computer() -> String {
+    let mut out = format!("\n{}", crate::host::capacity());
     let jobs = crate::host::list_jobs();
     if jobs.starts_with("No ") {
-        return String::new();
+        return out;
     }
-    format!("\nBackground runs:\n{jobs}\n")
+    out.push_str(&format!("\nBackground runs:\n{jobs}\n"));
+    out
 }
 
 fn ports(p: &[u16]) -> String {
@@ -1261,6 +1269,7 @@ mod tests {
         let (s, events, _) = server(pc, dir.path().to_path_buf());
         let list = s.call("host_programs", &json!({})).unwrap();
         assert!(list.contains("shell: runs without asking"), "{list}");
+        assert!(list.contains("CPU cores"), "{list}");
         let out = s
             .call("run_on_host", &json!({"program": "shell", "args": args}))
             .unwrap();
