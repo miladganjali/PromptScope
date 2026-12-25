@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::compose::HostProgram;
-use crate::group::{Group, Limits};
+use crate::group::{Budget, Group};
 use crate::projects::SandboxProject;
 
 /// A run, checked and ready, with what the approval shows.
@@ -212,6 +212,7 @@ static WAITED: Mutex<Vec<Weak<Group>>> = Mutex::new(vec![]);
 /// Run it, killing it after `timeout`. Whatever it started ends with it. Returns whether it
 /// succeeded and the end of its output.
 pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
+    let budget = Budget::for_run()?;
     let mut cmd = Command::new(&p.exe);
     cmd.args(&p.args)
         .current_dir(&p.folder)
@@ -232,7 +233,7 @@ pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", p.exe.display()))?;
-    let group = Arc::new(Group::of_child(&child, Some(Limits::for_run())));
+    let group = Arc::new(Group::of_child(&child, Some(budget)));
     {
         let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
         waited.retain(|g| g.strong_count() > 0);
@@ -314,6 +315,7 @@ static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 /// Start it in the background, its output going to a file in `log_dir`. Returns the job
 /// number.
 pub fn start(p: &Prepared, log_dir: &Path) -> Result<u64, String> {
+    let budget = Budget::for_run()?;
     let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
     let dir = log_dir.join("host-runs");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -343,7 +345,7 @@ pub fn start(p: &Prepared, log_dir: &Path) -> Result<u64, String> {
     let child = cmd
         .spawn()
         .map_err(|e| format!("Could not start {}: {e}", p.exe.display()))?;
-    let group = Group::of_child(&child, Some(Limits::for_run()));
+    let group = Group::of_child(&child, Some(budget));
     jobs().push(Job {
         id,
         command: p.command.clone(),
@@ -401,6 +403,40 @@ fn state(j: &Job) -> String {
         None => format!("job {}: `{}`, running for {age}", j.id, j.command),
         Some(e) => format!("job {}: `{}`, {e}", j.id, j.command),
     }
+}
+
+/// What this computer and Docker have, for agents to plan heavy work by.
+pub fn capacity() -> String {
+    capacity_text(
+        std::thread::available_parallelism().map_or(1, |n| n.get()),
+        crate::group::memory(),
+        crate::sandbox::docker_capacity(),
+    )
+}
+
+fn capacity_text(
+    cores: usize,
+    memory: Option<crate::group::Memory>,
+    docker: Option<(u32, u64)>,
+) -> String {
+    use crate::group::gb;
+    let mut out = format!("The user's computer now: {cores} CPU cores");
+    if let Some(m) = memory {
+        out.push_str(&format!(
+            ", {:.1} GB of memory, {:.1} GB of it free",
+            gb(m.total),
+            gb(m.free)
+        ));
+    }
+    out.push('.');
+    if let Some((cpus, memory)) = docker {
+        out.push_str(&format!(
+            " Docker (this sandbox and all containers together): {cpus} CPUs and {:.1} GB of memory.",
+            gb(memory)
+        ));
+    }
+    out.push('\n');
+    out
 }
 
 /// The background runs, one line each.
@@ -798,6 +834,22 @@ mod tests {
             args,
             cwd,
         )
+    }
+
+    #[test]
+    fn capacity_says_what_is_known() {
+        const GB: u64 = 1 << 30;
+        let m = crate::group::Memory {
+            total: 32 * GB,
+            free: 5 * GB,
+        };
+        let all = capacity_text(12, Some(m), Some((8, 6 * GB)));
+        assert!(all.contains("12 CPU cores, 32.0 GB of memory, 5.0 GB of it free."));
+        assert!(all.contains("8 CPUs and 6.0 GB"), "{all}");
+        assert_eq!(
+            capacity_text(4, None, None),
+            "The user's computer now: 4 CPU cores.\n"
+        );
     }
 
     #[test]

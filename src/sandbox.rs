@@ -248,6 +248,29 @@ fn docker_desktop() -> bool {
     run(&["info", "--format", "{{.OperatingSystem}}"]).is_ok_and(|os| os.contains("Docker Desktop"))
 }
 
+/// The CPUs and the memory (in bytes) Docker has for all containers together.
+pub fn docker_capacity() -> Option<(u32, u64)> {
+    parse_capacity(&run(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"]).ok()?)
+}
+
+/// `None` also for zeros: Docker's client prints those when the engine does not answer.
+fn parse_capacity(text: &str) -> Option<(u32, u64)> {
+    let (cpus, memory) = text.trim().split_once(' ')?;
+    let (cpus, memory) = (cpus.parse().ok()?, memory.parse().ok()?);
+    (cpus > 0 && memory > 0).then_some((cpus, memory))
+}
+
+/// The `docker run` arguments that keep the sandbox from taking all that Docker has: the
+/// project's containers, and Docker itself, need some too.
+fn container_limits((cpus, memory): (u32, u64)) -> [String; 3] {
+    [
+        format!("--memory={}", memory / 4 * 3),
+        format!("--cpus={}", (cpus - 1).max(1)),
+        // Threads count too, and a desktop with a browser has many.
+        "--pids-limit=4096".into(),
+    ]
+}
+
 /// On Docker Engine, the bridge gateway address where containers reach this machine; the
 /// intercept proxy listens there too. `None` on Docker Desktop.
 pub fn engine_gateway() -> Option<std::net::IpAddr> {
@@ -465,7 +488,9 @@ pub fn start(o: &StartOptions) -> Result<()> {
     let home = format!("type=volume,source={HOME_VOLUME},target=/home/agent");
     let publish = format!("127.0.0.1:{}:6080", o.desktop_port);
     let port = format!("PS_PROXY_PORT={}", o.proxy_port);
+    let limits = docker_capacity().map(container_limits);
     let mut args = vec!["run", "-d"];
+    args.extend(limits.iter().flatten().map(String::as_str));
     if !docker_desktop() {
         // Docker Engine has no host.docker.internal of its own.
         args.extend(["--add-host", "host.docker.internal:host-gateway"]);
@@ -1150,13 +1175,10 @@ pub fn configure_agents(
 }
 
 /// What agents in the sandbox read at the start of each session (CLAUDE.md, AGENTS.md…):
-/// where things run and which tools reach the user's computer.
+/// where things run, how to go easy on the computer and which tools reach it.
 pub fn agent_note(projects: &[ProjectSettings], plugins: &crate::plugins::ForAgents) -> String {
     let tools = projects.iter().any(|(_, pc)| pc.offers_tools());
     let several = projects.len() > 1;
-    if !tools && !several && plugins.plugins.is_empty() {
-        return String::new();
-    }
     let mut n = String::from(
         "## PromptScope sandbox\n\nYou run in the PromptScope sandbox, a Linux container.",
     );
@@ -1188,6 +1210,19 @@ pub fn agent_note(projects: &[ProjectSettings], plugins: &crate::plugins::ForAge
         n.push_str(
             " The `promptscope` MCP server links you to that computer; if you don't have its \
              tools, ask the user to start a new session.",
+        );
+    }
+    n.push_str(
+        "\n\n- **Heavy work** (test suites, builds, browser tests) can overload the user's \
+         computer, which this sandbox and its containers share. Run one heavy thing at a time, \
+         wherever it runs. Test runners start a worker for each CPU core: give a small fixed \
+         number, such as `jest --maxWorkers=2`. While you work run only the tests that matter, \
+         and the full suite once at the end.",
+    );
+    if tools {
+        n.push_str(
+            " Before heavy work call `host_programs`: it says how much CPU and memory there is \
+             now, and what already runs.",
         );
     }
     n.push('\n');
@@ -1884,6 +1919,7 @@ mod tests {
         let n = agent_note(&at(&pc), &Default::default());
         assert!(n.contains("Programs on the user's computer: yarn"), "{n}");
         assert!(n.contains("yarn ask the user"), "{n}");
+        assert!(n.contains("call `host_programs`"), "{n}");
         assert!(
             n.contains("http://host.docker.internal:<port>") && n.contains("opened: 8081"),
             "{n}"
@@ -1923,7 +1959,9 @@ mod tests {
             ..Default::default()
         };
         let mut projects = at(&Default::default());
-        assert!(agent_note(&projects, &Default::default()).is_empty());
+        let alone = agent_note(&projects, &Default::default());
+        assert!(alone.contains("--maxWorkers=2"), "{alone}");
+        assert!(!alone.contains("host_programs"), "no tools: {alone}");
         projects.push((client(), pc));
         let n = agent_note(&projects, &Default::default());
         for part in [
@@ -1937,6 +1975,18 @@ mod tests {
             assert!(n.contains(part), "{part} is missing: {n}");
         }
         assert!(!n.contains("Only for project `shop`"), "{n}");
+    }
+
+    #[test]
+    fn the_sandbox_leaves_some_of_docker_for_others() {
+        assert_eq!(parse_capacity("8 8000\n"), Some((8, 8000)));
+        assert_eq!(parse_capacity("0 0"), None);
+        assert_eq!(parse_capacity(""), None);
+        assert_eq!(
+            container_limits((8, 8000)),
+            ["--memory=6000", "--cpus=7", "--pids-limit=4096"]
+        );
+        assert_eq!(container_limits((1, 8000))[1], "--cpus=1");
     }
 
     #[test]
@@ -2358,7 +2408,13 @@ mod tests {
                 .get("promptscope")
                 .is_none()
         );
-        assert!(!h.join(".accounts/work/claude/CLAUDE.md").exists());
+        // The note stays, without the tools and the plugin.
+        let note = std::fs::read_to_string(h.join(".accounts/work/claude/CLAUDE.md")).unwrap();
+        assert!(note.contains("Heavy work"), "{note}");
+        assert!(
+            !note.contains("MCP server") && !note.contains("Jira"),
+            "{note}"
+        );
         assert_eq!(claude["mcpServers"]["other"]["type"], "stdio");
         let toml = std::fs::read_to_string(h.join(".codex/config.toml")).unwrap();
         assert_eq!(
