@@ -31,5 +31,6 @@ pub mod render;
 pub mod sandbox;
 pub mod session;
 pub mod settings;
+pub mod shorten;
 pub mod usage;
 pub mod usage_index;

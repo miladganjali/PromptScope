@@ -212,6 +212,11 @@ impl Project {
         run_capped(self.command(args), timeout)
     }
 
+    /// Run `docker compose <args>` for its whole output.
+    pub fn run_whole(&self, args: &[&str], timeout: Duration) -> Result<Ran> {
+        run_whole(self.command(args), timeout)
+    }
+
     /// The resolved configuration, as `docker compose config` prints it. Env files are not
     /// read into it, so where they come from can be checked.
     /// Every profile the compose files name, whichever are chosen.
@@ -727,24 +732,62 @@ fn run_full(mut cmd: std::process::Command, timeout: Duration) -> Result<Output>
     })
 }
 
-/// Run a command, killing it after `timeout`. Returns success and the last 16,000
-/// characters of stdout and stderr (tool results go to a model, so they stay short).
-pub fn run_capped(cmd: std::process::Command, timeout: Duration) -> Result<(bool, String)> {
-    let o = run_full(cmd, timeout)?;
-    let out = cap_output(&o.stdout, &o.stderr);
-    match o.ok {
-        Some(ok) => Ok((ok, out)),
-        None => Ok((
-            false,
-            format!("{out}\n(stopped after {} seconds)", timeout.as_secs()),
-        )),
+/// A tool result an agent reads should not be longer than this.
+const CAP: usize = 16_000;
+
+/// A command that ended, with everything it printed.
+#[derive(Debug)]
+pub struct Ran {
+    pub ok: bool,
+    pub text: String,
+    /// Why PromptScope or a limit ended it, if one did.
+    pub stopped: Option<String>,
+}
+
+impl Ran {
+    pub fn is_cut(&self) -> bool {
+        self.text.chars().count() > CAP
+    }
+
+    /// The last 16,000 characters, and why it was stopped.
+    pub fn capped(&self) -> String {
+        let mut out = self.text.clone();
+        if self.is_cut() {
+            let skip = out.chars().count() - CAP;
+            out = format!(
+                "…(earlier output cut)\n{}",
+                out.chars().skip(skip).collect::<String>()
+            );
+        }
+        if let Some(why) = &self.stopped {
+            out.push_str(&format!("\n({why})"));
+        }
+        out
     }
 }
 
-/// Standard output then error, cut to the last 16 000 characters: a tool result an agent
-/// reads should not be longer.
-pub fn cap_output(stdout: &str, stderr: &str) -> String {
-    const CAP: usize = 16_000;
+/// Run a command, killing it after `timeout`.
+fn run_whole(cmd: std::process::Command, timeout: Duration) -> Result<Ran> {
+    let o = run_full(cmd, timeout)?;
+    Ok(Ran {
+        ok: o.ok == Some(true),
+        text: both(&o.stdout, &o.stderr),
+        stopped: o
+            .ok
+            .is_none()
+            .then(|| format!("stopped after {} seconds", timeout.as_secs())),
+    })
+}
+
+/// Run a command, killing it after `timeout`. Returns success and the last 16,000
+/// characters of stdout and stderr (tool results go to a model, so they stay short).
+pub fn run_capped(cmd: std::process::Command, timeout: Duration) -> Result<(bool, String)> {
+    let r = run_whole(cmd, timeout)?;
+    Ok((r.ok, r.capped()))
+}
+
+/// Standard output, then error.
+pub fn both(stdout: &str, stderr: &str) -> String {
     let mut out = String::new();
     for text in [stdout, stderr] {
         if !text.trim().is_empty() {
@@ -753,13 +796,6 @@ pub fn cap_output(stdout: &str, stderr: &str) -> String {
             }
             out.push_str(text);
         }
-    }
-    if out.chars().count() > CAP {
-        let skip = out.chars().count() - CAP;
-        out = format!(
-            "…(earlier output cut)\n{}",
-            out.chars().skip(skip).collect::<String>()
-        );
     }
     out
 }

@@ -55,6 +55,7 @@
         <li><a href="#image">Where the image comes from</a></li>
         <li><a href="#clipboard">Copy and paste</a></li>
         <li><a href="#notify">Notifications and voice</a></li>
+        <li><a href="#rtk">Shorter command output</a></li>
         <li><a href="#accounts">Several accounts</a></li>
         <li><a href="#inside">What's inside</a></li>
         <li><a href="#root">Install software as root</a></li>
@@ -171,6 +172,14 @@ promptscope sandbox proxy      # only the intercept proxy, for your own containe
         <p>With the microphone on, any program in the sandbox that records hears you, not only the agent you talk to. After updating PromptScope, set the sandbox image up again: older images have no microphone. On Windows, <strong>Settings → Privacy → Microphone → Let desktop apps access your microphone</strong> must be on.</p>
       </div>
 
+      <h2 id="rtk">Shorter command output<a class="anchor" href="#rtk" aria-label="Link to Shorter command output">#</a></h2>
+      <p>Agents read the output of a command again with every later turn, so a long test run costs tokens many times. Turn on <strong>Shorten command output (rtk)</strong> in the Sandbox card, and <a href="https://github.com/rtk-ai/rtk">rtk</a> gives them a short version of long output from tests, builds and git. It is off by default. The commands themselves, their exit codes and what you approve stay the same.</p>
+      <ul>
+        <li><strong>In the sandbox.</strong> rtk is part of the image, so set the image up again after updating PromptScope. It works for Claude Code, Codex, Gemini CLI and Copilot CLI, in sessions started after the change. PromptScope adds rtk's hook next to your own hooks and takes it away again. If you already have an rtk hook of your own, it leaves that alone. Codex asks you once to review the hook. OpenCode and Mistral Vibe are not included.</li>
+        <li><strong>Commands agents run on your computer.</strong> These need rtk 1.4 or newer on your computer. <a href="https://github.com/rtk-ai/rtk#installation">Install it</a> yourself. The Sandbox card says whether it was found. PromptScope shortens test runs of cargo, pytest and PHPUnit and the errors of <code>tsc</code>, and leaves other output as it was. A failed run is only shortened if the short version still says that it failed.</li>
+      </ul>
+      <p>For commands on your computer, the answer names the file in the sandbox that holds the full output, so the agent can search it. The newest 20 are kept.</p>
+
       <h2 id="accounts">Several accounts<a class="anchor" href="#accounts" aria-label="Link to Several accounts">#</a></h2>
       <p>The <strong>Account</strong> picker above <strong>Open terminal</strong> chooses which Claude Code and Codex sign-in that terminal uses. A named account keeps its sign-in in <code>~/.accounts/&lt;name&gt;</code> in the sandbox's home volume, so it stays signed in across restarts, and terminals of different accounts can be open at once. The PromptScope tools are offered in every account. Calls are tagged with the account in Requests and Usage. The desktop's <strong>Agent terminal</strong> uses the usual sign-in. See <a href="guide.html#accounts">Several accounts</a> in the guide.</p>
 
@@ -269,6 +278,7 @@ apt-get install -y curl gnupg</pre></div>
             <tr><td><code>extra_packages</code></td><td>none</td><td>Extra apt packages, or <code>npm:&lt;name&gt;</code>, added to the image.</td></tr>
             <tr><td><code>clipboard_auto_sync</code></td><td><code>false</code></td><td>Send every copy on your machine to the sandbox's clipboard.</td></tr>
             <tr><td><code>notify_agents</code></td><td><code>true</code></td><td>Notify you when an agent in the sandbox finishes or waits for you. See <a href="#notify">Notifications and voice</a>.</td></tr>
+            <tr><td><code>shorten_output</code></td><td><code>false</code></td><td>Give agents a short version of long command output. See <a href="#rtk">Shorter command output</a>.</td></tr>
             <tr><td><code>sandbox_mic</code></td><td><code>false</code></td><td>Let agents in the sandbox use your microphone while they listen.</td></tr>
             <tr><td><code>containers</code></td><td>off</td><td>Project containers, per project folder: whether it is on, the compose files, the services allowed to run commands, joining the network, and the approved configuration. See <a href="containers.html">Project containers</a>.</td></tr>
           </tbody>

@@ -16,6 +16,7 @@ use crate::mitm::{self, InterceptHandle};
 use crate::projects::SandboxProject;
 use crate::proxy;
 use crate::sandbox::{self as sb, Status};
+use crate::shorten::{self, PcRtk};
 
 const STATUS_EVERY: Duration = Duration::from_secs(5);
 
@@ -50,6 +51,8 @@ pub(super) struct SandboxState {
     message: Option<(bool, String)>,
     /// The last clipboard transfer's note: (is error, text).
     clip_note: Option<(bool, String)>,
+    /// The rtk on this computer, once looked for.
+    pc_rtk: Option<PcRtk>,
     clip_busy: bool,
     /// Fingerprint of the last clip moved either way (see `sandbox::sync_clipboard`).
     clip_last: Arc<Mutex<u64>>,
@@ -81,6 +84,7 @@ impl Default for SandboxState {
             confirm_reset: false,
             message: None,
             clip_note: None,
+            pc_rtk: None,
             clip_busy: false,
             clip_last: Arc::new(Mutex::new(0)),
             clip_sync: None,
@@ -905,17 +909,9 @@ impl App {
         {
             self.settings.notify_agents = notify;
             self.save();
-            if self.sandbox.running() {
-                // configure_agents reads the saved setting; agents started from now on use it.
-                if let Err(e) = sb::configure_agents(
-                    &self.settings.with_containers(self.sandbox.projects()),
-                    &self.settings.plugins,
-                    &self.settings.accounts,
-                ) {
-                    self.sandbox.message = Some((true, format!("{e:#}")));
-                }
-            }
+            self.configure_running_agents();
         }
+        self.shorten_ui(ui);
         let mut mic = self.settings.sandbox_mic;
         if ui
             .checkbox(&mut mic, "Let agents use my microphone")
@@ -928,6 +924,70 @@ impl App {
                 m.set_allowed(mic);
             }
         }
+    }
+
+    /// Give the agents in the running sandbox what the saved settings say; agents started
+    /// from now on use it.
+    fn configure_running_agents(&mut self) {
+        if !self.sandbox.running() {
+            return;
+        }
+        if let Err(e) = sb::configure_agents(
+            &self.settings.with_containers(self.sandbox.projects()),
+            &self.settings.plugins,
+            &self.settings.accounts,
+        ) {
+            self.sandbox.message = Some((true, format!("{e:#}")));
+        }
+    }
+
+    /// The switch for shorter command output, and the rtk on this computer it needs for the
+    /// commands agents run here.
+    pub(super) fn shorten_ui(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let mut on = self.settings.shorten_output;
+        if ui
+            .checkbox(&mut on, "Shorten command output (rtk)")
+            .on_hover_text("Agents get a short version of long output from tests, builds and git, which saves tokens on every later turn. The commands and their results stay the same, and agents can still read the full output.\n\nIn the sandbox: Claude Code, Codex, Gemini CLI and Copilot, in new sessions. Codex asks you once to review the hook.")
+            .changed()
+        {
+            self.settings.shorten_output = on;
+            self.save();
+            self.configure_running_agents();
+        }
+        if !on {
+            return;
+        }
+        let missing = match self.sandbox.pc_rtk.get_or_insert_with(shorten::find_rtk) {
+            PcRtk::Ready { version, .. } => {
+                ui.label(
+                    RichText::new(format!(
+                        "On this computer: rtk {version}. Test runs agents start here are shortened too."
+                    ))
+                    .small()
+                    .color(p.muted),
+                );
+                return;
+            }
+            PcRtk::Old(version) => {
+                format!("rtk {version} on this computer is too old: update it to 1.4 or newer")
+            }
+            PcRtk::Missing => "rtk is not installed on this computer: install it".into(),
+        };
+        theme::note(
+            ui,
+            &format!(
+                "{missing} to shorten the output of commands agents run here. Commands in the sandbox do not need it."
+            ),
+            p.warn,
+            p.text,
+        );
+        ui.horizontal(|ui| {
+            ui.hyperlink_to("How to install rtk", shorten::RTK_URL);
+            if ui.small_button("Check again").clicked() {
+                self.sandbox.pc_rtk = None;
+            }
+        });
     }
 
     /// The sandbox part of the Settings window: the image build script, and reset.

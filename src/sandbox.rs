@@ -762,9 +762,28 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// Keep a command's whole output in the sandbox, where agents can search it (the newest 20).
+/// Returns its path there.
+pub fn keep_output(text: &str) -> Result<String> {
+    const KEEP: &str = r#"set -e
+d=/tmp/promptscope-output
+mkdir -p "$d"
+f=$(mktemp "$d/$(date +%Y%m%d-%H%M%S)-XXXXXX.txt")
+cat > "$f"
+cd "$d"
+ls -1t | tail -n +21 | xargs -r rm -f --
+echo "$f""#;
+    let out = exec_agent(KEEP, text.as_bytes())?;
+    let path = String::from_utf8_lossy(&out).trim().to_string();
+    if path.is_empty() {
+        bail!("the sandbox did not keep the output");
+    }
+    Ok(path)
+}
+
 /// Gives the agents in the sandbox their MCP servers (PromptScope's own and the plugins'),
-/// the plugins' skills, a note in their instructions files and the hooks that tell
-/// PromptScope when they finish (`notify.rs`), in each agent's own settings,
+/// the plugins' skills, a note in their instructions files, the hooks that tell PromptScope
+/// when they finish (`notify.rs`) and rtk's hooks (shorter command output), in each agent's own settings,
 /// keeping everything else in those files. It removes the servers and skills it gave before
 /// that are gone now (it keeps their names in ~/.promptscope). A file it cannot read (JSON
 /// with comments, say) is left alone. `PAYLOAD` (base64 JSON) is put in front of it.
@@ -1018,16 +1037,31 @@ def put_notify():
         write(NOTIFY, NOTIFY_SCRIPT)
     os.chmod(NOTIFY, 0o755)
 
-def is_ours(group):
+def runs(group, command):
     hs = group.get("hooks") if isinstance(group, dict) else None
-    return isinstance(hs, list) and any(isinstance(h, dict) and NOTIFY in str(h.get("command", "")) for h in hs)
+    return isinstance(hs, list) and any(isinstance(h, dict) and command in str(h.get("command", "")) for h in hs)
 
-def edit_claude_hooks(path):
+# rtk's hooks rewrite a command ("git status" to "rtk git status"), whose output is then short.
+# Ours are known by RTK's path. The user's own ("rtk hook ...", from rtk init) are left alone,
+# and then ours are not added. rtk may be missing in an image from before it was in there.
+RTK = "/usr/local/bin/rtk"
+rtk_on = P["rtk"] and os.path.exists(RTK)
+
+def notify_hook(event, kind):
+    return (event, NOTIFY, {"hooks": [{"type": "command", "command": NOTIFY + " claude " + kind, "timeout": 5}]}, notify_on)
+
+def rtk_hook(event, matcher, agent, after=""):
+    hook = {"type": "command", "command": RTK + " hook " + agent + after}
+    return (event, RTK, {"matcher": matcher, "hooks": [hook]}, rtk_on)
+
+# wanted: (event, the text our command contains, the group with our hook, whether it is on).
+def edit_hooks(path, wanted):
+    any_on = any(on for _, _, _, on in wanted)
     try:
         with open(path) as f:
             data = json.load(f)
     except FileNotFoundError:
-        if not notify_on:
+        if not any_on:
             return
         data = {}
     except Exception:
@@ -1037,23 +1071,22 @@ def edit_claude_hooks(path):
     before = json.dumps(data, sort_keys=True)
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
-        if not notify_on:
+        if not any_on:
             return
         hooks = {}
-    for event, kind in (("Stop", "done"), ("Notification", "waiting")):
+    for event, mark, ours, on in wanted:
         groups = hooks.get(event)
         if not isinstance(groups, list):
-            if not notify_on:
+            if not on:
                 continue
             groups = []
-        ours = {"hooks": [{"type": "command", "command": NOTIFY + " claude " + kind, "timeout": 5}]}
-        at = [i for i, g in enumerate(groups) if is_ours(g)]
+        at = [i for i, g in enumerate(groups) if runs(g, mark)]
         groups = [g for i, g in enumerate(groups) if i not in at[1:]]
-        if at and notify_on:
+        if at and on:
             groups[at[0]] = ours
         elif at:
             del groups[at[0]]
-        elif notify_on:
+        elif on and not (mark == RTK and any(runs(g, "rtk hook ") for g in groups)):
             groups.append(ours)
         if groups:
             hooks[event] = groups
@@ -1092,11 +1125,40 @@ def edit_codex_notify(path):
         write(path, new)
 
 put_notify()
-edit_claude_hooks(home + "/.claude/settings.json")
+CLAUDE_HOOKS = [notify_hook("Stop", "done"), notify_hook("Notification", "waiting"),
+                rtk_hook("PreToolUse", "Bash", "claude")]
+CODEX_HOOKS = [rtk_hook("PreToolUse", "Bash", "codex")]
+edit_hooks(home + "/.claude/settings.json", CLAUDE_HOOKS)
+edit_hooks(home + "/.codex/hooks.json", CODEX_HOOKS)
 edit_codex_notify(home + "/.codex/config.toml")
 for d in account_dirs:
-    edit_claude_hooks(d + "/claude/settings.json")
+    edit_hooks(d + "/claude/settings.json", CLAUDE_HOOKS)
+    edit_hooks(d + "/codex/hooks.json", CODEX_HOOKS)
     edit_codex_notify(d + "/codex/config.toml")
+# rtk tells Gemini to ask the user about every command, rewritten or not, whatever they allowed.
+# Without that, Gemini goes by its own rules, as for any command.
+edit_hooks(home + "/.gemini/settings.json", [rtk_hook(
+    "BeforeTool", "run_shell_command", "gemini", " | sed -E 's/\"decision\":\"ask_user\",?//'")])
+
+# Copilot reads every file in its hooks folder: ours is a file of its own.
+def edit_copilot():
+    path = home + "/.copilot/hooks/promptscope-rtk.json"
+    theirs = home + "/.copilot/hooks/rtk-rewrite.json"
+    if rtk_on and not os.path.exists(theirs):
+        hook = {"type": "command", "command": RTK + " hook copilot", "cwd": ".", "timeout": 5}
+        text = json.dumps({"version": 1, "hooks": {"PreToolUse": [hook]}}, indent=2) + NL
+        try:
+            with open(path) as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = ""
+        if old != text:
+            write(path, text)
+    elif os.path.exists(path):
+        os.remove(path)
+        changed.append(path.replace(home, "~"))
+
+edit_copilot()
 print(", ".join(changed))
 "#;
 
@@ -1106,6 +1168,7 @@ fn agents_script(
     plugins: &crate::plugins::ForAgents,
     accounts: &[crate::accounts::Account],
     notify: bool,
+    shorten: bool,
 ) -> String {
     let mut servers = serde_json::Map::new();
     if projects.iter().any(|(_, pc)| pc.offers_tools()) {
@@ -1148,6 +1211,7 @@ fn agents_script(
         "skills": skills,
         "accounts": accounts,
         "notify": notify,
+        "rtk": shorten,
     });
     format!(
         "PAYLOAD = \"{}\"\n{REGISTER_MCP}",
@@ -1165,10 +1229,11 @@ pub fn configure_agents(
     accounts: &[crate::accounts::Account],
 ) -> Result<String> {
     let given = crate::plugins::for_agents(&crate::settings::plugins_dir(), plugins);
-    let notify = crate::settings::Settings::load().notify_agents;
+    let settings = crate::settings::Settings::load();
+    let (notify, shorten) = (settings.notify_agents, settings.shorten_output);
     let out = exec_agent(
         "python3 -",
-        agents_script(projects, &given, accounts, notify).as_bytes(),
+        agents_script(projects, &given, accounts, notify, shorten).as_bytes(),
     )?;
     install_docker_hint(projects)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
@@ -2286,7 +2351,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(agents_script(&at(pc), plugins, accounts, notify).as_bytes())
+                .write_all(agents_script(&at(pc), plugins, accounts, notify, false).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
@@ -2461,7 +2526,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(agents_script(&at(&pc), &none, &work, notify).as_bytes())
+                .write_all(agents_script(&at(&pc), &none, &work, notify, false).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
@@ -2545,6 +2610,109 @@ mod tests {
             codex
         );
         assert_eq!(run(false).trim(), "");
+    }
+
+    /// rtk's hooks: added next to the user's own, kept once, taken away again; not added when
+    /// the user has set up rtk there, or when the image has no rtk.
+    #[test]
+    fn rtk_hooks_add_and_remove_only_their_own() {
+        let Some(python) = ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            return; // no Python here; the sandbox has it
+        };
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let write = |p: &str, text: &str| {
+            std::fs::create_dir_all(h.join(p).parent().unwrap()).unwrap();
+            std::fs::write(h.join(p), text).unwrap();
+        };
+        let read_json = |p: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(h.join(p)).unwrap()).unwrap()
+        };
+        let own = r#"{"model": "opus", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "say hi"}]}]}}"#;
+        write(".claude/settings.json", own);
+        write(".gemini/settings.json", r#"{"theme": "dark"}"#);
+        // The account's Codex has the user's own rtk hook.
+        let theirs = r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook codex"}]}]}}"#;
+        write(".accounts/work/codex/hooks.json", theirs);
+        let work = [crate::accounts::Account {
+            name: "Work".into(),
+            slug: "work".into(),
+        }];
+        let rtk = h.join("rtk").to_string_lossy().replace('\\', "/");
+        let run = |shorten: bool| {
+            let none = crate::plugins::ForAgents::default();
+            let script = agents_script(&at(&Default::default()), &none, &work, false, shorten)
+                .replace("/usr/local/bin/rtk", &rtk);
+            let mut child = Command::new(python)
+                .arg("-")
+                .env("HOME", h)
+                .env("USERPROFILE", h)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(script.as_bytes()).unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(true);
+        assert!(!h.join(".codex/hooks.json").exists(), "no rtk in the image");
+
+        write("rtk", "");
+        run(true);
+        let hook = |file: &str, event: &str, i: usize| {
+            read_json(file)["hooks"][event][i]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let pre = "PreToolUse";
+        assert_eq!(hook(".claude/settings.json", pre, 0), "say hi");
+        for (file, i) in [
+            (".claude/settings.json", 1),
+            (".accounts/work/claude/settings.json", 0),
+        ] {
+            assert_eq!(hook(file, pre, i), format!("{rtk} hook claude"));
+        }
+        assert_eq!(
+            hook(".codex/hooks.json", pre, 0),
+            format!("{rtk} hook codex")
+        );
+        let gemini = hook(".gemini/settings.json", "BeforeTool", 0);
+        assert!(
+            gemini.starts_with(&format!("{rtk} hook gemini | sed ")),
+            "{gemini}"
+        );
+        assert_eq!(
+            read_json(".copilot/hooks/promptscope-rtk.json")["hooks"][pre][0]["command"],
+            format!("{rtk} hook copilot")
+        );
+        // Again: nothing changes.
+        assert_eq!(run(true), "");
+
+        run(false);
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(read_json(".claude/settings.json"), json(own));
+        assert_eq!(
+            read_json(".gemini/settings.json"),
+            json(r#"{"theme": "dark"}"#)
+        );
+        assert_eq!(read_json(".codex/hooks.json"), json("{}"));
+        assert!(!h.join(".copilot/hooks/promptscope-rtk.json").exists());
+        // Theirs was never touched.
+        let codex = std::fs::read_to_string(h.join(".accounts/work/codex/hooks.json")).unwrap();
+        assert_eq!(codex, theirs);
+        assert_eq!(run(false), "");
     }
 
     #[test]

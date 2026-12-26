@@ -877,13 +877,14 @@ impl Server {
                     .as_u64()
                     .unwrap_or(600)
                     .clamp(1, 3600);
-                let (ok, out) = project
-                    .run(
+                let ran = project
+                    .run_whole(
                         &["exec", "-T", &service, "sh", "-c", &command],
                         Duration::from_secs(secs),
                     )
                     .map_err(|e| format!("{e:#}"))?;
-                if ok {
+                let out = crate::shorten::answer(&ran);
+                if ran.ok {
                     Ok(if out.trim().is_empty() {
                         "(no output)".into()
                     } else {
@@ -945,13 +946,14 @@ impl Server {
             .as_u64()
             .unwrap_or(600)
             .clamp(1, 3600);
-        let (ok, out) = host::run(&run, Duration::from_secs(secs))?;
+        let ran = host::run(&run, Duration::from_secs(secs))?;
+        let out = crate::shorten::answer(&ran);
         let out = if out.trim().is_empty() {
             "(no output)".to_string()
         } else {
             out
         };
-        if ok {
+        if ran.ok {
             Ok(out)
         } else {
             Err(format!("`{}` failed:\n{out}", run.command))
