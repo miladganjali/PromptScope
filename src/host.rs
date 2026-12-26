@@ -210,8 +210,8 @@ fn preview(program: &str, args: &[String], folder: &Path) -> (Vec<String>, Optio
 static WAITED: Mutex<Vec<Weak<Group>>> = Mutex::new(vec![]);
 
 /// Run it, killing it after `timeout`. Whatever it started ends with it. Returns whether it
-/// succeeded and the end of its output.
-pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
+/// succeeded and its output.
+pub fn run(p: &Prepared, timeout: Duration) -> Result<crate::compose::Ran, String> {
     let budget = Budget::for_run()?;
     let mut cmd = Command::new(&p.exe);
     cmd.args(&p.args)
@@ -279,19 +279,21 @@ pub fn run(p: &Prepared, timeout: Duration) -> Result<(bool, String), String> {
         let _ = child.kill();
         let _ = child.wait();
     }
-    let mut text = crate::compose::cap_output(
-        &out.join().unwrap_or_default(),
-        &err.join().unwrap_or_default(),
-    );
-    if let Some(why) = limit.filter(|_| !status.is_some_and(|s| s.success())) {
-        text.push_str(&format!("\n(PromptScope: {why})"));
-    }
-    Ok(match status {
-        Some(s) => (s.success(), text),
-        None => (
-            false,
-            format!("{text}\n(stopped after {} seconds)", timeout.as_secs()),
+    let ok = status.is_some_and(|s| s.success());
+    let why = [
+        limit.filter(|_| !ok).map(|w| format!("PromptScope: {w}")),
+        status
+            .is_none()
+            .then(|| format!("stopped after {} seconds", timeout.as_secs())),
+    ];
+    let why: Vec<String> = why.into_iter().flatten().collect();
+    Ok(crate::compose::Ran {
+        ok,
+        text: crate::compose::both(
+            &out.join().unwrap_or_default(),
+            &err.join().unwrap_or_default(),
         ),
+        stopped: (!why.is_empty()).then(|| why.join("; ")),
     })
 }
 
@@ -1060,7 +1062,8 @@ mod tests {
         sleeper.path = PathBuf::from(exe);
         let p = prepare(&[sleeper], t.path(), "sleeper", &args, None).unwrap();
         let start = Instant::now();
-        let (ok, out) = run(&p, Duration::from_secs(2)).unwrap();
+        let ran = run(&p, Duration::from_secs(2)).unwrap();
+        let (ok, out) = (ran.ok, ran.capped());
         assert!(!ok && out.contains("stopped after 2 seconds"), "{out}");
         assert!(start.elapsed() < Duration::from_secs(20));
     }
@@ -1084,7 +1087,8 @@ mod tests {
         let p = prepare(&[leaver], t.path(), "leaver", &args, None).unwrap();
         let start = Instant::now();
         // The output stays open as long as the process left behind lives.
-        let (ok, out) = run(&p, Duration::from_secs(50)).unwrap();
+        let ran = run(&p, Duration::from_secs(50)).unwrap();
+        let (ok, out) = (ran.ok, ran.capped());
         assert!(ok && out.contains("done"), "{out}");
         assert!(start.elapsed() < Duration::from_secs(30), "it waited");
     }

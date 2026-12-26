@@ -60,6 +60,9 @@ pub struct Settings {
     pub notify_agents: bool,
     /// Agents in the sandbox may use this computer's microphone (while they listen).
     pub sandbox_mic: bool,
+    /// Shorten the output of agents' commands with rtk: in the sandbox, and here if rtk is
+    /// installed (`shorten.rs`).
+    pub shorten_output: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +93,7 @@ impl Default for Settings {
             plugins: vec![],
             notify_agents: true,
             sandbox_mic: false,
+            shorten_output: false,
         }
     }
 }

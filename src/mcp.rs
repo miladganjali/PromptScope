@@ -86,9 +86,7 @@ impl Setup {
         for pc in self.all().filter(crate::browser::offered) {
             sum.browser = true;
             for s in pc.host_sites {
-                if !sum.host_sites.contains(&s) {
-                    sum.host_sites.push(s);
-                }
+                crate::local::add_site(&mut sum.host_sites, s);
             }
         }
         sum
@@ -372,7 +370,7 @@ impl Server {
 
     /// Whether the user lets the sandbox open this port on this computer.
     pub fn host_port_allowed(&self, port: u16) -> bool {
-        self.setup.all().any(|pc| pc.host_ports.contains(&port))
+        self.setup.all().any(|pc| pc.open_ports().contains(&port))
     }
 
     /// Whether the user lets the sandbox open this local site (`local.rs`).
@@ -380,6 +378,18 @@ impl Server {
         self.setup
             .all()
             .any(|pc| crate::local::site_listed(&pc.host_sites, host, port))
+    }
+
+    /// Why the sandbox may not open this port of a site the user listed; `None` when no
+    /// project lists the site.
+    pub fn host_site_refusal(&self, host: &str, port: u16) -> Option<String> {
+        let mut sites = vec![];
+        for s in self.setup.all().flat_map(|pc| pc.host_sites) {
+            if s.name.eq_ignore_ascii_case(host.trim_end_matches('.')) {
+                crate::local::add_site(&mut sites, s);
+            }
+        }
+        (!sites.is_empty()).then(|| crate::local::site_refusal(&sites, host, port))
     }
 
     /// Answer one HTTP request.
@@ -867,13 +877,14 @@ impl Server {
                     .as_u64()
                     .unwrap_or(600)
                     .clamp(1, 3600);
-                let (ok, out) = project
-                    .run(
+                let ran = project
+                    .run_whole(
                         &["exec", "-T", &service, "sh", "-c", &command],
                         Duration::from_secs(secs),
                     )
                     .map_err(|e| format!("{e:#}"))?;
-                if ok {
+                let out = crate::shorten::answer(&ran);
+                if ran.ok {
                     Ok(if out.trim().is_empty() {
                         "(no output)".into()
                     } else {
@@ -935,13 +946,14 @@ impl Server {
             .as_u64()
             .unwrap_or(600)
             .clamp(1, 3600);
-        let (ok, out) = host::run(&run, Duration::from_secs(secs))?;
+        let ran = host::run(&run, Duration::from_secs(secs))?;
+        let out = crate::shorten::answer(&ran);
         let out = if out.trim().is_empty() {
             "(no output)".to_string()
         } else {
             out
         };
-        if ok {
+        if ran.ok {
             Ok(out)
         } else {
             Err(format!("`{}` failed:\n{out}", run.command))
@@ -994,16 +1006,18 @@ fn host_programs(pc: &ProjectContainers) -> String {
     out.push_str(
         "\nA server you start with run_on_host (background) is open to this sandbox while it runs, at http://host.docker.internal:<port> (`localhost` here is this sandbox).\n",
     );
-    if !pc.host_ports.is_empty() {
+    let ports = pc.open_ports();
+    if !ports.is_empty() {
         out.push_str(&format!(
-            "Other ports the user opened: {}.\n",
-            ports(&pc.host_ports)
+            "Other ports the user opened, as http://host.docker.internal:<port>: {}.\n",
+            crate::local::ports_text(&ports)
         ));
     }
-    if !pc.host_sites.is_empty() {
+    let sites = pc.named_sites();
+    if !sites.is_empty() {
         out.push_str(&format!(
             "Sites on the user's computer you may open by their name, on http:// and https://: {}.\n",
-            crate::local::sites_text(&pc.host_sites)
+            crate::local::sites_text(&sites)
         ));
     }
     out
@@ -1018,10 +1032,6 @@ fn computer() -> String {
     }
     out.push_str(&format!("\nBackground runs:\n{jobs}\n"));
     out
-}
-
-fn ports(p: &[u16]) -> String {
-    p.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn done(tool: &str, service: Option<&str>) -> String {
@@ -1438,7 +1448,16 @@ mod tests {
     #[test]
     fn a_page_belongs_to_the_project_that_lists_its_site() {
         let (s, _, _dirs) = two_projects();
-        assert_eq!(s.setup.browser().host_sites, ["shop.test", "client.test"]);
+        assert_eq!(
+            s.setup.browser().host_sites,
+            ["shop.test".into(), "client.test".into()]
+        );
+        let why = s.host_site_refusal("shop.test", 5199).unwrap();
+        assert!(
+            why.contains("port 5199 is not allowed for shop.test"),
+            "{why}"
+        );
+        assert!(s.host_site_refusal("google.com", 443).is_none());
         let of = |url: &str| -> Vec<String> {
             s.setup
                 .projects_of_page(url)

@@ -24,11 +24,12 @@ use rcgen::{
 };
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::agents::Upstream;
+use crate::local::simple;
 use crate::proxy::{EventSink, Shared, forward, install_crypto};
 
 pub const CA_CERT_FILE: &str = "sandbox-ca.pem";
@@ -230,7 +231,7 @@ pub struct InterceptConfig {
 
 struct State {
     shared: Arc<Shared>,
-    ca: Ca,
+    ca: Arc<Ca>,
     expected_auth: String,
     passthrough: Vec<String>,
     company_proxy: Option<String>,
@@ -305,7 +306,7 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
     }
     let state = Arc::new(State {
         shared,
-        ca,
+        ca: Arc::new(ca),
         expected_auth: format!(
             "Basic {}",
             base64_encode(format!("{PROXY_USER}:{}", cfg.token).as_bytes())
@@ -360,12 +361,6 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
         shutdown: tx,
         tasks,
     })
-}
-
-fn simple(status: StatusCode, text: &str) -> Response<Body> {
-    let mut r = Response::new(Body::from(text.to_string()));
-    *r.status_mut() = status;
-    r
 }
 
 pub(crate) fn split_authority(authority: &str, default_port: u16) -> (String, u16) {
@@ -471,7 +466,7 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
     }
 
     // A local site the user listed (`example.com` in their hosts file): this computer's
-    // web server, by its name, on 80 or 443.
+    // web server, by its name, on a port they allow for it.
     if let Some(authority) = req.uri().authority().map(|a| a.to_string()) {
         let connect = req.method() == Method::CONNECT;
         let (host, port) = split_authority(&authority, if connect { 443 } else { 80 });
@@ -482,7 +477,7 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
         {
             if !connect {
                 return match crate::local::site_client(&host, port) {
-                    Ok(client) => crate::local::to_site(&client, req, &host, port).await,
+                    Ok(client) => crate::local::to_site(&client, req, &host, port, false).await,
                     Err(e) => simple(StatusCode::BAD_GATEWAY, &format!("PromptScope: {e}")),
                 };
             }
@@ -490,15 +485,16 @@ async fn proxy_request(st: Arc<State>, req: Request<Incoming>) -> Response<Body>
                 let Ok(upgraded) = hyper::upgrade::on(req).await else {
                     return;
                 };
-                let io = TokioIo::new(upgraded);
-                if port == 443 {
-                    intercept_site(st, io, host).await;
-                } else if let Ok(mut server) = crate::local::connect_local(port).await {
-                    let mut io = io;
-                    let _ = tokio::io::copy_bidirectional(&mut io, &mut server).await;
-                }
+                site_tunnel(st.ca.clone(), TokioIo::new(upgraded), host, port).await;
             });
             return Response::new(Body::empty());
+        }
+        if let Some(why) = st
+            .mcp
+            .as_ref()
+            .and_then(|m| m.host_site_refusal(&host, port))
+        {
+            return simple(StatusCode::FORBIDDEN, &format!("PromptScope: {why}"));
         }
     }
 
@@ -632,22 +628,43 @@ async fn intercept(
         .await;
 }
 
+/// A tunnel to a listed local site. Any port may carry https or plain http (a WebSocket, for
+/// one), so its first byte decides: a TLS handshake starts with 0x16.
+async fn site_tunnel<IO>(ca: Arc<Ca>, mut io: IO, host: String, port: u16)
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(first) = io.read_u8().await else {
+        return;
+    };
+    let (r, w) = tokio::io::split(io);
+    let mut io = tokio::io::join(std::io::Cursor::new([first]).chain(r), w);
+    if first == 0x16 {
+        intercept_site(ca, io, host, port).await;
+    } else if let Ok(mut server) = crate::local::connect_local(port).await {
+        let _ = tokio::io::copy_bidirectional(&mut io, &mut server).await;
+    }
+}
+
 /// Decrypt a tunnel to a listed local site with a certificate for its name (the sandbox
 /// trusts the CA) and send each request to this computer's web server for that name.
-async fn intercept_site(st: Arc<State>, io: TokioIo<hyper::upgrade::Upgraded>, host: String) {
-    let Ok(config) = st.ca.server_config(&host) else {
+async fn intercept_site<IO>(ca: Arc<Ca>, io: IO, host: String, port: u16)
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(config) = ca.server_config(&host) else {
         return;
     };
     let Ok(tls) = tokio_rustls::TlsAcceptor::from(config).accept(io).await else {
         return;
     };
-    let Ok(client) = crate::local::site_client(&host, 443) else {
+    let Ok(client) = crate::local::site_client(&host, port) else {
         return;
     };
     let svc = service_fn(move |req: Request<Incoming>| {
         let client = client.clone();
         let host = host.clone();
-        async move { Ok::<_, Infallible>(crate::local::to_site(&client, req, &host, 443).await) }
+        async move { Ok::<_, Infallible>(crate::local::to_site(&client, req, &host, port, true).await) }
     });
     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
         .serve_connection(TokioIo::new(tls), svc)
@@ -932,6 +949,62 @@ mod tests {
             .body(())
             .unwrap();
         assert!(!is_upgrade(&no_upgrade_header));
+    }
+
+    /// A tunnel to a site on a port of its own: https is decrypted and passed on by the
+    /// site's name, anything else goes straight through.
+    #[tokio::test]
+    async fn a_site_tunnel_takes_https_and_plain_http() {
+        use tokio_rustls::rustls;
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(Ca::load_or_create(dir.path()).unwrap());
+        let echo_host = service_fn(|req: Request<Incoming>| async move {
+            Ok::<_, Infallible>(Response::new(Body::from(
+                req.headers()["host"].to_str().unwrap().to_string(),
+            )))
+        });
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let tls = tokio_rustls::TlsAcceptor::from(ca.server_config("shop.test").unwrap());
+        tokio::spawn(async move {
+            // The first connection is https, the second plain.
+            let (s, _) = server.accept().await.unwrap();
+            let s = tls.accept(s).await.unwrap();
+            let http = hyper::server::conn::http1::Builder::new();
+            let _ = http.serve_connection(TokioIo::new(s), echo_host).await;
+            let (s, _) = server.accept().await.unwrap();
+            let _ = http.serve_connection(TokioIo::new(s), echo_host).await;
+        });
+        let ask = format!("GET / HTTP/1.1\r\nHost: shop.test:{port}\r\nConnection: close\r\n\r\n");
+        let host = format!("shop.test:{port}");
+
+        let (mut client, proxy) = tokio::io::duplex(64 * 1024);
+        let tunnel = tokio::spawn(site_tunnel(ca.clone(), proxy, "shop.test".into(), port));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert_der.clone()).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut https = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("shop.test".try_into().unwrap(), &mut client)
+            .await
+            .unwrap();
+        https.write_all(ask.as_bytes()).await.unwrap();
+        let mut got = vec![];
+        let _ = https.read_to_end(&mut got).await;
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.contains(&host), "{got}");
+        drop(https);
+        drop(client);
+        let _ = tunnel.await;
+
+        let (mut client, proxy) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(site_tunnel(ca, proxy, "shop.test".into(), port));
+        client.write_all(ask.as_bytes()).await.unwrap();
+        let mut got = vec![];
+        let _ = client.read_to_end(&mut got).await;
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.contains(&host), "{got}");
     }
 
     #[tokio::test]

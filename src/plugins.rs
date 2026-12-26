@@ -1457,6 +1457,11 @@ impl Bridge {
                     {
                         crate::browser::filter_tools(&mut a["result"]);
                     }
+                    if plugin == crate::browser::NAME
+                        && let Ok(a) = &mut answer
+                    {
+                        self.say_refusal(a);
+                    }
                     if method == "tools/call" {
                         self.record(plugin, &params, &call_outcome(&answer));
                     }
@@ -1477,6 +1482,25 @@ impl Bridge {
                     }
                 }
             }),
+        }
+    }
+
+    /// When a page did not open because the browser's proxy refused it, say why: Chrome does
+    /// not show the proxy's answer.
+    fn say_refusal(&self, answer: &mut Value) {
+        let Some(Ok(proxy)) = self.sites_proxy.get() else {
+            return;
+        };
+        let Some(content) = answer["result"]["content"].as_array_mut() else {
+            return;
+        };
+        let failed = content.iter().any(|p| {
+            p["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("ERR_TUNNEL_CONNECTION_FAILED"))
+        });
+        if failed && let Some(why) = proxy.take_refusal() {
+            content.push(json!({"type": "text", "text": why}));
         }
     }
 
@@ -1517,33 +1541,96 @@ fn call_outcome(answer: &std::result::Result<Value, String>) -> ToolResult {
 mod tests {
     use super::*;
 
-    /// The real Chrome, through the built-in browser's proxy: a site that is not listed does
-    /// not load, even when asked for without PromptScope's check. Needs Chrome, npx and the
-    /// internet; run with `cargo test -- --ignored chrome_reaches_only`.
+    /// The real Chrome, through the built-in browser's proxy: a site opens on the port allowed
+    /// for it, and neither another port nor another site does, even when asked for without
+    /// PromptScope's check. Needs Chrome and npx; run with
+    /// `cargo test -- --ignored chrome_reaches_only`.
     #[tokio::test]
     #[ignore]
     async fn chrome_reaches_only_listed_sites() {
-        let pc = crate::compose::ProjectContainers {
-            host_sites: vec!["example.com".into()],
+        let serve = || async {
+            // Not just any free port: Chrome refuses some low ones (6669, say) by itself.
+            let l = (15_199..15_299)
+                .find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok())
+                .unwrap();
+            l.set_nonblocking(true).unwrap();
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            let port = l.local_addr().unwrap().port();
+            let app = axum::Router::new().fallback(|| async {
+                axum::response::Html("<title>Shop</title><h1>It is open</h1>")
+            });
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            port
+        };
+        let (allowed, other) = (serve().await, serve().await);
+        let mut pc = crate::compose::ProjectContainers {
+            host_sites: vec![crate::local::Site {
+                name: "shop.example.com".into(),
+                ports: vec![allowed],
+            }],
             browser: true,
             ..Default::default()
         };
-        let proxy = crate::browser::start_proxy(Arc::new(move || pc.clone()))
+        let saved = Arc::new(std::sync::Mutex::new(pc.clone()));
+        let load = saved.clone();
+        let proxy = crate::browser::start_proxy(Arc::new(move || load.lock().unwrap().clone()))
             .await
             .unwrap();
         let launch = crate::browser::launch(proxy.port, None).unwrap();
         let log = std::env::temp_dir().join("promptscope-browser-test.log");
         let r = Running::start(launch, log).await.unwrap();
-        let open = |url: &str| json!({"name": "new_page", "arguments": {"url": url}});
-        let answer = r
-            .pipe
-            .request("tools/call", open("https://www.google.com/"), CALL_TIMEOUT)
-            .await
-            .unwrap();
-        let text = answer.to_string();
+        let call = |name: &'static str, args: Value| {
+            let r = &r;
+            async move {
+                let params = json!({"name": name, "arguments": args});
+                let a = r.pipe.request("tools/call", params, CALL_TIMEOUT).await;
+                a.unwrap().to_string()
+            }
+        };
+        let open = |url: String| call("new_page", json!({"url": url}));
+        let page = open(format!("http://shop.example.com:{allowed}/")).await;
+        assert!(!page.contains("ERR_"), "{page}");
+        let seen = call("take_snapshot", json!({"pageId": 2})).await;
+        assert!(seen.contains("It is open"), "{seen}");
+
+        open(format!("http://shop.example.com:{other}/")).await;
+        let why = proxy.take_refusal().unwrap();
         assert!(
-            text.contains("ERR_TUNNEL_CONNECTION_FAILED"),
-            "google.com was not refused by the proxy: {text}"
+            why.contains(&format!("port {other} is not allowed")),
+            "{why}"
+        );
+
+        // The user allows the port while Chrome is open: the same page then opens.
+        pc.host_sites[0].ports.push(other);
+        *saved.lock().unwrap() = pc;
+        let page = open(format!("http://shop.example.com:{other}/")).await;
+        assert!(!page.contains("ERR_"), "{page}");
+        let seen = call("take_snapshot", json!({"pageId": 4})).await;
+        assert!(seen.contains("It is open"), "{seen}");
+
+        // localhost is a site like any other: only on the ports listed for it.
+        open(format!("http://localhost:{allowed}/")).await;
+        let why = call("take_snapshot", json!({"pageId": 5})).await;
+        assert!(why.contains("not in the project's local sites"), "{why}");
+        saved.lock().unwrap().host_sites.push(crate::local::Site {
+            name: "localhost".into(),
+            ports: vec![allowed],
+        });
+        let page = open(format!("http://localhost:{allowed}/")).await;
+        assert!(!page.contains("ERR_"), "{page}");
+        let seen = call("take_snapshot", json!({"pageId": 6})).await;
+        assert!(seen.contains("It is open"), "{seen}");
+        open(format!("http://localhost:{other}/")).await;
+        let why = proxy.take_refusal().unwrap();
+        assert!(
+            why.contains(&format!("port {other} is not allowed for localhost")),
+            "{why}"
+        );
+
+        let google = open("https://www.google.com/".into()).await;
+        assert!(
+            google.contains("ERR_TUNNEL_CONNECTION_FAILED"),
+            "google.com was not refused by the proxy: {google}"
         );
     }
 

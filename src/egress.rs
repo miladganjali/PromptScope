@@ -59,7 +59,8 @@ pub async fn refusal(host: &str, port: u16) -> Option<String> {
     own.then(|| {
         format!(
             "PromptScope: {host} is the user's own computer, which the sandbox may not reach this way. \
-             Use host.docker.internal with a port the user opened (Sandbox → Programs on this computer)."
+             Use host.docker.internal with a port the user opened, or have the user add {host} to the \
+             project's local sites (both in PromptScope → Sandbox → Programs on this computer)."
         )
     })
 }

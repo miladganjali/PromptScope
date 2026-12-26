@@ -762,9 +762,28 @@ fn exec_agent(script: &str, input: &[u8]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// Keep a command's whole output in the sandbox, where agents can search it (the newest 20).
+/// Returns its path there.
+pub fn keep_output(text: &str) -> Result<String> {
+    const KEEP: &str = r#"set -e
+d=/tmp/promptscope-output
+mkdir -p "$d"
+f=$(mktemp "$d/$(date +%Y%m%d-%H%M%S)-XXXXXX.txt")
+cat > "$f"
+cd "$d"
+ls -1t | tail -n +21 | xargs -r rm -f --
+echo "$f""#;
+    let out = exec_agent(KEEP, text.as_bytes())?;
+    let path = String::from_utf8_lossy(&out).trim().to_string();
+    if path.is_empty() {
+        bail!("the sandbox did not keep the output");
+    }
+    Ok(path)
+}
+
 /// Gives the agents in the sandbox their MCP servers (PromptScope's own and the plugins'),
-/// the plugins' skills, a note in their instructions files and the hooks that tell
-/// PromptScope when they finish (`notify.rs`), in each agent's own settings,
+/// the plugins' skills, a note in their instructions files, the hooks that tell PromptScope
+/// when they finish (`notify.rs`) and rtk's hooks (shorter command output), in each agent's own settings,
 /// keeping everything else in those files. It removes the servers and skills it gave before
 /// that are gone now (it keeps their names in ~/.promptscope). A file it cannot read (JSON
 /// with comments, say) is left alone. `PAYLOAD` (base64 JSON) is put in front of it.
@@ -1018,16 +1037,31 @@ def put_notify():
         write(NOTIFY, NOTIFY_SCRIPT)
     os.chmod(NOTIFY, 0o755)
 
-def is_ours(group):
+def runs(group, command):
     hs = group.get("hooks") if isinstance(group, dict) else None
-    return isinstance(hs, list) and any(isinstance(h, dict) and NOTIFY in str(h.get("command", "")) for h in hs)
+    return isinstance(hs, list) and any(isinstance(h, dict) and command in str(h.get("command", "")) for h in hs)
 
-def edit_claude_hooks(path):
+# rtk's hooks rewrite a command ("git status" to "rtk git status"), whose output is then short.
+# Ours are known by RTK's path. The user's own ("rtk hook ...", from rtk init) are left alone,
+# and then ours are not added. rtk may be missing in an image from before it was in there.
+RTK = "/usr/local/bin/rtk"
+rtk_on = P["rtk"] and os.path.exists(RTK)
+
+def notify_hook(event, kind):
+    return (event, NOTIFY, {"hooks": [{"type": "command", "command": NOTIFY + " claude " + kind, "timeout": 5}]}, notify_on)
+
+def rtk_hook(event, matcher, agent, after=""):
+    hook = {"type": "command", "command": RTK + " hook " + agent + after}
+    return (event, RTK, {"matcher": matcher, "hooks": [hook]}, rtk_on)
+
+# wanted: (event, the text our command contains, the group with our hook, whether it is on).
+def edit_hooks(path, wanted):
+    any_on = any(on for _, _, _, on in wanted)
     try:
         with open(path) as f:
             data = json.load(f)
     except FileNotFoundError:
-        if not notify_on:
+        if not any_on:
             return
         data = {}
     except Exception:
@@ -1037,23 +1071,22 @@ def edit_claude_hooks(path):
     before = json.dumps(data, sort_keys=True)
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
-        if not notify_on:
+        if not any_on:
             return
         hooks = {}
-    for event, kind in (("Stop", "done"), ("Notification", "waiting")):
+    for event, mark, ours, on in wanted:
         groups = hooks.get(event)
         if not isinstance(groups, list):
-            if not notify_on:
+            if not on:
                 continue
             groups = []
-        ours = {"hooks": [{"type": "command", "command": NOTIFY + " claude " + kind, "timeout": 5}]}
-        at = [i for i, g in enumerate(groups) if is_ours(g)]
+        at = [i for i, g in enumerate(groups) if runs(g, mark)]
         groups = [g for i, g in enumerate(groups) if i not in at[1:]]
-        if at and notify_on:
+        if at and on:
             groups[at[0]] = ours
         elif at:
             del groups[at[0]]
-        elif notify_on:
+        elif on and not (mark == RTK and any(runs(g, "rtk hook ") for g in groups)):
             groups.append(ours)
         if groups:
             hooks[event] = groups
@@ -1092,13 +1125,64 @@ def edit_codex_notify(path):
         write(path, new)
 
 put_notify()
-edit_claude_hooks(home + "/.claude/settings.json")
+CLAUDE_HOOKS = [notify_hook("Stop", "done"), notify_hook("Notification", "waiting"),
+                rtk_hook("PreToolUse", "Bash", "claude")]
+CODEX_HOOKS = [rtk_hook("PreToolUse", "Bash", "codex")]
+edit_hooks(home + "/.claude/settings.json", CLAUDE_HOOKS)
+edit_hooks(home + "/.codex/hooks.json", CODEX_HOOKS)
 edit_codex_notify(home + "/.codex/config.toml")
 for d in account_dirs:
-    edit_claude_hooks(d + "/claude/settings.json")
+    edit_hooks(d + "/claude/settings.json", CLAUDE_HOOKS)
+    edit_hooks(d + "/codex/hooks.json", CODEX_HOOKS)
     edit_codex_notify(d + "/codex/config.toml")
+# rtk tells Gemini to ask the user about every command, rewritten or not, whatever they allowed.
+# Without that, Gemini goes by its own rules, as for any command.
+edit_hooks(home + "/.gemini/settings.json", [rtk_hook(
+    "BeforeTool", "run_shell_command", "gemini", " | sed -E 's/\"decision\":\"ask_user\",?//'")])
+
+# Copilot reads every file in its hooks folder: ours is a file of its own.
+def edit_copilot():
+    path = home + "/.copilot/hooks/promptscope-rtk.json"
+    theirs = home + "/.copilot/hooks/rtk-rewrite.json"
+    if rtk_on and not os.path.exists(theirs):
+        hook = {"type": "command", "command": RTK + " hook copilot", "cwd": ".", "timeout": 5}
+        text = json.dumps({"version": 1, "hooks": {"PreToolUse": [hook]}}, indent=2) + NL
+        try:
+            with open(path) as f:
+                old = f.read()
+        except FileNotFoundError:
+            old = ""
+        if old != text:
+            write(path, text)
+    elif os.path.exists(path):
+        os.remove(path)
+        changed.append(path.replace(home, "~"))
+
+edit_copilot()
 print(", ".join(changed))
 "#;
+
+/// PromptScope's own MCP servers the agents get. An agent reads its servers when it starts, so
+/// only one that is added needs a new session; what the servers allow is read on every call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OwnServers {
+    pub promptscope: bool,
+    pub chrome: bool,
+}
+
+impl OwnServers {
+    /// Whether agents that started with `before` must start again to have all of these.
+    pub fn need_new_session(self, before: OwnServers) -> bool {
+        (self.promptscope && !before.promptscope) || (self.chrome && !before.chrome)
+    }
+}
+
+pub fn own_servers(projects: &[ProjectSettings]) -> OwnServers {
+    OwnServers {
+        promptscope: projects.iter().any(|(_, pc)| pc.offers_tools()),
+        chrome: projects.iter().any(|(_, pc)| crate::browser::offered(pc)),
+    }
+}
 
 /// The script with what to give the agents in front of it.
 fn agents_script(
@@ -1106,12 +1190,14 @@ fn agents_script(
     plugins: &crate::plugins::ForAgents,
     accounts: &[crate::accounts::Account],
     notify: bool,
+    shorten: bool,
 ) -> String {
     let mut servers = serde_json::Map::new();
-    if projects.iter().any(|(_, pc)| pc.offers_tools()) {
+    let own = own_servers(projects);
+    if own.promptscope {
         servers.insert("promptscope".into(), crate::mcp::URL.into());
     }
-    if projects.iter().any(|(_, pc)| crate::browser::offered(pc)) {
+    if own.chrome {
         servers.insert(
             crate::browser::NAME.into(),
             crate::plugins::url(crate::browser::NAME, crate::browser::NAME).into(),
@@ -1148,6 +1234,7 @@ fn agents_script(
         "skills": skills,
         "accounts": accounts,
         "notify": notify,
+        "rtk": shorten,
     });
     format!(
         "PAYLOAD = \"{}\"\n{REGISTER_MCP}",
@@ -1165,10 +1252,11 @@ pub fn configure_agents(
     accounts: &[crate::accounts::Account],
 ) -> Result<String> {
     let given = crate::plugins::for_agents(&crate::settings::plugins_dir(), plugins);
-    let notify = crate::settings::Settings::load().notify_agents;
+    let settings = crate::settings::Settings::load();
+    let (notify, shorten) = (settings.notify_agents, settings.shorten_output);
     let out = exec_agent(
         "python3 -",
-        agents_script(projects, &given, accounts, notify).as_bytes(),
+        agents_script(projects, &given, accounts, notify, shorten).as_bytes(),
     )?;
     install_docker_hint(projects)?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
@@ -1267,40 +1355,47 @@ fn project_note(pc: &crate::compose::ProjectContainers, path: &str) -> String {
             ));
         }
     }
-    if !pc.host_programs.is_empty() || !pc.host_ports.is_empty() {
+    let open_ports = pc.open_ports();
+    if !pc.host_programs.is_empty() || !open_ports.is_empty() {
         let mut line = String::from(
             "- **Servers on the user's computer:** open them from here at \
              `http://host.docker.internal:<port>`. The ports a server you started with \
              `run_on_host` (background) listens on are open while it runs; `host_output` shows \
              them.",
         );
-        if !pc.host_ports.is_empty() {
-            let ports = pc
-                .host_ports
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+        if !open_ports.is_empty() {
+            let ports = crate::local::ports_text(&open_ports);
             line.push_str(&format!(" The user also opened: {ports}."));
         }
         line.push_str(" `localhost` here is this sandbox, not the user's computer.\n");
         n.push_str(&line);
     }
-    if !pc.host_sites.is_empty() {
+    let named = pc.named_sites();
+    if !named.is_empty() {
         n.push_str(&format!(
             "- **Sites on the user's computer: {}.** Open them by their name as usual \
              (`http://` or `https://`): the user's own web server answers for them. https \
-             works without `-k`.\n",
-            crate::local::sites_text(&pc.host_sites)
+             works without `-k`. Only the ports named here are open; 80 and 443 when none are. The user may \
+             change this list while you work, which applies at once: `host_programs` shows it as \
+             it is now. If they say they added a site or port, just open it.\n",
+            crate::local::sites_text(&named)
         ));
     }
     if crate::browser::offered(pc) {
+        let sites = crate::local::sites_text(&pc.host_sites);
+        let localhost = if named.len() < pc.host_sites.len() {
+            " In that Chrome `localhost` is the user's computer: open `http://localhost:<port>` \
+             there, and the same server from this sandbox at \
+             `http://host.docker.internal:<port>`."
+        } else {
+            ""
+        };
         n.push_str(&format!(
-            "- **A Chrome on the user's computer** (the `{}` MCP tools) opens only those \
-             sites. When the user points at a part of the site, open the page there \
+            "- **A Chrome on the user's computer** (the `{}` MCP tools) opens only these \
+             sites: {sites}.{localhost} When the user points at a part of the site, open the page there \
              (`navigate_page`, `take_screenshot`, `take_snapshot`), find that part, then change \
              the files in {path} and look again. Other sites, local files and Chrome's own \
-             pages are refused.\n\
+             pages are refused, until the user adds the site (no new session needed).\n\
              - **The user's comments on the page:** the user points at parts of the site by \
              leaving comments in that Chrome's DevTools, on an element or a network request. \
              Whenever you open a page of the site, also call `open_devtools`, so they can. \
@@ -1908,6 +2003,58 @@ pub fn intercept_config(
 mod tests {
 
     #[test]
+    fn localhost_is_the_users_computer_only_in_their_chrome() {
+        let localhost = crate::local::parse_site("http://localhost:5173/").unwrap();
+        assert_eq!(localhost, ("localhost".to_string(), Some(5173)));
+        let pc = crate::compose::ProjectContainers {
+            browser: true,
+            host_ports: vec![8081],
+            host_sites: vec![
+                "shop.test".into(),
+                crate::local::Site {
+                    name: localhost.0,
+                    ports: vec![5173, 8081],
+                },
+            ],
+            ..Default::default()
+        };
+        // The sandbox reaches the same ports under this computer's name there.
+        assert_eq!(pc.open_ports(), [5173, 8081]);
+        assert_eq!(pc.named_sites(), ["shop.test".into()]);
+        let n = agent_note(&at(&pc), &Default::default());
+        assert!(n.contains("opened: 5173, 8081"), "{n}");
+        assert!(
+            n.contains("Sites on the user's computer: shop.test."),
+            "{n}"
+        );
+        assert!(
+            n.contains("only these sites: shop.test, localhost (ports 5173, 8081). In that Chrome"),
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn only_a_new_server_needs_a_new_session() {
+        let with = |browser: bool, sites: &[&str]| {
+            own_servers(&at(&crate::compose::ProjectContainers {
+                browser,
+                host_sites: sites.iter().map(|s| (*s).into()).collect(),
+                ..Default::default()
+            }))
+        };
+        let (none, sites, chrome) = (
+            with(false, &[]),
+            with(false, &["a.test"]),
+            with(true, &["a.test"]),
+        );
+        assert!(sites.need_new_session(none));
+        assert!(chrome.need_new_session(sites));
+        // Another site, or one less, is read on the next call.
+        assert!(!with(true, &["a.test", "b.test"]).need_new_session(chrome));
+        assert!(!sites.need_new_session(chrome));
+    }
+
+    #[test]
     fn the_agent_note_says_what_reaches_the_users_computer() {
         let mut pc = crate::compose::ProjectContainers::default();
         pc.host_programs.push(crate::compose::HostProgram {
@@ -2291,7 +2438,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(agents_script(&at(pc), plugins, accounts, notify).as_bytes())
+                .write_all(agents_script(&at(pc), plugins, accounts, notify, false).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
@@ -2466,7 +2613,7 @@ mod tests {
                 .stdin
                 .take()
                 .unwrap()
-                .write_all(agents_script(&at(&pc), &none, &work, notify).as_bytes())
+                .write_all(agents_script(&at(&pc), &none, &work, notify, false).as_bytes())
                 .unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(
@@ -2550,6 +2697,109 @@ mod tests {
             codex
         );
         assert_eq!(run(false).trim(), "");
+    }
+
+    /// rtk's hooks: added next to the user's own, kept once, taken away again; not added when
+    /// the user has set up rtk there, or when the image has no rtk.
+    #[test]
+    fn rtk_hooks_add_and_remove_only_their_own() {
+        let Some(python) = ["python3", "python"].into_iter().find(|p| {
+            Command::new(p)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }) else {
+            return; // no Python here; the sandbox has it
+        };
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let write = |p: &str, text: &str| {
+            std::fs::create_dir_all(h.join(p).parent().unwrap()).unwrap();
+            std::fs::write(h.join(p), text).unwrap();
+        };
+        let read_json = |p: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(h.join(p)).unwrap()).unwrap()
+        };
+        let own = r#"{"model": "opus", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "say hi"}]}]}}"#;
+        write(".claude/settings.json", own);
+        write(".gemini/settings.json", r#"{"theme": "dark"}"#);
+        // The account's Codex has the user's own rtk hook.
+        let theirs = r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook codex"}]}]}}"#;
+        write(".accounts/work/codex/hooks.json", theirs);
+        let work = [crate::accounts::Account {
+            name: "Work".into(),
+            slug: "work".into(),
+        }];
+        let rtk = h.join("rtk").to_string_lossy().replace('\\', "/");
+        let run = |shorten: bool| {
+            let none = crate::plugins::ForAgents::default();
+            let script = agents_script(&at(&Default::default()), &none, &work, false, shorten)
+                .replace("/usr/local/bin/rtk", &rtk);
+            let mut child = Command::new(python)
+                .arg("-")
+                .env("HOME", h)
+                .env("USERPROFILE", h)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(script.as_bytes()).unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(out.status.success(), "{err}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run(true);
+        assert!(!h.join(".codex/hooks.json").exists(), "no rtk in the image");
+
+        write("rtk", "");
+        run(true);
+        let hook = |file: &str, event: &str, i: usize| {
+            read_json(file)["hooks"][event][i]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let pre = "PreToolUse";
+        assert_eq!(hook(".claude/settings.json", pre, 0), "say hi");
+        for (file, i) in [
+            (".claude/settings.json", 1),
+            (".accounts/work/claude/settings.json", 0),
+        ] {
+            assert_eq!(hook(file, pre, i), format!("{rtk} hook claude"));
+        }
+        assert_eq!(
+            hook(".codex/hooks.json", pre, 0),
+            format!("{rtk} hook codex")
+        );
+        let gemini = hook(".gemini/settings.json", "BeforeTool", 0);
+        assert!(
+            gemini.starts_with(&format!("{rtk} hook gemini | sed ")),
+            "{gemini}"
+        );
+        assert_eq!(
+            read_json(".copilot/hooks/promptscope-rtk.json")["hooks"][pre][0]["command"],
+            format!("{rtk} hook copilot")
+        );
+        // Again: nothing changes.
+        assert_eq!(run(true), "");
+
+        run(false);
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(read_json(".claude/settings.json"), json(own));
+        assert_eq!(
+            read_json(".gemini/settings.json"),
+            json(r#"{"theme": "dark"}"#)
+        );
+        assert_eq!(read_json(".codex/hooks.json"), json("{}"));
+        assert!(!h.join(".copilot/hooks/promptscope-rtk.json").exists());
+        // Theirs was never touched.
+        let codex = std::fs::read_to_string(h.join(".accounts/work/codex/hooks.json")).unwrap();
+        assert_eq!(codex, theirs);
+        assert_eq!(run(false), "");
     }
 
     #[test]

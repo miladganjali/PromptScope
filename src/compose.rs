@@ -82,13 +82,31 @@ pub struct ProjectContainers {
     /// a dev server started with `run_on_host`, for example.
     pub host_ports: Vec<u16>,
     /// Sites on this computer the sandbox may open by their name (`example.com`, which the
-    /// hosts file points here), on ports 80 and 443 (`local.rs`).
-    pub host_sites: Vec<String>,
+    /// hosts file points here), on the ports allowed for each (`local.rs`).
+    pub host_sites: Vec<crate::local::Site>,
     /// Give agents a Chrome on this computer that opens only `host_sites` (`browser.rs`).
     pub browser: bool,
 }
 
 impl ProjectContainers {
+    /// The ports the sandbox may open on this computer as `host.docker.internal`: the user's
+    /// "Other ports", and those of `localhost` when it is one of the sites.
+    pub fn open_ports(&self) -> Vec<u16> {
+        let mut ports = self.host_ports.clone();
+        let own = |s: &&crate::local::Site| s.name == crate::local::LOCALHOST;
+        ports.extend(self.host_sites.iter().filter(own).flat_map(|s| &s.ports));
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// The sites the sandbox opens by their name: all but `localhost`, which is itself there.
+    pub fn named_sites(&self) -> Vec<crate::local::Site> {
+        let mut sites = self.host_sites.clone();
+        sites.retain(|s| s.name != crate::local::LOCALHOST);
+        sites
+    }
+
     /// Whether agents in the sandbox get the PromptScope MCP server at all.
     pub fn offers_tools(&self) -> bool {
         self.enabled
@@ -210,6 +228,11 @@ impl Project {
     /// the end of the combined output.
     pub fn run(&self, args: &[&str], timeout: Duration) -> Result<(bool, String)> {
         run_capped(self.command(args), timeout)
+    }
+
+    /// Run `docker compose <args>` for its whole output.
+    pub fn run_whole(&self, args: &[&str], timeout: Duration) -> Result<Ran> {
+        run_whole(self.command(args), timeout)
     }
 
     /// The resolved configuration, as `docker compose config` prints it. Env files are not
@@ -727,24 +750,62 @@ fn run_full(mut cmd: std::process::Command, timeout: Duration) -> Result<Output>
     })
 }
 
-/// Run a command, killing it after `timeout`. Returns success and the last 16,000
-/// characters of stdout and stderr (tool results go to a model, so they stay short).
-pub fn run_capped(cmd: std::process::Command, timeout: Duration) -> Result<(bool, String)> {
-    let o = run_full(cmd, timeout)?;
-    let out = cap_output(&o.stdout, &o.stderr);
-    match o.ok {
-        Some(ok) => Ok((ok, out)),
-        None => Ok((
-            false,
-            format!("{out}\n(stopped after {} seconds)", timeout.as_secs()),
-        )),
+/// A tool result an agent reads should not be longer than this.
+const CAP: usize = 16_000;
+
+/// A command that ended, with everything it printed.
+#[derive(Debug)]
+pub struct Ran {
+    pub ok: bool,
+    pub text: String,
+    /// Why PromptScope or a limit ended it, if one did.
+    pub stopped: Option<String>,
+}
+
+impl Ran {
+    pub fn is_cut(&self) -> bool {
+        self.text.chars().count() > CAP
+    }
+
+    /// The last 16,000 characters, and why it was stopped.
+    pub fn capped(&self) -> String {
+        let mut out = self.text.clone();
+        if self.is_cut() {
+            let skip = out.chars().count() - CAP;
+            out = format!(
+                "…(earlier output cut)\n{}",
+                out.chars().skip(skip).collect::<String>()
+            );
+        }
+        if let Some(why) = &self.stopped {
+            out.push_str(&format!("\n({why})"));
+        }
+        out
     }
 }
 
-/// Standard output then error, cut to the last 16 000 characters: a tool result an agent
-/// reads should not be longer.
-pub fn cap_output(stdout: &str, stderr: &str) -> String {
-    const CAP: usize = 16_000;
+/// Run a command, killing it after `timeout`.
+fn run_whole(cmd: std::process::Command, timeout: Duration) -> Result<Ran> {
+    let o = run_full(cmd, timeout)?;
+    Ok(Ran {
+        ok: o.ok == Some(true),
+        text: both(&o.stdout, &o.stderr),
+        stopped: o
+            .ok
+            .is_none()
+            .then(|| format!("stopped after {} seconds", timeout.as_secs())),
+    })
+}
+
+/// Run a command, killing it after `timeout`. Returns success and the last 16,000
+/// characters of stdout and stderr (tool results go to a model, so they stay short).
+pub fn run_capped(cmd: std::process::Command, timeout: Duration) -> Result<(bool, String)> {
+    let r = run_whole(cmd, timeout)?;
+    Ok((r.ok, r.capped()))
+}
+
+/// Standard output, then error.
+pub fn both(stdout: &str, stderr: &str) -> String {
     let mut out = String::new();
     for text in [stdout, stderr] {
         if !text.trim().is_empty() {
@@ -753,13 +814,6 @@ pub fn cap_output(stdout: &str, stderr: &str) -> String {
             }
             out.push_str(text);
         }
-    }
-    if out.chars().count() > CAP {
-        let skip = out.chars().count() - CAP;
-        out = format!(
-            "…(earlier output cut)\n{}",
-            out.chars().skip(skip).collect::<String>()
-        );
     }
     out
 }

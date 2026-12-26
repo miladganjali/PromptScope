@@ -8,6 +8,7 @@ use super::theme::{self, pal, primary_button};
 use super::{App, code_box};
 use crate::compose::{AllowedRun, HostProgram};
 use crate::host::{self, Answer};
+use crate::local::{self, Site, ports_text};
 
 #[derive(Default)]
 pub(super) struct HostState {
@@ -15,12 +16,174 @@ pub(super) struct HostState {
     /// The name typed in the Add field.
     add: String,
     note: Option<(bool, String)>,
+    /// Whether the last change reached the agents in the sandbox, and if they must start again.
+    pub(super) applied: Option<(bool, String)>,
     /// What the ports field shows, kept while the user types.
     ports: Option<String>,
-    /// What the local sites field shows, kept while the user types.
-    sites: Option<String>,
+    /// The open window that adds or edits a local site.
+    site: Option<SiteForm>,
     /// The request the window last asked for attention for.
     alerted: Option<u64>,
+}
+
+/// What the user fills in to add or edit a local site.
+struct SiteForm {
+    /// The site edited, by its place in the list; `None` adds one.
+    index: Option<usize>,
+    name: String,
+    ports: String,
+    error: Option<String>,
+    /// Names the hosts file points here that are not in the list yet.
+    known: Vec<String>,
+    /// Just opened: the domain field takes the keyboard.
+    opened: bool,
+}
+
+impl SiteForm {
+    fn add(sites: &[Site]) -> Self {
+        let mut known = local::hosts_file_sites();
+        known.retain(|n| !sites.iter().any(|s| s.name == *n));
+        Self {
+            index: None,
+            name: String::new(),
+            ports: ports_text(&local::SITE_PORTS),
+            error: None,
+            known,
+            opened: true,
+        }
+    }
+
+    fn edit(index: usize, site: &Site) -> Self {
+        Self {
+            index: Some(index),
+            name: site.name.clone(),
+            ports: ports_text(&site.ports),
+            error: None,
+            known: vec![],
+            opened: true,
+        }
+    }
+
+    /// Put the site in the list, or say why it can't be.
+    fn save(&self, sites: &mut Vec<Site>) -> Result<(), String> {
+        let (name, port) = local::parse_site(&self.name)?;
+        let mut ports = parse_ports(&self.ports)?;
+        // A pasted address with a port: that one is meant too.
+        ports.extend(port);
+        ports.sort_unstable();
+        ports.dedup();
+        if ports.is_empty() {
+            return Err("Give at least one port, e.g. 80, 443".into());
+        }
+        let taken = sites
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.name == name && Some(i) != self.index);
+        if taken {
+            return Err(format!("{name} is already in the list: edit it there."));
+        }
+        let site = Site { name, ports };
+        match self.index.and_then(|i| sites.get_mut(i)) {
+            Some(s) => *s = site,
+            None => sites.push(site),
+        }
+        Ok(())
+    }
+
+    /// Draw the window. `Some(true)` to save, `Some(false)` to close.
+    fn show(&mut self, ctx: &egui::Context) -> Option<bool> {
+        let mut answer = None;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(16);
+        let window = egui::Modal::new(egui::Id::unique("local-site")).frame(frame);
+        let modal = window.show(ctx, |ui| {
+            let p = pal(ui);
+            ui.set_width(360.0);
+            ui.label(
+                RichText::new(if self.index.is_some() {
+                    "Edit local site"
+                } else {
+                    "Add a local site"
+                })
+                .strong()
+                .size(17.0),
+            );
+            ui.add_space(8.0);
+            let mut enter = false;
+            let mut field = |ui: &mut egui::Ui, title: &str, text: &mut String, hint: &str| {
+                let label = ui.label(RichText::new(title).strong());
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                r
+            };
+            let name = field(ui, "Domain", &mut self.name, "e.g. example.com or localhost");
+            if std::mem::take(&mut self.opened) {
+                name.request_focus();
+            }
+            let typed = self.name.trim().to_ascii_lowercase();
+            let offer: Vec<&String> = self
+                .known
+                .iter()
+                .filter(|n| n.contains(&typed) && **n != typed)
+                .take(6)
+                .collect();
+            if !offer.is_empty() {
+                ui.label(
+                    RichText::new("In your hosts file:")
+                        .small()
+                        .color(p.muted),
+                );
+                let mut pick = None;
+                for n in offer {
+                    if ui
+                        .link(RichText::new(n).monospace())
+                        .on_hover_text("Use this domain")
+                        .clicked()
+                    {
+                        pick = Some(n.clone());
+                    }
+                }
+                if let Some(n) = pick {
+                    self.name = n;
+                }
+            }
+            ui.add_space(6.0);
+            field(ui, "Allowed ports", &mut self.ports, "e.g. 80, 443, 5173");
+            ui.label(
+                RichText::new(
+                    "80 is http and 443 is https. Add the port of a dev server that uses this domain, e.g. 5173.",
+                )
+                .small()
+                .color(p.muted),
+            );
+            if let Some(e) = &self.error {
+                ui.add_space(4.0);
+                theme::note(ui, e, p.error, p.text);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let save = if self.index.is_some() { "Save" } else { "Add" };
+                if ui.add(primary_button(&p, save)).clicked() || enter {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        // Esc, or a click outside; not one that loses what was typed.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            || (modal.should_close() && self.name.is_empty())
+        {
+            answer = Some(false);
+        }
+        answer
+    }
 }
 
 impl HostState {
@@ -63,7 +226,8 @@ impl App {
             parts.push(format!("ports {}", ports_text(&pc.host_ports)));
         }
         if !pc.host_sites.is_empty() {
-            parts.push(crate::local::sites_text(&pc.host_sites));
+            let names: Vec<&str> = pc.host_sites.iter().map(|s| s.name.as_str()).collect();
+            parts.push(names.join(", "));
             if crate::browser::offered(&pc) {
                 parts.push("Chrome".into());
             }
@@ -245,30 +409,44 @@ impl App {
                 ui.label(RichText::new("Local sites").strong());
                 ui.label(
                 RichText::new(
-                    "Sites your hosts file points at this computer (e.g. example.com). Agents open them by their name, on http:// and https://; your web server here answers.",
+                    "Sites your hosts file points at this computer (e.g. example.com), or localhost for a dev server. Agents open them by their name, on the ports you allow for each; your web server here answers.",
                 )
                 .small()
                 .color(p.muted),
             );
-                let shown = crate::local::sites_text(&pc.host_sites);
-                let text = self.host.sites.get_or_insert_with(|| shown.clone());
-                let field = ui.add(
-                    egui::TextEdit::singleline(text)
-                        .hint_text("e.g. example.com, shop.test")
-                        .desired_width(280.0),
-                );
-                if field.lost_focus() {
-                    match crate::local::parse_sites(text) {
-                        Ok(list) => {
-                            if list != pc.host_sites {
-                                pc.host_sites = list;
-                                changed = true;
-                            }
-                            self.host.sites = None;
-                        }
-                        Err(e) => self.host.note = Some((true, e)),
-                    }
+                let mut remove = None;
+                for (i, site) in pc.host_sites.iter().enumerate() {
+                    ui.push_id(("site", i), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&site.name).strong().monospace())
+                                .truncate(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("ports {}", ports_text(&site.ports)))
+                                    .small()
+                                    .color(p.muted),
+                            );
+                            let buttons = egui::Layout::right_to_left(egui::Align::Center);
+                            ui.with_layout(buttons, |ui| {
+                                if ui.small_button("✕").on_hover_text("Remove").clicked() {
+                                    remove = Some(i);
+                                }
+                                if ui.small_button("Edit").clicked() {
+                                    self.host.site = Some(SiteForm::edit(i, site));
+                                }
+                            });
+                        });
+                    });
                 }
+                if let Some(i) = remove {
+                    pc.host_sites.remove(i);
+                    changed = true;
+                }
+                if ui.button("Add a site…").clicked() {
+                    self.host.site = Some(SiteForm::add(&pc.host_sites));
+                }
+                ui.add_space(4.0);
                 ui.add_enabled_ui(!pc.host_sites.is_empty(), |ui| {
                     changed |= ui
                         .checkbox(
@@ -279,7 +457,7 @@ impl App {
                 });
                 ui.label(
                 RichText::new(
-                    "A separate Chrome (no sign-ins or cookies of yours) that opens only the sites above: other sites, local files and Chrome's own pages are refused. Needs Chrome and Node.js (npx). Agents start new sessions to get it.",
+                    "A separate Chrome (no sign-ins or cookies of yours) that opens only the sites above: other sites, local files and Chrome's own pages are refused. Needs Chrome and Node.js (npx). Agents get it in a new session. Sites and ports you change after that apply at once.",
                 )
                 .small()
                 .color(p.muted),
@@ -293,15 +471,33 @@ impl App {
                     .color(p.accent),
                 );
                 }
+                if let Some((is_err, msg)) = &self.host.applied {
+                    let c = if *is_err { p.error } else { p.accent };
+                    theme::note(ui, msg, c, p.text);
+                }
             },
         );
         self.host.open = open;
-        if changed {
-            self.settings.set_containers(pc.clone());
-            self.save();
-            if self.shown_in_sandbox().is_some() && (before || pc.offers_tools()) {
-                self.containers_register(pc);
+        if let Some(form) = &mut self.host.site {
+            match form.show(ui.ctx()) {
+                Some(true) => match form.save(&mut pc.host_sites) {
+                    Ok(()) => {
+                        self.host.site = None;
+                        changed = true;
+                    }
+                    Err(e) => form.error = Some(e),
+                },
+                Some(false) => self.host.site = None,
+                None => {}
             }
+        }
+        if changed {
+            self.host.applied = None;
+            if self.shown_in_sandbox().is_some() && (before || pc.offers_tools()) {
+                self.containers_register(pc.clone(), true);
+            }
+            self.settings.set_containers(pc);
+            self.save();
         }
     }
 
@@ -400,14 +596,6 @@ impl App {
     }
 }
 
-fn ports_text(ports: &[u16]) -> String {
-    ports
-        .iter()
-        .map(u16::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// `8080, 5173` (spaces or commas) as a sorted list.
 fn parse_ports(text: &str) -> Result<Vec<u16>, String> {
     let mut out = vec![];
@@ -445,15 +633,33 @@ fn add_program(
         ask: true,
         allowed: vec![],
     });
-    Some((
-        false,
-        format!("Added `{name}` ({shown}). Agents see it in a new session."),
-    ))
+    Some((false, format!("Added `{name}` ({shown}).")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_site_is_added_and_edited() {
+        let mut sites = vec![];
+        let mut form = SiteForm::add(&sites);
+        assert!(form.save(&mut sites).is_err(), "no name");
+        form.name = "http://Shop.test:5199/cart".into();
+        form.save(&mut sites).unwrap();
+        assert_eq!(sites[0].name, "shop.test");
+        assert_eq!(sites[0].ports, [80, 443, 5199]);
+        assert!(form.save(&mut sites).unwrap_err().contains("already"));
+
+        let mut form = SiteForm::edit(0, &sites[0]);
+        assert_eq!(form.ports, "80, 443, 5199");
+        form.ports = " ".into();
+        assert!(form.save(&mut sites).unwrap_err().contains("one port"));
+        form.ports = "8080".into();
+        form.save(&mut sites).unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].ports, [8080]);
+    }
 
     #[test]
     fn ports_are_parsed() {
