@@ -16,6 +16,8 @@ pub(super) struct HostState {
     /// The name typed in the Add field.
     add: String,
     note: Option<(bool, String)>,
+    /// Whether the last change reached the agents in the sandbox, and if they must start again.
+    pub(super) applied: Option<(bool, String)>,
     /// What the ports field shows, kept while the user types.
     ports: Option<String>,
     /// The open window that adds or edits a local site.
@@ -455,7 +457,7 @@ impl App {
                 });
                 ui.label(
                 RichText::new(
-                    "A separate Chrome (no sign-ins or cookies of yours) that opens only the sites above: other sites, local files and Chrome's own pages are refused. Needs Chrome and Node.js (npx). Agents start new sessions to get it.",
+                    "A separate Chrome (no sign-ins or cookies of yours) that opens only the sites above: other sites, local files and Chrome's own pages are refused. Needs Chrome and Node.js (npx). Agents get it in a new session. Sites and ports you change after that apply at once.",
                 )
                 .small()
                 .color(p.muted),
@@ -468,6 +470,10 @@ impl App {
                     .small()
                     .color(p.accent),
                 );
+                }
+                if let Some((is_err, msg)) = &self.host.applied {
+                    let c = if *is_err { p.error } else { p.accent };
+                    theme::note(ui, msg, c, p.text);
                 }
             },
         );
@@ -486,11 +492,12 @@ impl App {
             }
         }
         if changed {
-            self.settings.set_containers(pc.clone());
-            self.save();
+            self.host.applied = None;
             if self.shown_in_sandbox().is_some() && (before || pc.offers_tools()) {
-                self.containers_register(pc);
+                self.containers_register(pc.clone(), true);
             }
+            self.settings.set_containers(pc);
+            self.save();
         }
     }
 
@@ -626,10 +633,7 @@ fn add_program(
         ask: true,
         allowed: vec![],
     });
-    Some((
-        false,
-        format!("Added `{name}` ({shown}). Agents see it in a new session."),
-    ))
+    Some((false, format!("Added `{name}` ({shown}).")))
 }
 
 #[cfg(test)]

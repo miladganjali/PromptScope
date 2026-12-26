@@ -1563,7 +1563,7 @@ mod tests {
             port
         };
         let (allowed, other) = (serve().await, serve().await);
-        let pc = crate::compose::ProjectContainers {
+        let mut pc = crate::compose::ProjectContainers {
             host_sites: vec![crate::local::Site {
                 name: "shop.example.com".into(),
                 ports: vec![allowed],
@@ -1571,7 +1571,9 @@ mod tests {
             browser: true,
             ..Default::default()
         };
-        let proxy = crate::browser::start_proxy(Arc::new(move || pc.clone()))
+        let saved = Arc::new(std::sync::Mutex::new(pc.clone()));
+        let load = saved.clone();
+        let proxy = crate::browser::start_proxy(Arc::new(move || load.lock().unwrap().clone()))
             .await
             .unwrap();
         let launch = crate::browser::launch(proxy.port, None).unwrap();
@@ -1597,6 +1599,14 @@ mod tests {
             why.contains(&format!("port {other} is not allowed")),
             "{why}"
         );
+
+        // The user allows the port while Chrome is open: the same page then opens.
+        pc.host_sites[0].ports.push(other);
+        *saved.lock().unwrap() = pc;
+        let page = open(format!("http://shop.example.com:{other}/")).await;
+        assert!(!page.contains("ERR_"), "{page}");
+        let seen = call("take_snapshot", json!({"pageId": 4})).await;
+        assert!(seen.contains("It is open"), "{seen}");
 
         let google = open("https://www.google.com/".into()).await;
         assert!(

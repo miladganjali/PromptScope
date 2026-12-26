@@ -1162,6 +1162,28 @@ edit_copilot()
 print(", ".join(changed))
 "#;
 
+/// PromptScope's own MCP servers the agents get. An agent reads its servers when it starts, so
+/// only one that is added needs a new session; what the servers allow is read on every call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OwnServers {
+    pub promptscope: bool,
+    pub chrome: bool,
+}
+
+impl OwnServers {
+    /// Whether agents that started with `before` must start again to have all of these.
+    pub fn need_new_session(self, before: OwnServers) -> bool {
+        (self.promptscope && !before.promptscope) || (self.chrome && !before.chrome)
+    }
+}
+
+pub fn own_servers(projects: &[ProjectSettings]) -> OwnServers {
+    OwnServers {
+        promptscope: projects.iter().any(|(_, pc)| pc.offers_tools()),
+        chrome: projects.iter().any(|(_, pc)| crate::browser::offered(pc)),
+    }
+}
+
 /// The script with what to give the agents in front of it.
 fn agents_script(
     projects: &[ProjectSettings],
@@ -1171,10 +1193,11 @@ fn agents_script(
     shorten: bool,
 ) -> String {
     let mut servers = serde_json::Map::new();
-    if projects.iter().any(|(_, pc)| pc.offers_tools()) {
+    let own = own_servers(projects);
+    if own.promptscope {
         servers.insert("promptscope".into(), crate::mcp::URL.into());
     }
-    if projects.iter().any(|(_, pc)| crate::browser::offered(pc)) {
+    if own.chrome {
         servers.insert(
             crate::browser::NAME.into(),
             crate::plugins::url(crate::browser::NAME, crate::browser::NAME).into(),
@@ -1350,7 +1373,9 @@ fn project_note(pc: &crate::compose::ProjectContainers, path: &str) -> String {
         n.push_str(&format!(
             "- **Sites on the user's computer: {}.** Open them by their name as usual \
              (`http://` or `https://`): the user's own web server answers for them. https \
-             works without `-k`. Only the ports named here are open; 80 and 443 when none are.\n",
+             works without `-k`. Only the ports named here are open; 80 and 443 when none are. The user may \
+             change this list while you work, which applies at once: `host_programs` shows it as \
+             it is now. If they say they added a site or port, just open it.\n",
             crate::local::sites_text(&pc.host_sites)
         ));
     }
@@ -1360,7 +1385,7 @@ fn project_note(pc: &crate::compose::ProjectContainers, path: &str) -> String {
              sites. When the user points at a part of the site, open the page there \
              (`navigate_page`, `take_screenshot`, `take_snapshot`), find that part, then change \
              the files in {path} and look again. Other sites, local files and Chrome's own \
-             pages are refused.\n\
+             pages are refused, until the user adds the site (no new session needed).\n\
              - **The user's comments on the page:** the user points at parts of the site by \
              leaving comments in that Chrome's DevTools, on an element or a network request. \
              Whenever you open a page of the site, also call `open_devtools`, so they can. \
@@ -1966,6 +1991,27 @@ pub fn intercept_config(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_new_server_needs_a_new_session() {
+        let with = |browser: bool, sites: &[&str]| {
+            own_servers(&at(&crate::compose::ProjectContainers {
+                browser,
+                host_sites: sites.iter().map(|s| (*s).into()).collect(),
+                ..Default::default()
+            }))
+        };
+        let (none, sites, chrome) = (
+            with(false, &[]),
+            with(false, &["a.test"]),
+            with(true, &["a.test"]),
+        );
+        assert!(sites.need_new_session(none));
+        assert!(chrome.need_new_session(sites));
+        // Another site, or one less, is read on the next call.
+        assert!(!with(true, &["a.test", "b.test"]).need_new_session(chrome));
+        assert!(!sites.need_new_session(chrome));
+    }
 
     #[test]
     fn the_agent_note_says_what_reaches_the_users_computer() {

@@ -16,7 +16,8 @@ enum Msg {
     /// For the project in this folder.
     Report(PathBuf, Box<Result<Report, String>>),
     /// Registering the MCP server with the agents in the sandbox: Ok(note) or Err(error).
-    Registered(Result<String, String>),
+    /// `true` when the change was made under "Programs on this computer".
+    Registered(bool, Result<String, String>),
 }
 
 pub(super) struct ContainersState {
@@ -77,13 +78,15 @@ impl App {
     }
 
     /// Offer the tools to the agents in a running sandbox, or take them away: `pc` is what
-    /// the project shown has now.
-    pub(super) fn containers_register(&mut self, pc: compose::ProjectContainers) {
+    /// the project shown will have. Call it before that is saved, to compare with what the
+    /// agents had. `host`: the change was made under "Programs on this computer".
+    pub(super) fn containers_register(&mut self, pc: compose::ProjectContainers, host: bool) {
         let tx = self.sandbox.containers.tx.clone();
         let ctx = self.ctx.clone();
         let accounts = self.settings.accounts.clone();
         let plugins = self.settings.plugins.clone();
         let mut projects = self.settings.with_containers(self.sandbox.projects());
+        let before = sb::own_servers(&projects);
         if let Some(shown) = self.shown_in_sandbox() {
             for (p, x) in &mut projects {
                 if p.path == shown.path {
@@ -92,18 +95,20 @@ impl App {
             }
         }
         std::thread::spawn(move || {
-            let on = pc.offers_tools();
+            let now = sb::own_servers(&projects);
             let r = sb::configure_agents(&projects, &plugins, &accounts)
                 .map(|_| {
-                    if on {
-                        "Agents in the sandbox are updated (start a new agent session to see the change)."
-                    } else {
+                    if !now.promptscope {
                         "The PromptScope tools were taken away from the agents in the sandbox."
+                    } else if now.need_new_session(before) {
+                        "Agents get new tools for this, which they load when they start: start a new agent session (claude --continue keeps the conversation)."
+                    } else {
+                        "Applied. Running agents, and the Chrome they have open, can use the change now. No restart needed."
                     }
                     .to_string()
                 })
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::Registered(r));
+            let _ = tx.send(Msg::Registered(host, r));
             ctx.request_repaint();
         });
     }
@@ -131,11 +136,16 @@ impl App {
                     c.checking = false;
                     c.report = Some(*r);
                 }
-                Msg::Registered(r) => {
-                    c.note = Some(match r {
+                Msg::Registered(host, r) => {
+                    let note = Some(match r {
                         Ok(t) => (false, t),
                         Err(e) => (true, format!("Could not update the agents' settings: {e}")),
-                    })
+                    });
+                    if host {
+                        self.host.applied = note;
+                    } else {
+                        c.note = note;
+                    }
                 }
             }
         }
@@ -233,7 +243,7 @@ impl App {
                 changed = true;
                 if running {
                     // The server stays while programs on this computer are allowed.
-                    self.containers_register(pc.clone());
+                    self.containers_register(pc.clone(), false);
                 }
                 if on {
                     self.sandbox.containers.report = None;

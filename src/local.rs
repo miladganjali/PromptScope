@@ -148,17 +148,19 @@ pub fn add_site(sites: &mut Vec<Site>, site: Site) {
 
 /// Where the user changes the sites, for messages.
 const WHERE: &str = "PromptScope → Sandbox → Programs on this computer → Local sites";
+/// Agents otherwise ask for a restart, or never try the site again.
+const LIVE: &str = "That works at once: then try again, with no restart or new session.";
 
 /// Why `host:port` may not be opened, and what the user can change.
 pub fn site_refusal(sites: &[Site], host: &str, port: u16) -> String {
     match site_named(sites, host) {
         Some(s) => format!(
-            "port {port} is not allowed for {} (allowed: {}). The user can allow it in {WHERE}.",
+            "port {port} is not allowed for {} (allowed: {}). The user can allow it in {WHERE}. {LIVE}",
             s.name,
             ports_text(&s.ports)
         ),
         None => format!(
-            "{host} is not in the project's local sites ({}). If it is a site on the user's computer, they can add it in {WHERE}.",
+            "{host} is not in the project's local sites ({}). If it is a site on the user's computer, they can add it in {WHERE}. {LIVE}",
             if sites.is_empty() {
                 "none listed".to_string()
             } else {
