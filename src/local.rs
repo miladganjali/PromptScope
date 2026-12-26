@@ -5,7 +5,8 @@
 //!   `localhost:<port>`, which dev servers accept;
 //! - **local sites**: names such as `example.com` that the user's hosts file points at this
 //!   computer, where a web server picks the site by its name. A request for one goes to this
-//!   computer's loopback on port 80 or 443 with its name kept (`Host`, and SNI for https).
+//!   computer's loopback, on a port the user allows for it (80 and 443 unless they say
+//!   otherwise), with its name kept (`Host`, and SNI for https).
 //!
 //! Every other way to this computer stays closed (`egress.rs`).
 
@@ -14,20 +15,71 @@ use std::net::SocketAddr;
 use axum::body::Body;
 use axum::http::{Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 /// How the sandbox names this computer.
 pub const HOST_ALIAS: &str = "host.docker.internal";
-/// The ports a local site is reached on.
-const SITE_PORTS: [u16; 2] = [80, 443];
+/// The ports a local site is reached on unless the user says otherwise.
+pub const SITE_PORTS: [u16; 2] = [80, 443];
 
 // ---------------------------------------------------------------------------------------
 // Local sites: the names the user lists
 
-/// A site name as the user may type it (`https://Example.com/requests`), as it is kept
-/// (`example.com`), or why it can't be one.
-pub fn normalize_site(input: &str) -> Result<String, String> {
-    let mut s = input.trim().to_ascii_lowercase();
+/// One site: its name, and the ports of this computer it may be opened on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Saved", into = "Saved")]
+pub struct Site {
+    pub name: String,
+    pub ports: Vec<u16>,
+}
+
+/// How a site is saved: only its name when it has the usual ports, as PromptScope did before
+/// sites had ports (so old settings load, and an older PromptScope reads new ones).
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    Name(String),
+    WithPorts { name: String, ports: Vec<u16> },
+}
+
+impl From<Saved> for Site {
+    fn from(s: Saved) -> Self {
+        match s {
+            Saved::Name(name) => name.as_str().into(),
+            Saved::WithPorts { name, ports } => Self { name, ports },
+        }
+    }
+}
+
+impl From<Site> for Saved {
+    fn from(s: Site) -> Self {
+        if s.ports == SITE_PORTS {
+            Self::Name(s.name)
+        } else {
+            Self::WithPorts {
+                name: s.name,
+                ports: s.ports,
+            }
+        }
+    }
+}
+
+/// A site on the usual ports.
+impl From<&str> for Site {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            ports: SITE_PORTS.to_vec(),
+        }
+    }
+}
+
+/// A site as the user may type or paste it (`https://Example.com:5199/requests`): its name
+/// as it is kept (`example.com`) and the port, if it names one; or why it can't be a site.
+pub fn parse_site(input: &str) -> Result<(String, Option<u16>), String> {
+    let input = input.trim();
+    let mut s = input.to_ascii_lowercase();
     for scheme in ["http://", "https://"] {
         if let Some(rest) = s.strip_prefix(scheme) {
             s = rest.to_string();
@@ -36,14 +88,17 @@ pub fn normalize_site(input: &str) -> Result<String, String> {
     if let Some(i) = s.find(['/', '?', '#']) {
         s.truncate(i);
     }
+    let mut port = None;
+    if let Some((name, p)) = s.rsplit_once(':') {
+        port = match p.parse() {
+            Ok(p) if p > 0 => Some(p),
+            _ => return Err(format!("{input} is not a site name")),
+        };
+        s = name.to_string();
+    }
     let s = s.trim_end_matches('.').to_string();
     if s.is_empty() {
-        return Err("a site needs a name, e.g. example.com".into());
-    }
-    if s.contains(':') {
-        return Err(format!(
-            "{input}: give the name only; local sites are reached on ports 80 and 443 (for other ports, use Other ports)"
-        ));
+        return Err("Give the site's domain, e.g. example.com".into());
     }
     if s.parse::<std::net::IpAddr>().is_ok() {
         return Err(format!(
@@ -65,33 +120,110 @@ pub fn normalize_site(input: &str) -> Result<String, String> {
     if s.len() > 253 || !s.split('.').all(label_ok) {
         return Err(format!("{input} is not a site name"));
     }
-    Ok(s)
+    Ok((s, port))
 }
 
-/// The sites in a comma- or space-separated list, without repeats.
-pub fn parse_sites(text: &str) -> Result<Vec<String>, String> {
+/// The listed site with this name, whatever its ports.
+fn site_named<'a>(sites: &'a [Site], host: &str) -> Option<&'a Site> {
+    let host = host.trim_end_matches('.');
+    sites.iter().find(|s| s.name.eq_ignore_ascii_case(host))
+}
+
+/// Whether `host:port` is one of the listed sites, on a port the user allows for it.
+pub fn site_listed(sites: &[Site], host: &str, port: u16) -> bool {
+    site_named(sites, host).is_some_and(|s| s.ports.contains(&port))
+}
+
+/// Add a site to a list; one that is there gets the ports it lacks.
+pub fn add_site(sites: &mut Vec<Site>, site: Site) {
+    match sites.iter_mut().find(|s| s.name == site.name) {
+        Some(s) => {
+            s.ports.extend(site.ports);
+            s.ports.sort_unstable();
+            s.ports.dedup();
+        }
+        None => sites.push(site),
+    }
+}
+
+/// Where the user changes the sites, for messages.
+const WHERE: &str = "PromptScope → Sandbox → Programs on this computer → Local sites";
+
+/// Why `host:port` may not be opened, and what the user can change.
+pub fn site_refusal(sites: &[Site], host: &str, port: u16) -> String {
+    match site_named(sites, host) {
+        Some(s) => format!(
+            "port {port} is not allowed for {} (allowed: {}). The user can allow it in {WHERE}.",
+            s.name,
+            ports_text(&s.ports)
+        ),
+        None => format!(
+            "{host} is not in the project's local sites ({}). If it is a site on the user's computer, they can add it in {WHERE}.",
+            if sites.is_empty() {
+                "none listed".to_string()
+            } else {
+                sites_text(sites)
+            }
+        ),
+    }
+}
+
+/// The sites as agents and messages show them; ports only when they are not the usual ones.
+pub fn sites_text(sites: &[Site]) -> String {
+    sites
+        .iter()
+        .map(|s| {
+            if s.ports == SITE_PORTS {
+                s.name.clone()
+            } else {
+                format!("{} (ports {})", s.name, ports_text(&s.ports))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn ports_text(ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The names this computer's hosts file points at the computer itself.
+pub fn hosts_file_sites() -> Vec<String> {
+    let path = if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::path::Path::new(&root).join("System32/drivers/etc/hosts")
+    } else {
+        "/etc/hosts".into()
+    };
+    std::fs::read(path)
+        .map(|b| loopback_names(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
+}
+
+/// The names a hosts file gives a loopback address, without Docker's own and those that
+/// can't be sites.
+fn loopback_names(hosts: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
-    for part in text
-        .split([',', ' ', ';', '\n'])
-        .filter(|p| !p.trim().is_empty())
-    {
-        let s = normalize_site(part)?;
-        if !out.contains(&s) {
-            out.push(s);
+    for line in hosts.lines() {
+        let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+        let loopback = words
+            .next()
+            .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+        if !loopback {
+            continue;
+        }
+        for (name, _) in words.filter_map(|w| parse_site(w).ok()) {
+            if !name.ends_with(".docker.internal") && !out.contains(&name) {
+                out.push(name);
+            }
         }
     }
-    Ok(out)
-}
-
-/// Whether `host:port` is one of the listed sites on port 80 or 443.
-pub fn site_listed(sites: &[String], host: &str, port: u16) -> bool {
-    let host = host.trim_end_matches('.');
-    SITE_PORTS.contains(&port) && sites.iter().any(|s| s.eq_ignore_ascii_case(host))
-}
-
-/// The sites as agents and messages show them.
-pub fn sites_text(sites: &[String]) -> String {
-    sites.join(", ")
+    out
 }
 
 /// A client that reaches `host` on this computer's loopback (IPv4, then IPv6), never
@@ -112,22 +244,21 @@ pub fn site_client(host: &str, port: u16) -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-/// Send a request for a listed site to this computer: https on 443, else http.
+/// Send a request for a listed site to this computer.
 pub async fn to_site(
     client: &reqwest::Client,
     req: Request<Incoming>,
     host: &str,
     port: u16,
+    https: bool,
 ) -> Response<Body> {
     let (method, path, headers, bytes) = match read_request(req).await {
         Ok(r) => r,
         Err(e) => return e,
     };
-    let url = if port == 443 {
-        format!("https://{host}{path}")
-    } else {
-        format!("http://{host}{path}")
-    };
+    // The scheme's usual port is left out of the URL, and so of `Host`, when it is parsed.
+    let scheme = if https { "https" } else { "http" };
+    let url = format!("{scheme}://{host}:{port}{path}");
     match client
         .request(method, url)
         .headers(headers)
@@ -296,23 +427,33 @@ mod tests {
 
     #[test]
     fn site_names_are_normalized() {
-        assert_eq!(normalize_site(" Example.COM ").unwrap(), "example.com");
+        let parse = |s: &str| parse_site(s).unwrap();
+        assert_eq!(parse(" Example.COM "), ("example.com".into(), None));
         assert_eq!(
-            normalize_site("https://example.com/requests?a=1").unwrap(),
-            "example.com"
+            parse("https://example.com/requests?a=1:2"),
+            ("example.com".into(), None)
         );
-        assert_eq!(normalize_site("myapp.test.").unwrap(), "myapp.test");
-        assert_eq!(normalize_site("intranet").unwrap(), "intranet");
+        assert_eq!(
+            parse("http://example.com:5199/x"),
+            ("example.com".into(), Some(5199))
+        );
+        assert_eq!(parse("myapp.test."), ("myapp.test".into(), None));
+        assert_eq!(parse("intranet"), ("intranet".into(), None));
     }
 
     #[test]
     fn site_names_that_are_not_sites_are_refused() {
         for bad in [
             "",
-            "example.com:8080",
+            "example.com:0",
+            "example.com:99999",
+            "example.com:",
             "127.0.0.1",
+            "127.0.0.1:80",
             "[::1]",
+            "[::1]:80",
             "localhost",
+            "localhost:3000",
             "app.localhost",
             "host.docker.internal",
             "exa mple.com",
@@ -320,30 +461,71 @@ mod tests {
             "a..b",
             "under_score.com",
         ] {
-            assert!(normalize_site(bad).is_err(), "{bad:?} was accepted");
+            assert!(parse_site(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    fn vite() -> Site {
+        Site {
+            name: "vite.test".into(),
+            ports: vec![80, 5199],
         }
     }
 
     #[test]
-    fn site_lists_are_parsed_without_repeats() {
-        assert_eq!(
-            parse_sites("example.com, http://Example.com/x  shop.test").unwrap(),
-            vec!["example.com".to_string(), "shop.test".to_string()]
-        );
-        assert!(parse_sites("example.com, 10.0.0.1").is_err());
-        assert!(parse_sites("").unwrap().is_empty());
+    fn sites_from_before_ports_load_and_are_saved_the_same() {
+        let old = r#"["example.com"]"#;
+        let sites: Vec<Site> = serde_json::from_str(old).unwrap();
+        assert_eq!(sites, [Site::from("example.com")]);
+        assert_eq!(serde_json::to_string(&sites).unwrap(), old);
+        let json = serde_json::to_string(&vite()).unwrap();
+        assert_eq!(json, r#"{"name":"vite.test","ports":[80,5199]}"#);
+        assert_eq!(serde_json::from_str::<Site>(&json).unwrap(), vite());
     }
 
     #[test]
-    fn only_listed_names_on_80_and_443_are_sites() {
-        let sites = vec!["example.com".to_string()];
+    fn only_listed_names_on_their_own_ports_are_sites() {
+        let sites = vec!["example.com".into(), vite()];
         assert!(site_listed(&sites, "example.com", 80));
         assert!(site_listed(&sites, "EXAMPLE.com.", 443));
-        assert!(!site_listed(&sites, "example.com", 8080));
+        assert!(!site_listed(&sites, "example.com", 5199));
+        assert!(site_listed(&sites, "vite.test", 5199));
+        assert!(!site_listed(&sites, "vite.test", 443));
         assert!(!site_listed(&sites, "www.example.com", 443));
         assert!(!site_listed(&sites, "example.com.attacker.net", 443));
         assert!(!site_listed(&sites, "google.com", 443));
         assert!(!site_listed(&[], "example.com", 80));
+    }
+
+    #[test]
+    fn a_refusal_says_what_to_change() {
+        let sites = vec!["example.com".into(), vite()];
+        let port = site_refusal(&sites, "example.com", 5199);
+        assert!(
+            port.contains("port 5199 is not allowed for example.com (allowed: 80, 443)"),
+            "{port}"
+        );
+        let name = site_refusal(&sites, "cas.test", 80);
+        assert!(
+            name.contains("cas.test is not in the project's local sites (example.com, vite.test (ports 80, 5199))"),
+            "{name}"
+        );
+        assert!(port.contains(WHERE) && name.contains(WHERE));
+    }
+
+    #[test]
+    fn a_site_added_twice_gets_the_ports_of_both() {
+        let mut sites = vec![vite()];
+        add_site(&mut sites, "vite.test".into());
+        add_site(&mut sites, "example.com".into());
+        assert_eq!(sites[0].ports, [80, 443, 5199]);
+        assert_eq!(sites.len(), 2);
+    }
+
+    #[test]
+    fn the_hosts_file_names_this_computers_sites() {
+        let hosts = "# 127.0.0.1 off.test\n127.0.0.1 localhost\n127.0.0.1\tcas.test shop.test # mine\n::1 cas.test\n10.0.0.5 far.test\n127.0.0.1 kubernetes.docker.internal\n";
+        assert_eq!(loopback_names(hosts), ["cas.test", "shop.test"]);
     }
 
     #[tokio::test]

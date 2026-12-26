@@ -30,7 +30,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 use crate::compose::ProjectContainers;
-use crate::local::{site_listed, sites_text};
+use crate::local::{Site, site_listed, site_refusal, sites_text};
 
 /// The reserved plugin name, and its server's name: agents see the tools as `browser`.
 pub const NAME: &str = "browser";
@@ -74,6 +74,20 @@ pub fn offered(pc: &ProjectContainers) -> bool {
 pub struct SitesProxy {
     pub port: u16,
     task: tokio::task::JoinHandle<()>,
+    refused: LastRefusal,
+}
+
+type LastRefusal = Arc<std::sync::Mutex<Option<String>>>;
+
+impl SitesProxy {
+    /// Why it last refused a site of the user's, once. Chrome shows no text for a refused https page
+    /// (a redirect to a site that is not listed, say), only ERR_TUNNEL_CONNECTION_FAILED.
+    pub fn take_refusal(&self) -> Option<String> {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
 }
 
 impl Drop for SitesProxy {
@@ -90,16 +104,18 @@ pub async fn start_proxy(
 ) -> std::io::Result<SitesProxy> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
+    let refused = LastRefusal::default();
+    let last = refused.clone();
     let task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
-            let load = load.clone();
+            let (load, last) = (load.clone(), last.clone());
             tokio::spawn(async move {
                 let svc = service_fn(move |req| {
-                    let load = load.clone();
-                    async move { Ok::<_, Infallible>(proxy_request(load, req).await) }
+                    let (load, last) = (load.clone(), last.clone());
+                    async move { Ok::<_, Infallible>(proxy_request(load, last, req).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), svc)
@@ -108,11 +124,16 @@ pub async fn start_proxy(
             });
         }
     });
-    Ok(SitesProxy { port, task })
+    Ok(SitesProxy {
+        port,
+        task,
+        refused,
+    })
 }
 
 async fn proxy_request(
     load: Arc<dyn Fn() -> ProjectContainers + Send + Sync>,
+    last: LastRefusal,
     req: Request<Incoming>,
 ) -> Response<Body> {
     let sites = tokio::task::spawn_blocking(move || load().host_sites)
@@ -127,11 +148,17 @@ async fn proxy_request(
     };
     let (host, port) = crate::mitm::split_authority(&authority, if connect { 443 } else { 80 });
     if !site_listed(&sites, &host, port) {
-        return text(StatusCode::FORBIDDEN, &refused(&sites, &authority));
+        let why = refused(&site_refusal(&sites, &host, port));
+        // Only a site of the user's: Chrome itself asks for Google's servers now and then.
+        if sites.iter().any(|s| s.name == host) || crate::local::hosts_file_sites().contains(&host)
+        {
+            *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
+        }
+        return text(StatusCode::FORBIDDEN, &why);
     }
     if !connect {
         return match crate::local::site_client(&host, port) {
-            Ok(client) => crate::local::to_site(&client, req, &host, port).await,
+            Ok(client) => crate::local::to_site(&client, req, &host, port, false).await,
             Err(e) => text(StatusCode::BAD_GATEWAY, &format!("PromptScope: {e}")),
         };
     }
@@ -154,15 +181,8 @@ fn text(status: StatusCode, t: &str) -> Response<Body> {
     r
 }
 
-fn refused(sites: &[String], what: &str) -> String {
-    format!(
-        "PromptScope: this browser may open only the user's local sites ({}), on http:// and https://. Refused: {what}",
-        if sites.is_empty() {
-            "none listed".to_string()
-        } else {
-            sites_text(sites)
-        }
-    )
+fn refused(why: &str) -> String {
+    format!("PromptScope: this browser may open only the user's local sites: {why}")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -327,7 +347,7 @@ pub fn filter_tools(result: &mut Value) {
 }
 
 /// Why a `tools/call` may not run, or `Ok` when it may.
-pub fn check_call(params: &Value, sites: &[String]) -> Result<(), String> {
+pub fn check_call(params: &Value, sites: &[Site]) -> Result<(), String> {
     let tool = params["name"].as_str().unwrap_or("");
     if FILE_TOOLS.contains(&tool) {
         return Err(format!(
@@ -337,7 +357,7 @@ pub fn check_call(params: &Value, sites: &[String]) -> Result<(), String> {
     check_value(params.get("arguments").unwrap_or(&Value::Null), "", sites)
 }
 
-fn check_value(v: &Value, key: &str, sites: &[String]) -> Result<(), String> {
+fn check_value(v: &Value, key: &str, sites: &[Site]) -> Result<(), String> {
     match v {
         Value::String(s) => check_string(key, s, sites),
         Value::Array(items) => items.iter().try_for_each(|i| check_value(i, key, sites)),
@@ -346,7 +366,7 @@ fn check_value(v: &Value, key: &str, sites: &[String]) -> Result<(), String> {
     }
 }
 
-fn check_string(key: &str, s: &str, sites: &[String]) -> Result<(), String> {
+fn check_string(key: &str, s: &str, sites: &[Site]) -> Result<(), String> {
     let key = key.to_ascii_lowercase();
     if key.contains("path") || matches!(key.as_str(), "file" | "dir" | "directory" | "folder") {
         return Err(format!(
@@ -354,7 +374,7 @@ fn check_string(key: &str, s: &str, sites: &[String]) -> Result<(), String> {
         ));
     }
     if (key.contains("url") || looks_like_url(s)) && !url_allowed(s, sites) {
-        return Err(refused(sites, s.trim()));
+        return Err(refused(&url_refusal(s.trim(), sites)));
     }
     if let Some(scheme) = blocked_scheme(s) {
         return Err(format!(
@@ -383,8 +403,22 @@ fn looks_like_url(s: &str) -> bool {
             })
 }
 
-/// An http(s) URL of a listed site (on 80 or 443), or a blank page.
-fn url_allowed(s: &str, sites: &[String]) -> bool {
+/// Why a URL is refused: for a web page, what the user can change.
+fn url_refusal(url: &str, sites: &[Site]) -> String {
+    let parsed = reqwest::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"));
+    match parsed.as_ref().and_then(|u| u.host_str()) {
+        Some(host) => {
+            let port = parsed.as_ref().and_then(|u| u.port_or_known_default());
+            site_refusal(sites, host, port.unwrap_or(0))
+        }
+        None => format!("{url} is not one of them ({}).", sites_text(sites)),
+    }
+}
+
+/// An http(s) URL of a listed site on a port allowed for it, or a blank page.
+fn url_allowed(s: &str, sites: &[Site]) -> bool {
     let t = s.trim();
     if t.eq_ignore_ascii_case("about:blank") {
         return true;
@@ -425,8 +459,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sites() -> Vec<String> {
-        vec!["example.com".to_string()]
+    fn sites() -> Vec<Site> {
+        vec!["example.com".into()]
     }
 
     fn call(tool: &str, args: Value) -> Result<(), String> {
@@ -581,9 +615,12 @@ mod tests {
         });
         tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
 
-        // Through the proxy, with the test server's port standing in for 80.
+        let site = Site {
+            name: "example.com".into(),
+            ports: vec![site_port],
+        };
         let pc = ProjectContainers {
-            host_sites: sites(),
+            host_sites: vec![site],
             ..Default::default()
         };
         let proxy = start_proxy(Arc::new(move || pc.clone())).await.unwrap();
@@ -592,18 +629,33 @@ mod tests {
             .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{}", proxy.port)).unwrap())
             .build()
             .unwrap();
-        let refused = client
-            .get(format!("http://google.com:{site_port}/"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-        // A listed name on a port other than 80/443 is refused too.
-        let other_port = client
-            .get(format!("http://example.com:{site_port}/"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(other_port.status(), StatusCode::FORBIDDEN);
+        let get = |url: String| {
+            let client = client.clone();
+            async move {
+                let r = client.get(url).send().await.unwrap();
+                (r.status(), r.text().await.unwrap())
+            }
+        };
+        // The site answers on the port allowed for it, by its name.
+        let (status, body) = get(format!("http://example.com:{site_port}/")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, format!("example.com:{site_port}"));
+        assert!(proxy.take_refusal().is_none());
+        // Another site, and the site on another port, are refused with what to change.
+        let (status, body) = get(format!("http://google.com:{site_port}/")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.contains("google.com is not in the project's local sites"),
+            "{body}"
+        );
+        assert!(proxy.take_refusal().is_none(), "not a site of the user's");
+        let (status, body) = get("http://example.com/".into()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.contains("port 80 is not allowed for example.com"),
+            "{body}"
+        );
+        assert_eq!(proxy.take_refusal(), Some(body));
+        assert!(proxy.take_refusal().is_none());
     }
 }

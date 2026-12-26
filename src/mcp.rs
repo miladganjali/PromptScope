@@ -86,9 +86,7 @@ impl Setup {
         for pc in self.all().filter(crate::browser::offered) {
             sum.browser = true;
             for s in pc.host_sites {
-                if !sum.host_sites.contains(&s) {
-                    sum.host_sites.push(s);
-                }
+                crate::local::add_site(&mut sum.host_sites, s);
             }
         }
         sum
@@ -380,6 +378,18 @@ impl Server {
         self.setup
             .all()
             .any(|pc| crate::local::site_listed(&pc.host_sites, host, port))
+    }
+
+    /// Why the sandbox may not open this port of a site the user listed; `None` when no
+    /// project lists the site.
+    pub fn host_site_refusal(&self, host: &str, port: u16) -> Option<String> {
+        let mut sites = vec![];
+        for s in self.setup.all().flat_map(|pc| pc.host_sites) {
+            if s.name.eq_ignore_ascii_case(host.trim_end_matches('.')) {
+                crate::local::add_site(&mut sites, s);
+            }
+        }
+        (!sites.is_empty()).then(|| crate::local::site_refusal(&sites, host, port))
     }
 
     /// Answer one HTTP request.
@@ -997,7 +1007,7 @@ fn host_programs(pc: &ProjectContainers) -> String {
     if !pc.host_ports.is_empty() {
         out.push_str(&format!(
             "Other ports the user opened: {}.\n",
-            ports(&pc.host_ports)
+            crate::local::ports_text(&pc.host_ports)
         ));
     }
     if !pc.host_sites.is_empty() {
@@ -1018,10 +1028,6 @@ fn computer() -> String {
     }
     out.push_str(&format!("\nBackground runs:\n{jobs}\n"));
     out
-}
-
-fn ports(p: &[u16]) -> String {
-    p.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn done(tool: &str, service: Option<&str>) -> String {
@@ -1438,7 +1444,16 @@ mod tests {
     #[test]
     fn a_page_belongs_to_the_project_that_lists_its_site() {
         let (s, _, _dirs) = two_projects();
-        assert_eq!(s.setup.browser().host_sites, ["shop.test", "client.test"]);
+        assert_eq!(
+            s.setup.browser().host_sites,
+            ["shop.test".into(), "client.test".into()]
+        );
+        let why = s.host_site_refusal("shop.test", 5199).unwrap();
+        assert!(
+            why.contains("port 5199 is not allowed for shop.test"),
+            "{why}"
+        );
+        assert!(s.host_site_refusal("google.com", 443).is_none());
         let of = |url: &str| -> Vec<String> {
             s.setup
                 .projects_of_page(url)

@@ -1275,12 +1275,7 @@ fn project_note(pc: &crate::compose::ProjectContainers, path: &str) -> String {
              them.",
         );
         if !pc.host_ports.is_empty() {
-            let ports = pc
-                .host_ports
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let ports = crate::local::ports_text(&pc.host_ports);
             line.push_str(&format!(" The user also opened: {ports}."));
         }
         line.push_str(" `localhost` here is this sandbox, not the user's computer.\n");
@@ -1290,7 +1285,7 @@ fn project_note(pc: &crate::compose::ProjectContainers, path: &str) -> String {
         n.push_str(&format!(
             "- **Sites on the user's computer: {}.** Open them by their name as usual \
              (`http://` or `https://`): the user's own web server answers for them. https \
-             works without `-k`.\n",
+             works without `-k`. Only the ports named here are open; 80 and 443 when none are.\n",
             crate::local::sites_text(&pc.host_sites)
         ));
     }
