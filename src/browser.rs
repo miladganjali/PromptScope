@@ -30,7 +30,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 use crate::compose::ProjectContainers;
-use crate::local::{Site, site_listed, site_refusal, sites_text};
+use crate::local::{Site, simple, site_listed, site_refusal, sites_text};
 
 /// The reserved plugin name, and its server's name: agents see the tools as `browser`.
 pub const NAME: &str = "browser";
@@ -141,7 +141,7 @@ async fn proxy_request(
         .unwrap_or_default();
     let connect = req.method() == Method::CONNECT;
     let Some(authority) = req.uri().authority().map(|a| a.to_string()) else {
-        return text(
+        return simple(
             StatusCode::BAD_REQUEST,
             "PromptScope: a proxy request needs a host",
         );
@@ -154,12 +154,12 @@ async fn proxy_request(
         {
             *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.clone());
         }
-        return text(StatusCode::FORBIDDEN, &why);
+        return simple(StatusCode::FORBIDDEN, &why);
     }
     if !connect {
         return match crate::local::site_client(&host, port) {
             Ok(client) => crate::local::to_site(&client, req, &host, port, false).await,
-            Err(e) => text(StatusCode::BAD_GATEWAY, &format!("PromptScope: {e}")),
+            Err(e) => simple(StatusCode::BAD_GATEWAY, &format!("PromptScope: {e}")),
         };
     }
     // https: Chrome checks the site's own certificate (`--acceptInsecureCerts` lets it take
@@ -173,12 +173,6 @@ async fn proxy_request(
         }
     });
     Response::new(Body::empty())
-}
-
-fn text(status: StatusCode, t: &str) -> Response<Body> {
-    let mut r = Response::new(Body::from(t.to_string()));
-    *r.status_mut() = status;
-    r
 }
 
 fn refused(why: &str) -> String {
@@ -649,6 +643,9 @@ mod tests {
             "{body}"
         );
         assert!(proxy.take_refusal().is_none(), "not a site of the user's");
+        let page = client.get("http://example.com/").send().await.unwrap();
+        assert_eq!(page.headers()["content-type"], "text/plain; charset=utf-8");
+        proxy.take_refusal();
         let (status, body) = get("http://example.com/".into()).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(

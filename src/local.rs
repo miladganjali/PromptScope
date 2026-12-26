@@ -350,9 +350,15 @@ pub async fn to_host_port(
 
 // ---------------------------------------------------------------------------------------
 
-fn simple(status: StatusCode, text: &str) -> Response<Body> {
+/// A message of PromptScope's own, as a page. It names its encoding: Chrome else reads the
+/// arrows and dashes in it as another one.
+pub(crate) fn simple(status: StatusCode, text: &str) -> Response<Body> {
     let mut r = Response::new(Body::from(text.to_string()));
     *r.status_mut() = status;
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     r
 }
 

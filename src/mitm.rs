@@ -29,6 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::agents::Upstream;
+use crate::local::simple;
 use crate::proxy::{EventSink, Shared, forward, install_crypto};
 
 pub const CA_CERT_FILE: &str = "sandbox-ca.pem";
@@ -360,12 +361,6 @@ pub async fn start(cfg: InterceptConfig, sink: EventSink) -> Result<InterceptHan
         shutdown: tx,
         tasks,
     })
-}
-
-fn simple(status: StatusCode, text: &str) -> Response<Body> {
-    let mut r = Response::new(Body::from(text.to_string()));
-    *r.status_mut() = status;
-    r
 }
 
 pub(crate) fn split_authority(authority: &str, default_port: u16) -> (String, u16) {
