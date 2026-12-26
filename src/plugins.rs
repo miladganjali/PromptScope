@@ -1608,6 +1608,25 @@ mod tests {
         let seen = call("take_snapshot", json!({"pageId": 4})).await;
         assert!(seen.contains("It is open"), "{seen}");
 
+        // localhost is a site like any other: only on the ports listed for it.
+        open(format!("http://localhost:{allowed}/")).await;
+        let why = call("take_snapshot", json!({"pageId": 5})).await;
+        assert!(why.contains("not in the project's local sites"), "{why}");
+        saved.lock().unwrap().host_sites.push(crate::local::Site {
+            name: "localhost".into(),
+            ports: vec![allowed],
+        });
+        let page = open(format!("http://localhost:{allowed}/")).await;
+        assert!(!page.contains("ERR_"), "{page}");
+        let seen = call("take_snapshot", json!({"pageId": 6})).await;
+        assert!(seen.contains("It is open"), "{seen}");
+        open(format!("http://localhost:{other}/")).await;
+        let why = proxy.take_refusal().unwrap();
+        assert!(
+            why.contains(&format!("port {other} is not allowed for localhost")),
+            "{why}"
+        );
+
         let google = open("https://www.google.com/".into()).await;
         assert!(
             google.contains("ERR_TUNNEL_CONNECTION_FAILED"),

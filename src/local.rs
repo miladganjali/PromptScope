@@ -20,6 +20,9 @@ use tokio::net::TcpStream;
 
 /// How the sandbox names this computer.
 pub const HOST_ALIAS: &str = "host.docker.internal";
+/// This computer, as a site for the Chrome that runs on it. In the sandbox the name means the
+/// sandbox, so there its ports are opened as `HOST_ALIAS` (`ProjectContainers::open_ports`).
+pub const LOCALHOST: &str = "localhost";
 /// The ports a local site is reached on unless the user says otherwise.
 pub const SITE_PORTS: [u16; 2] = [80, 443];
 
@@ -102,12 +105,12 @@ pub fn parse_site(input: &str) -> Result<(String, Option<u16>), String> {
     }
     if s.parse::<std::net::IpAddr>().is_ok() {
         return Err(format!(
-            "{input}: give a name, not an address (for ports on this computer, use Other ports)"
+            "{input}: give a name, not an address (for a server on this computer, localhost)"
         ));
     }
-    if s == "localhost" || s.ends_with(".localhost") || s == HOST_ALIAS {
+    if s.ends_with(".localhost") || s == HOST_ALIAS {
         return Err(format!(
-            "{input}: that is this computer itself; open its ports under Other ports instead"
+            "{input}: that is this computer itself; add it as localhost"
         ));
     }
     let label_ok = |l: &str| {
@@ -220,7 +223,7 @@ fn loopback_names(hosts: &str) -> Vec<String> {
             continue;
         }
         for (name, _) in words.filter_map(|w| parse_site(w).ok()) {
-            if !name.ends_with(".docker.internal") && !out.contains(&name) {
+            if name != LOCALHOST && !name.ends_with(".docker.internal") && !out.contains(&name) {
                 out.push(name);
             }
         }
@@ -454,9 +457,8 @@ mod tests {
             "127.0.0.1:80",
             "[::1]",
             "[::1]:80",
-            "localhost",
-            "localhost:3000",
             "app.localhost",
+            "127.0.0.1:3000",
             "host.docker.internal",
             "exa mple.com",
             "-bad.com",

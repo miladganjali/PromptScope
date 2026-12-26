@@ -89,6 +89,24 @@ pub struct ProjectContainers {
 }
 
 impl ProjectContainers {
+    /// The ports the sandbox may open on this computer as `host.docker.internal`: the user's
+    /// "Other ports", and those of `localhost` when it is one of the sites.
+    pub fn open_ports(&self) -> Vec<u16> {
+        let mut ports = self.host_ports.clone();
+        let own = |s: &&crate::local::Site| s.name == crate::local::LOCALHOST;
+        ports.extend(self.host_sites.iter().filter(own).flat_map(|s| &s.ports));
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// The sites the sandbox opens by their name: all but `localhost`, which is itself there.
+    pub fn named_sites(&self) -> Vec<crate::local::Site> {
+        let mut sites = self.host_sites.clone();
+        sites.retain(|s| s.name != crate::local::LOCALHOST);
+        sites
+    }
+
     /// Whether agents in the sandbox get the PromptScope MCP server at all.
     pub fn offers_tools(&self) -> bool {
         self.enabled

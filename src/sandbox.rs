@@ -1355,34 +1355,44 @@ fn project_note(pc: &crate::compose::ProjectContainers, path: &str) -> String {
             ));
         }
     }
-    if !pc.host_programs.is_empty() || !pc.host_ports.is_empty() {
+    let open_ports = pc.open_ports();
+    if !pc.host_programs.is_empty() || !open_ports.is_empty() {
         let mut line = String::from(
             "- **Servers on the user's computer:** open them from here at \
              `http://host.docker.internal:<port>`. The ports a server you started with \
              `run_on_host` (background) listens on are open while it runs; `host_output` shows \
              them.",
         );
-        if !pc.host_ports.is_empty() {
-            let ports = crate::local::ports_text(&pc.host_ports);
+        if !open_ports.is_empty() {
+            let ports = crate::local::ports_text(&open_ports);
             line.push_str(&format!(" The user also opened: {ports}."));
         }
         line.push_str(" `localhost` here is this sandbox, not the user's computer.\n");
         n.push_str(&line);
     }
-    if !pc.host_sites.is_empty() {
+    let named = pc.named_sites();
+    if !named.is_empty() {
         n.push_str(&format!(
             "- **Sites on the user's computer: {}.** Open them by their name as usual \
              (`http://` or `https://`): the user's own web server answers for them. https \
              works without `-k`. Only the ports named here are open; 80 and 443 when none are. The user may \
              change this list while you work, which applies at once: `host_programs` shows it as \
              it is now. If they say they added a site or port, just open it.\n",
-            crate::local::sites_text(&pc.host_sites)
+            crate::local::sites_text(&named)
         ));
     }
     if crate::browser::offered(pc) {
+        let sites = crate::local::sites_text(&pc.host_sites);
+        let localhost = if named.len() < pc.host_sites.len() {
+            " In that Chrome `localhost` is the user's computer: open `http://localhost:<port>` \
+             there, and the same server from this sandbox at \
+             `http://host.docker.internal:<port>`."
+        } else {
+            ""
+        };
         n.push_str(&format!(
-            "- **A Chrome on the user's computer** (the `{}` MCP tools) opens only those \
-             sites. When the user points at a part of the site, open the page there \
+            "- **A Chrome on the user's computer** (the `{}` MCP tools) opens only these \
+             sites: {sites}.{localhost} When the user points at a part of the site, open the page there \
              (`navigate_page`, `take_screenshot`, `take_snapshot`), find that part, then change \
              the files in {path} and look again. Other sites, local files and Chrome's own \
              pages are refused, until the user adds the site (no new session needed).\n\
@@ -1991,6 +2001,37 @@ pub fn intercept_config(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn localhost_is_the_users_computer_only_in_their_chrome() {
+        let localhost = crate::local::parse_site("http://localhost:5173/").unwrap();
+        assert_eq!(localhost, ("localhost".to_string(), Some(5173)));
+        let pc = crate::compose::ProjectContainers {
+            browser: true,
+            host_ports: vec![8081],
+            host_sites: vec![
+                "shop.test".into(),
+                crate::local::Site {
+                    name: localhost.0,
+                    ports: vec![5173, 8081],
+                },
+            ],
+            ..Default::default()
+        };
+        // The sandbox reaches the same ports under this computer's name there.
+        assert_eq!(pc.open_ports(), [5173, 8081]);
+        assert_eq!(pc.named_sites(), ["shop.test".into()]);
+        let n = agent_note(&at(&pc), &Default::default());
+        assert!(n.contains("opened: 5173, 8081"), "{n}");
+        assert!(
+            n.contains("Sites on the user's computer: shop.test."),
+            "{n}"
+        );
+        assert!(
+            n.contains("only these sites: shop.test, localhost (ports 5173, 8081). In that Chrome"),
+            "{n}"
+        );
+    }
 
     #[test]
     fn only_a_new_server_needs_a_new_session() {

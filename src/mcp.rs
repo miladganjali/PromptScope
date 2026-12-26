@@ -370,7 +370,7 @@ impl Server {
 
     /// Whether the user lets the sandbox open this port on this computer.
     pub fn host_port_allowed(&self, port: u16) -> bool {
-        self.setup.all().any(|pc| pc.host_ports.contains(&port))
+        self.setup.all().any(|pc| pc.open_ports().contains(&port))
     }
 
     /// Whether the user lets the sandbox open this local site (`local.rs`).
@@ -1006,16 +1006,18 @@ fn host_programs(pc: &ProjectContainers) -> String {
     out.push_str(
         "\nA server you start with run_on_host (background) is open to this sandbox while it runs, at http://host.docker.internal:<port> (`localhost` here is this sandbox).\n",
     );
-    if !pc.host_ports.is_empty() {
+    let ports = pc.open_ports();
+    if !ports.is_empty() {
         out.push_str(&format!(
-            "Other ports the user opened: {}.\n",
-            crate::local::ports_text(&pc.host_ports)
+            "Other ports the user opened, as http://host.docker.internal:<port>: {}.\n",
+            crate::local::ports_text(&ports)
         ));
     }
-    if !pc.host_sites.is_empty() {
+    let sites = pc.named_sites();
+    if !sites.is_empty() {
         out.push_str(&format!(
             "Sites on the user's computer you may open by their name, on http:// and https://: {}.\n",
-            crate::local::sites_text(&pc.host_sites)
+            crate::local::sites_text(&sites)
         ));
     }
     out

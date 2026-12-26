@@ -121,7 +121,7 @@ impl SiteForm {
                 enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 r
             };
-            let name = field(ui, "Domain", &mut self.name, "e.g. example.com");
+            let name = field(ui, "Domain", &mut self.name, "e.g. example.com or localhost");
             if std::mem::take(&mut self.opened) {
                 name.request_focus();
             }
@@ -409,7 +409,7 @@ impl App {
                 ui.label(RichText::new("Local sites").strong());
                 ui.label(
                 RichText::new(
-                    "Sites your hosts file points at this computer (e.g. example.com). Agents open them by their name, on the ports you allow for each; your web server here answers.",
+                    "Sites your hosts file points at this computer (e.g. example.com), or localhost for a dev server. Agents open them by their name, on the ports you allow for each; your web server here answers.",
                 )
                 .small()
                 .color(p.muted),
